@@ -406,8 +406,9 @@ fn destroy_after_surface_destroy_is_inert_and_manager_destroy_keeps_effect() {
     assert_eq!(
         surface_blur_rects_and_id(&srv_surf, (100, 100))
             .expect("blur active after manager destroy")
-            .1,
-        vec![Rect::new(10.0, 10.0, 40.0, 20.0)]
+            .1
+            .as_ref(),
+        &[Rect::new(10.0, 10.0, 40.0, 20.0)]
     );
 
     surf.destroy();
@@ -485,8 +486,9 @@ fn double_buffered_copy_semantics_none_clear_and_destroy_next_commit() {
     assert_eq!(
         surface_blur_rects_and_id(&srv_surf, (100, 100))
             .expect("recreated effect")
-            .1,
-        vec![Rect::new(1.0, 2.0, 10.0, 10.0)]
+            .1
+            .as_ref(),
+        &[Rect::new(1.0, 2.0, 10.0, 10.0)]
     );
     assert!(conn.protocol_error().is_none());
 }
@@ -541,8 +543,9 @@ fn synchronized_subsurface_defers_and_coalesces_blur_region_until_parent_commit(
     assert_eq!(
         surface_blur_rects_and_id(&srv_child, (100, 100))
             .expect("applied only committed child state on parent commit")
-            .1,
-        vec![Rect::new(10.0, 15.0, 30.0, 25.0)]
+            .1
+            .as_ref(),
+        &[Rect::new(10.0, 15.0, 30.0, 25.0)]
     );
 
     child.commit();
@@ -551,8 +554,9 @@ fn synchronized_subsurface_defers_and_coalesces_blur_region_until_parent_commit(
     assert_eq!(
         surface_blur_rects_and_id(&srv_child, (100, 100))
             .expect("applied r3 once child committed")
-            .1,
-        vec![Rect::new(50.0, 50.0, 10.0, 10.0)]
+            .1
+            .as_ref(),
+        &[Rect::new(50.0, 50.0, 10.0, 10.0)]
     );
 }
 
@@ -621,4 +625,89 @@ fn compositor_blur_rule_precedence_and_scanout_blur_predicate() {
     assert_eq!(state.core.window_order().len(), 1);
     let _ = Action::FocusWindow { id: win_id };
     let _ = Size::new(100, 80);
+}
+
+#[test]
+fn blur_region_caches_arc_preserves_tail_on_subtract_and_coalesces_for_client_cap() {
+    let mut attrs = RegionAttributes::default();
+    for i in 0..MAX_BLUR_REGION_RECTS {
+        let x = ((i % 16) * 4) as i32;
+        let y = ((i / 16) * 4) as i32;
+        attrs.rects.push((
+            RectangleKind::Add,
+            Rectangle::<i32, Logical>::new((x, y).into(), (3, 3).into()),
+        ));
+    }
+    attrs.rects.push((
+        RectangleKind::Subtract,
+        Rectangle::<i32, Logical>::new((1, 1).into(), (1, 1).into()),
+    ));
+    let resolved = resolve_clipped_region_rects(&attrs, (200, 200));
+    assert!(resolved.len() <= MAX_BLUR_REGION_RECTS);
+    // Tail rect at index 127 (x=60, y=28) must remain covered after subtracting inside rect 0.
+    assert!(point_in_any(&resolved, 61.0, 29.0));
+    assert!(crate::background_effect::coalesce_rects_to_cap(&resolved, 16).len() <= 16);
+
+    let (mut display, mut state) = test_state("kylver-bg-cache-arc", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let mgr = client
+        .bg_effect_mgr
+        .as_ref()
+        .expect("bg_effect_mgr")
+        .clone();
+    let surf = comp.create_surface(&qh, ());
+    let effect = mgr.get_background_effect(&surf, &qh, ());
+    let region = comp.create_region(&qh, ());
+    for i in 0..(crate::background_effect::MAX_RAW_BLUR_REGION_OPS + 100) {
+        let x = ((i % 32) * 2) as i32;
+        let y = ((i / 32) * 2) as i32;
+        region.add(x, y, 1, 1);
+    }
+    effect.set_blur_region(Some(&region));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let srv_surf = server_surface_for(&display, &sc, &surf);
+    let (_, r1) = surface_blur_rects_and_id(&srv_surf, (100, 100)).expect("cached rects");
+    let (_, r2) = surface_blur_rects_and_id(&srv_surf, (100, 100)).expect("cached rects 2");
+    assert!(std::sync::Arc::ptr_eq(&r1, &r2));
+}
+
+#[test]
+fn blur_rule_true_on_opaque_frosted_preset_uses_client_blur_radius() {
+    let (mut display, mut state) = test_state("kylver-bg-opaque-rule", Size::new(1280, 720));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    std::fs::write(
+        &theme_path,
+        "[transparency]\nenabled = false\nfrosted_glass = true\nbackdrop_blur = 16.0\n",
+    )
+    .expect("write theme");
+    let theme = ThemeStore::load_from_paths(Some(theme_path), None);
+    state.theme_store = theme;
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_trans_rule(
+        "opaque-blur-app",
+        Some(true),
+    )]));
+
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let wm = client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    tl.set_app_id("opaque-blur-app".to_owned());
+    let (_file, _pool, buf) = make_shm_buffer(&conn, &qh, &shm, 100, 80);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let win_id = *state.core.window_order().last().expect("mapped window");
+    let eff = state.resolve_window_transparency_for_current_state(win_id);
+    assert!(eff.blur_enabled);
+    assert_eq!(eff.blur_px, 16);
+    let _ = (xdg, tl);
 }

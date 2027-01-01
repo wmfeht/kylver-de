@@ -154,17 +154,7 @@ impl ServiceHubInner {
             .visible_windows()
             .into_iter()
             .map(|w| {
-                let mut entry = OpenWindowEntry::from_summary_with_fallback(w, &next.apps, None);
-                if entry.icon_path.is_none()
-                    && entry.icon_name.is_some()
-                    && let Some(prev) =
-                        snap.launcher.open_windows.iter().find(|p| {
-                            p.window_id == entry.window_id && p.icon_name == entry.icon_name
-                        })
-                {
-                    entry.icon_path.clone_from(&prev.icon_path);
-                }
-                entry
+                OpenWindowEntry::from_summary_with_fallback(w, &next.apps, Some(&self.icon_cache))
             })
             .collect();
         if revs.keep_command_history {

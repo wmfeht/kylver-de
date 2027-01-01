@@ -280,20 +280,27 @@ pub(crate) fn layer_tree_logical_bounds(
     bounds
 }
 
-fn layer_tree_blocker_opacity(root: &WlSurface) -> u8 {
+pub fn layer_tree_blocker_opacity(state: &KylverState, root: &WlSurface) -> u8 {
+    let mut any_mapped = false;
     let mut any_visible = false;
     let mut min_alpha = 1.0_f32;
     for (surf, _) in collect_surface_tree_back_to_front(root, (0, 0)) {
+        let has_size = resolve_committed_surface_size(&surf, state.track_renderer_buffers, None)
+            .is_some_and(|sz| sz.width > 0 && sz.height > 0);
+        if !has_size {
+            continue;
+        }
+        any_mapped = true;
         let alpha = crate::alpha_modifier::surface_alpha_multiplier(&surf);
         if alpha > 0.0 {
             any_visible = true;
         }
         min_alpha = min_alpha.min(alpha);
     }
-    if min_alpha >= 1.0 {
-        u8::MAX
-    } else if !any_visible {
+    if !any_mapped || !any_visible {
         0
+    } else if min_alpha >= 1.0 {
+        u8::MAX
     } else {
         ((min_alpha * 255.0).floor() as u8).clamp(1, 254)
     }
@@ -337,7 +344,7 @@ pub(crate) fn push_layer_surface_blockers(
                 (record.geometry.x, record.geometry.y),
                 (record.geometry.width.max(0), record.geometry.height.max(0)),
             );
-            let opacity_u8 = layer_tree_blocker_opacity(&record.wl_surface);
+            let opacity_u8 = layer_tree_blocker_opacity(state, &record.wl_surface);
             push_layer_blocker(bounds, opacity_u8, caps, blockers);
         }
         let popups_block = record.current.layer == LayerLevel::Overlay || !has_fullscreen;
@@ -357,7 +364,7 @@ pub(crate) fn push_layer_surface_blockers(
                 origin,
                 (popup_geo.size.w.max(0), popup_geo.size.h.max(0)),
             );
-            let opacity_u8 = layer_tree_blocker_opacity(popup_wl);
+            let opacity_u8 = layer_tree_blocker_opacity(state, popup_wl);
             push_layer_blocker(bounds, opacity_u8, caps, blockers);
         }
     }
@@ -1119,5 +1126,22 @@ mod tests {
         assert!((rect.width - 100.0).abs() < 1e-3);
         assert!((rect.height - 32.0).abs() < 1e-3);
         let _ = SyncedSurfaceBuffers::default();
+    }
+
+    #[test]
+    fn layer_tree_blocker_opacity_ignores_unmapped_surfaces() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+        let (_client_wl, _ls_id, rec_id) =
+            client.create_mapped_layer(&mut display, &mut state, 2, "unmapped-child", (100, 32), 0);
+        let root_wl = state
+            .layer_shell
+            .record(rec_id)
+            .expect("record")
+            .wl_surface
+            .clone();
+        assert_eq!(layer_tree_blocker_opacity(&state, &root_wl), u8::MAX);
+        crate::alpha_modifier::set_test_alpha_multiplier(&root_wl, Some(0));
+        assert_eq!(layer_tree_blocker_opacity(&state, &root_wl), 0);
     }
 }

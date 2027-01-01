@@ -38,6 +38,10 @@ pub enum ProbeKind {
     CommitTimingShortRealWakeup,
     PureModelDifferential,
     FifoAndTimerStaleSnapshotSuperseded,
+    TimerHeapBoundedAndCleared,
+    SyncSubsurfaceSetThenDesyncWait,
+    UnmapAndChildDestroyFlushBlockerCleared,
+    LockSurfaceSubsurfaceAndDpmsVisibility,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +88,7 @@ pub enum FramePacingAction {
     ToggleWorkspaceHidden(bool),
     PollOutputUnavailable,
     ClearAllDpmsOff,
+    FlushPendingCleared,
     RecreateOrDestroySlot {
         slot: u8,
     },

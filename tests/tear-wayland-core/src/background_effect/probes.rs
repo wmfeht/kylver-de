@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_compositor::background_effect::surface_blur_rects_and_id;
+use std::sync::Arc;
+
+use kylver_compositor::background_effect::{
+    MAX_BLUR_REGION_RECTS, MAX_RAW_BLUR_REGION_OPS, coalesce_rects_to_cap,
+    surface_blur_rects_and_id,
+};
 use kylver_compositor::state::{ClientState, KylverState};
 use kylver_core::Rect;
 use smithay::reexports::wayland_server::{Client, Display};
@@ -94,6 +99,16 @@ pub fn run_probe(app: &mut BackgroundEffectApp, kind: BgProbeKind) -> Result<(),
             &mut app.state,
             app.theme.expected_capability(),
         ),
+        BgProbeKind::RawRegionOpsCappedAndArcCached => {
+            probe_raw_ops_capped_and_arc_cached(&mut probe, &mut app.display, &mut app.state)
+        }
+        BgProbeKind::SubtractSplitTailAndClientCapCoalesce => {
+            probe_subtract_split_tail_and_client_cap_coalesce(
+                &mut probe,
+                &mut app.display,
+                &mut app.state,
+            )
+        }
     }
 }
 
@@ -272,7 +287,7 @@ fn probe_manager_destroy_keeps_effect(
     let (_, rects) = surface_blur_rects_and_id(&srv_surf, (100, 80)).ok_or_else(|| {
         Failure::assert("probe-mgr2-blur", "effect cleared after manager destroy")
     })?;
-    if rects != vec![Rect::new(0.0, 0.0, 50.0, 40.0)] {
+    if rects.as_ref() != [Rect::new(0.0, 0.0, 50.0, 40.0)] {
         return Err(Failure::assert(
             "probe-mgr2-rects",
             format!("unexpected rects after manager destroy: {rects:?}"),
@@ -291,6 +306,198 @@ fn probe_manager_destroy_keeps_effect(
     }
     let _ = surf.id();
     buf.destroy();
+    surf.destroy();
+    let _ = probe.pump(display, state);
+    Ok(())
+}
+
+fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+fn point_covered(rects: &[Rect], x: f32, y: f32) -> bool {
+    rects.iter().any(|&r| rect_contains(r, x, y))
+}
+
+fn probe_raw_ops_capped_and_arc_cached(
+    probe: &mut IsolatedProbe,
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> Result<(), Failure> {
+    let comp = probe
+        .data
+        .compositor
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-comp", "missing wl_compositor"))?;
+    let mgr = probe
+        .data
+        .bg_mgr
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-mgr", "missing bg_mgr"))?;
+    let surf = comp.create_surface(&probe.qh, ());
+    let effect = mgr.get_background_effect(&surf, &probe.qh, ());
+    let region = comp.create_region(&probe.qh, ());
+    for i in 0..MAX_RAW_BLUR_REGION_OPS {
+        let x = ((i % 32) * 2) as i32;
+        let y = ((i / 32) * 2) as i32;
+        region.add(x, y, 1, 1);
+    }
+    // Sentinel ops beyond MAX_RAW_BLUR_REGION_OPS must be truncated cleanly.
+    region.add(180, 180, 10, 10);
+    for i in 0..127 {
+        region.add((i % 16) * 2, 140 + (i / 16) * 2, 1, 1);
+    }
+    effect.set_blur_region(Some(&region));
+    region.destroy();
+    surf.commit();
+    if let Some(err) = probe.pump(display, state) {
+        return Err(Failure::assert("probe-raw-cap-commit", err));
+    }
+    let srv_surf = server_surface_for(display, &probe.server_client, &surf)
+        .ok_or_else(|| Failure::assert("probe-srv-surf", "missing server wl_surface"))?;
+    let (_, r1) = surface_blur_rects_and_id(&srv_surf, (200, 200))
+        .ok_or_else(|| Failure::assert("probe-raw-cap-rects", "expected cached blur rects"))?;
+    if r1.len() > MAX_BLUR_REGION_RECTS {
+        return Err(Failure::assert(
+            "probe-raw-cap-len",
+            format!("resolved len {} > {MAX_BLUR_REGION_RECTS}", r1.len()),
+        ));
+    }
+    if point_covered(&r1, 185.0, 185.0) {
+        return Err(Failure::assert(
+            "probe-raw-cap-sentinel",
+            "sentinel rect beyond MAX_RAW_BLUR_REGION_OPS was not capped",
+        ));
+    }
+    let (_, r2) = surface_blur_rects_and_id(&srv_surf, (200, 200))
+        .ok_or_else(|| Failure::assert("probe-raw-cap-r2", "expected cached blur rects 2"))?;
+    if !Arc::ptr_eq(&r1, &r2) {
+        return Err(Failure::assert(
+            "probe-raw-arc-cache-hit",
+            "repeated surface_blur_rects_and_id for same size did not reuse cached Arc<[Rect]>",
+        ));
+    }
+    let (_, r3) = surface_blur_rects_and_id(&srv_surf, (180, 180))
+        .ok_or_else(|| Failure::assert("probe-raw-cap-r3", "expected resized blur rects"))?;
+    if Arc::ptr_eq(&r1, &r3) {
+        return Err(Failure::assert(
+            "probe-raw-arc-resize-refresh",
+            "changing surface_size reused stale cached Arc<[Rect]>",
+        ));
+    }
+    let (_, r4) = surface_blur_rects_and_id(&srv_surf, (180, 180))
+        .ok_or_else(|| Failure::assert("probe-raw-cap-r4", "expected resized blur rects 2"))?;
+    if !Arc::ptr_eq(&r3, &r4) {
+        return Err(Failure::assert(
+            "probe-raw-arc-resize-hit",
+            "repeated resized surface_blur_rects_and_id did not reuse cached Arc<[Rect]>",
+        ));
+    }
+    let next_region = comp.create_region(&probe.qh, ());
+    next_region.add(0, 0, 24, 24);
+    effect.set_blur_region(Some(&next_region));
+    next_region.destroy();
+    surf.commit();
+    if let Some(err) = probe.pump(display, state) {
+        return Err(Failure::assert("probe-raw-recommit", err));
+    }
+    let (_, r5) = surface_blur_rects_and_id(&srv_surf, (180, 180))
+        .ok_or_else(|| Failure::assert("probe-raw-cap-r5", "expected updated blur rects"))?;
+    if Arc::ptr_eq(&r4, &r5) || r5.as_ref() != [Rect::new(0.0, 0.0, 24.0, 24.0)] {
+        return Err(Failure::assert(
+            "probe-raw-arc-invalidate",
+            format!("new commit did not invalidate cached Arc<[Rect]>: {r5:?}"),
+        ));
+    }
+    effect.destroy();
+    surf.destroy();
+    let _ = probe.pump(display, state);
+    Ok(())
+}
+
+fn probe_subtract_split_tail_and_client_cap_coalesce(
+    probe: &mut IsolatedProbe,
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> Result<(), Failure> {
+    let comp = probe
+        .data
+        .compositor
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-comp", "missing wl_compositor"))?;
+    let mgr = probe
+        .data
+        .bg_mgr
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-mgr", "missing bg_mgr"))?;
+    let surf = comp.create_surface(&probe.qh, ());
+    let effect = mgr.get_background_effect(&surf, &probe.qh, ());
+    let region = comp.create_region(&probe.qh, ());
+    for i in 0..MAX_BLUR_REGION_RECTS {
+        let x = ((i % 16) * 4) as i32;
+        let y = ((i / 16) * 4) as i32;
+        region.add(x, y, 3, 3);
+    }
+    region.subtract(1, 1, 1, 1);
+    effect.set_blur_region(Some(&region));
+    region.destroy();
+    surf.commit();
+    if let Some(err) = probe.pump(display, state) {
+        return Err(Failure::assert("probe-split-tail-commit", err));
+    }
+    let srv_surf = server_surface_for(display, &probe.server_client, &surf)
+        .ok_or_else(|| Failure::assert("probe-srv-surf", "missing server wl_surface"))?;
+    let (_, resolved) = surface_blur_rects_and_id(&srv_surf, (200, 200))
+        .ok_or_else(|| Failure::assert("probe-split-tail-rects", "expected blur rects"))?;
+    if resolved.len() > MAX_BLUR_REGION_RECTS {
+        return Err(Failure::assert(
+            "probe-split-tail-len",
+            format!("len {} > {MAX_BLUR_REGION_RECTS}", resolved.len()),
+        ));
+    }
+    // Rect 0 corners and tail rect 127 (x=60..63, y=28..31) must remain covered.
+    for (x, y, name) in [
+        (0.5, 0.5, "rect0-tl"),
+        (2.5, 2.5, "rect0-br"),
+        (61.5, 29.5, "rect127"),
+    ] {
+        if !point_covered(&resolved, x, y) {
+            return Err(Failure::assert(
+                "probe-split-tail-missing",
+                format!("{name} ({x},{y}) dropped after Subtract split"),
+            ));
+        }
+    }
+    let client_capped = coalesce_rects_to_cap(&resolved, 16);
+    if client_capped.len() > 16 || !point_covered(&client_capped, 61.5, 29.5) {
+        return Err(Failure::assert(
+            "probe-client-cap-tail",
+            format!(
+                "coalesce_rects_to_cap failed: len={} tail_covered={}",
+                client_capped.len(),
+                point_covered(&client_capped, 61.5, 29.5)
+            ),
+        ));
+    }
+    let disjoint_24: Vec<Rect> = (0..24)
+        .map(|i| Rect::new((i * 10) as f32, ((i % 3) * 12) as f32, 6.0, 6.0))
+        .collect();
+    let coalesced = coalesce_rects_to_cap(&disjoint_24, 16);
+    if coalesced.len() > 16 {
+        return Err(Failure::assert(
+            "probe-coalesce-24-len",
+            format!("expected <= 16 rects, got {}", coalesced.len()),
+        ));
+    }
+    for r in &disjoint_24 {
+        if !point_covered(&coalesced, r.x + r.width * 0.5, r.y + r.height * 0.5) {
+            return Err(Failure::assert(
+                "probe-coalesce-24-coverage",
+                format!("input rect {r:?} lost coverage after coalesce_rects_to_cap"),
+            ));
+        }
+    }
+    effect.destroy();
     surf.destroy();
     let _ = probe.pump(display, state);
     Ok(())

@@ -103,6 +103,7 @@ pub use self::frame_request::{FrameRenderRequest, FrameRenderTarget};
 pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
+pub use self::layer_surfaces::layer_tree_blocker_opacity;
 pub(crate) use self::scanout::non_scanout_occluder_blocker;
 pub(crate) use self::scanout::{
     OutputCaptureScanoutInput, OutputCaptureScanoutMode, classify_output_capture_scanout_mode,
@@ -169,6 +170,8 @@ pub struct StageBSceneHost {
     deco_content_revs: HashMap<u64, u64>,
     next_deco_content_rev: u64,
     ghost_icon_cache: GhostIconCache,
+    window_icon_cache: GhostIconCache,
+    window_icon_paths: HashMap<WindowId, String>,
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
     last_deco_sync_key: Option<DecorationSyncKey>,
@@ -242,6 +245,11 @@ impl StageBSceneHost {
             deco_content_revs: HashMap::new(),
             next_deco_content_rev: 1,
             ghost_icon_cache: GhostIconCache::new(),
+            window_icon_cache: GhostIconCache::with_limits(
+                ghost_icons::MAX_WINDOW_ICON_CACHE_ENTRIES,
+                ghost_icons::MAX_ICON_CACHE_BYTES,
+            ),
+            window_icon_paths: HashMap::new(),
             next_deco_view_id: FROZEN_CAPTURE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
@@ -484,11 +492,17 @@ impl StageBSceneHost {
         }
         self.deco_view_ids.clear();
         self.deco_content_revs.clear();
-        for view_id in self.ghost_icon_cache.clear() {
+        for view_id in self
+            .ghost_icon_cache
+            .clear()
+            .into_iter()
+            .chain(self.window_icon_cache.clear())
+        {
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::ExternalView(view_id));
         }
+        self.window_icon_paths.clear();
         self.last_deco_sync_key = None;
     }
 

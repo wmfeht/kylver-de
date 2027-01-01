@@ -669,3 +669,209 @@ fn abgr8888_and_xbgr8888_icon_buffers_decode_accurately() {
     let (_, _, rgba_x) = decode_png_rgba(&path_x);
     assert_eq!(&rgba_x[..4], &[0x66, 0x55, 0x44, 0xFF]);
 }
+
+#[test]
+fn freeze_clears_builder_quota_and_live_icon_cap_rejects_excess_buffers() {
+    let (mut display, mut state) = test_state("kylver-icon-quota", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    let px = solid_pixels_u32(16, 16, 0xFFAA_BBCC);
+    let (_f, _p, buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+    icon.add_buffer(&buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (1, 16 * 16 * 4)
+    );
+
+    // Freezing releases non-best builder bytes while keeping best_rgba retained in the quota.
+    mgr.set_icon(&toplevel, Some(&icon));
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (1, 16 * 16 * 4)
+    );
+    assert_eq!(
+        state.toplevel_icon.cached_file_count(),
+        0,
+        "PNG encode/write is deferred until commit"
+    );
+
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 1);
+
+    // Creating beyond MAX_ICONS_PER_CLIENT rejects add_buffer on the over-quota handle.
+    let mut icons = vec![icon];
+    for _ in 1..crate::toplevel_icon::MAX_ICONS_PER_CLIENT {
+        icons.push(mgr.create_icon(&qh, ()));
+    }
+    let overflow = mgr.create_icon(&qh, ());
+    overflow.add_buffer(&buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let err = conn.protocol_error().expect("expected over-quota error");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+    for handle in icons {
+        handle.destroy();
+    }
+    overflow.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.watcher_count(), 0);
+}
+
+#[test]
+fn identical_icon_buffers_deduplicate_png_files_and_unmapped_set_icon_skips_disk() {
+    let (mut display, mut state) = test_state("kylver-icon-dedup", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let wm = client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let px = solid_pixels_u32(16, 16, 0xFF00_EE44);
+    let (_f, _p, buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+
+    // Unmapped commit must not write a PNG file to disk.
+    let unmapped_surf = comp.create_surface(&qh, ());
+    let unmapped_xdg = wm.get_xdg_surface(&unmapped_surf, &qh, ());
+    let unmapped_tl = unmapped_xdg.get_toplevel(&qh, ());
+    let i0 = mgr.create_icon(&qh, ());
+    i0.add_buffer(&buf, 1);
+    mgr.set_icon(&unmapped_tl, Some(&i0));
+    unmapped_surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 0);
+
+    // Two mapped windows with identical icon bytes share one cached PNG file.
+    let (s1, _x1, tl1, _f1, _p1, _b1) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let (s2, _x2, tl2, _f2, _p2, _b2) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let i1 = mgr.create_icon(&qh, ());
+    i1.add_buffer(&buf, 1);
+    mgr.set_icon(&tl1, Some(&i1));
+    s1.commit();
+    let i2 = mgr.create_icon(&qh, ());
+    i2.add_buffer(&buf, 1);
+    mgr.set_icon(&tl2, Some(&i2));
+    s2.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 1);
+
+    // Removing one window keeps the shared PNG alive until the second window closes.
+    tl1.destroy();
+    s1.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 1);
+
+    tl2.destroy();
+    s2.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 0);
+}
+
+#[test]
+fn retained_best_rgba_quota_tracks_frozen_and_unmapped_destroyed_icons() {
+    use crate::toplevel_icon::{MAX_PENDING_BYTES_PER_CLIENT, MAX_TOPLEVEL_ICON_DIMENSION};
+
+    let dim = MAX_TOPLEVEL_ICON_DIMENSION as i32;
+    let one_icon_bytes = (MAX_TOPLEVEL_ICON_DIMENSION as usize).pow(2) * 4;
+    let max_retained = MAX_PENDING_BYTES_PER_CLIENT / one_icon_bytes;
+
+    let (mut display, mut state) = test_state("kylver-icon-retained", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let wm = client.wm_base.as_ref().expect("wm_base").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let fd = rustix::fs::memfd_create(c"kylver-icon-512", rustix::fs::MemfdFlags::CLOEXEC)
+        .expect("memfd");
+    let file = File::from(fd);
+    file.set_len(one_icon_bytes as u64).expect("set_len");
+    let pool = shm.create_pool(file.as_fd(), one_icon_bytes as i32, &qh, ());
+    let big_buf = pool.create_buffer(0, dim, dim, dim * 4, wl_shm::Format::Argb8888, &qh, ());
+
+    let mut unmapped = Vec::with_capacity(max_retained);
+    for idx in 0..max_retained {
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        let icon = mgr.create_icon(&qh, ());
+        icon.add_buffer(&big_buf, 1);
+        if idx == 0 {
+            icon.add_buffer(&big_buf, 2);
+            pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+            assert_eq!(
+                state.toplevel_icon.client_quota_usage(&sc.id()),
+                (1, one_icon_bytes * 2)
+            );
+        }
+        mgr.set_icon(&tl, Some(&icon));
+        icon.destroy();
+        pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+        assert_eq!(
+            state.toplevel_icon.client_quota_usage(&sc.id()),
+            (0, one_icon_bytes * (idx + 1))
+        );
+        assert_eq!(state.toplevel_icon.cached_file_count(), 0);
+        unmapped.push((surf, xdg, tl));
+    }
+
+    // Destroying one unmapped toplevel releases its retained RGBA bytes immediately.
+    let (s0, x0, tl0) = unmapped.pop().expect("last unmapped");
+    tl0.destroy();
+    x0.destroy();
+    s0.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (0, one_icon_bytes * (max_retained - 1))
+    );
+
+    // Refill to the cap, then confirm an extra icon buffer fails with InvalidBuffer.
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    let refill = mgr.create_icon(&qh, ());
+    refill.add_buffer(&big_buf, 1);
+    mgr.set_icon(&tl, Some(&refill));
+    refill.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (0, MAX_PENDING_BYTES_PER_CLIENT)
+    );
+    unmapped.push((surf, xdg, tl));
+
+    let overflow = mgr.create_icon(&qh, ());
+    let small_px = solid_pixels_u32(16, 16, 0xFF11_2233);
+    let (_fs, _ps, small_buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &small_px);
+    overflow.add_buffer(&small_buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let err = conn
+        .protocol_error()
+        .expect("expected retained quota error");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+
+    drop(unmapped);
+    drop(overflow);
+    drop(small_buf);
+    drop(big_buf);
+    drop(pool);
+    drop(conn);
+    let _ = display.dispatch_clients(&mut state);
+    let _ = display.dispatch_clients(&mut state);
+    assert_eq!(state.toplevel_icon.client_quota_usage(&sc.id()), (0, 0));
+}

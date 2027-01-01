@@ -398,12 +398,13 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
             ],
         }),
         queue_len: 1,
+        launcher_enriched_icons: None,
     };
 
     assert!(enrich_portal_picker_snapshot_from_launcher(
         &mut snap, &launcher
     ));
-    let cands = &snap.active.expect("active").candidates;
+    let cands = &snap.active.as_ref().expect("active").candidates;
     assert_eq!(cands[0].icon_name, None);
     assert_eq!(cands[0].icon_path, None);
     assert_eq!(cands[1].icon_name.as_deref(), Some("notes-dynamic"));
@@ -421,6 +422,53 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
     assert_eq!(
         cands[3].icon_path.as_deref(),
         Some("/usr/share/icons/notes.png")
+    );
+
+    // Updating or clearing the dynamic icon refreshes previously launcher-enriched entries.
+    let mut updated_launcher = launcher.clone();
+    updated_launcher.open_windows[0].icon_path = Some("/run/user/1000/win-2.png".to_owned());
+    assert!(enrich_portal_picker_snapshot_from_launcher(
+        &mut snap,
+        &updated_launcher
+    ));
+    assert_eq!(
+        snap.active.as_ref().expect("active").candidates[1]
+            .icon_path
+            .as_deref(),
+        Some("/run/user/1000/win-2.png")
+    );
+    updated_launcher.open_windows[0].icon_path = None;
+    updated_launcher.open_windows[0].icon_name = None;
+    assert!(enrich_portal_picker_snapshot_from_launcher(
+        &mut snap,
+        &updated_launcher
+    ));
+    assert_eq!(
+        snap.active.as_ref().expect("active").candidates[1].icon_path,
+        None
+    );
+
+    let long_name = "a".repeat(256);
+    assert_eq!(crate::launcher::sanitize_window_icon_name(&long_name), None);
+    assert_eq!(
+        crate::launcher::sanitize_window_icon_name(&"a".repeat(255)),
+        Some("a".repeat(255).as_str())
+    );
+    let parsed = parse_pick_sources_payload(
+        "req-sanitize".to_owned(),
+        "app".to_owned(),
+        "{}",
+        &format!(
+            r#"[{{"id":"w1","kind":"window","title":"T","icon_name":"{long_name}","icon_path":"relative/../bad.png"}},{{"id":"w2","kind":"window","title":"T2","icon_name":"ok-icon","icon_path":"/tmp/ok.png"}}]"#
+        ),
+    )
+    .expect("parse");
+    assert_eq!(parsed.candidates[0].icon_name, None);
+    assert_eq!(parsed.candidates[0].icon_path, None);
+    assert_eq!(parsed.candidates[1].icon_name.as_deref(), Some("ok-icon"));
+    assert_eq!(
+        parsed.candidates[1].icon_path.as_deref(),
+        Some("/tmp/ok.png")
     );
 }
 

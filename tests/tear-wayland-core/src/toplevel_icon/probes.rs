@@ -6,7 +6,8 @@ use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 
 use kylver_compositor::toplevel_icon::{
-    MAX_ICON_BUFFERS, MAX_ICON_SCALE, MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES,
+    MAX_ICON_BUFFERS, MAX_ICON_SCALE, MAX_ICONS_PER_CLIENT, MAX_PENDING_BYTES_PER_CLIENT,
+    MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES,
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use tear_host::Failure;
@@ -23,17 +24,19 @@ use super::{IconProbeKind, ToplevelIconApp};
 use crate::wl_pump::{pump_client_once, pump_server_only};
 
 fn pump_probe(app: &mut ToplevelIconApp, cli: &mut ConnectedIconClient) -> Option<String> {
-    let mut first_err = None;
+    pump_probe_all(app, cli).into_iter().next()
+}
+
+fn pump_probe_all(app: &mut ToplevelIconApp, cli: &mut ConnectedIconClient) -> Vec<String> {
+    let mut errs = Vec::new();
     for _ in 0..8 {
         let _ = cli.conn.flush();
         pump_server_only(&mut app.display, &mut app.state);
-        if let Some(err) = pump_client_once(&cli.conn, &mut cli.queue, &mut cli.data)
-            && first_err.is_none()
-        {
-            first_err = Some(err);
+        if let Some(err) = pump_client_once(&cli.conn, &mut cli.queue, &mut cli.data) {
+            errs.push(err);
         }
     }
-    first_err
+    errs
 }
 
 fn expect_error_code(err: Option<String>, expected_code: u32, label: &str) -> Result<(), Failure> {
@@ -279,11 +282,22 @@ fn run_invalid_buffer_probe(
             file.set_len(0)
                 .map_err(|e| Failure::assert("trunc", format!("{e}")))?;
             icon.add_buffer(&buf, 1);
-            expect_error_code(
-                pump_probe(app, cli),
-                wl_shm::Error::InvalidFd as u32,
-                "probe-truncated-shm",
-            )
+            let errs = pump_probe_all(app, cli);
+            if errs.iter().any(|m| m.contains("xdg_toplevel_icon_v1")) {
+                return Err(Failure::assert(
+                    "probe-truncated-shm-conflict",
+                    format!("BadMap posted conflicting xdg_toplevel_icon_v1 error: {errs:?}"),
+                ));
+            }
+            let invalid_fd = wl_shm::Error::InvalidFd as u32;
+            let needle = format!("code: {invalid_fd}");
+            if errs.is_empty() || !errs.iter().all(|m| m.contains(&needle)) {
+                return Err(Failure::assert(
+                    "probe-truncated-shm",
+                    format!("expected only wl_shm InvalidFd ({needle}), got {errs:?}"),
+                ));
+            }
+            Ok(())
         }
         _ => unreachable!(),
     }
@@ -483,6 +497,7 @@ fn run_lifecycle_probe(
             Ok(())
         }
         IconProbeKind::SharedIconTwoToplevels => {
+            let before_files = app.state.toplevel_icon.cached_file_count();
             let tl1 = map_probe_toplevel(app, cli, "tear-probe-shared-1")?;
             let tl2 = map_probe_toplevel(app, cli, "tear-probe-shared-2")?;
             let icon = mgr.create_icon(&qh, ());
@@ -516,21 +531,33 @@ fn run_lifecycle_probe(
                     .window_icon_path(w2)
                     .ok_or_else(|| Failure::assert("probe-shared-p2", "missing p2"))?,
             );
-            if p1 == p2 {
+            if p1 != p2 {
                 return Err(Failure::assert(
-                    "probe-shared-same-path",
-                    "distinct toplevels must not share cached PNG path",
+                    "probe-shared-dedup-path",
+                    format!(
+                        "identical icon buffers must deduplicate PNG path: p1={p1:?} p2={p2:?}"
+                    ),
+                ));
+            }
+            if app.state.toplevel_icon.cached_file_count() != before_files + 1 {
+                return Err(Failure::assert(
+                    "probe-shared-dedup-count",
+                    format!(
+                        "expected {} cached files, got {}",
+                        before_files + 1,
+                        app.state.toplevel_icon.cached_file_count()
+                    ),
                 ));
             }
             tl1.destroy();
             let _ = pump_probe(app, cli);
-            if p1.exists() || !p2.exists() {
+            if !p2.exists() || app.state.toplevel_icon.cached_file_count() != before_files + 1 {
                 return Err(Failure::assert(
-                    "probe-shared-unlink",
+                    "probe-shared-refcount-alive",
                     format!(
-                        "expected p1 gone & p2 alive: p1={} p2={}",
-                        p1.exists(),
-                        p2.exists()
+                        "shared PNG must remain alive until second toplevel closes: exists={} count={}",
+                        p2.exists(),
+                        app.state.toplevel_icon.cached_file_count()
                     ),
                 ));
             }
@@ -543,8 +570,15 @@ fn run_lifecycle_probe(
             }
             tl2.destroy();
             let _ = pump_probe(app, cli);
-            if p2.exists() {
-                return Err(Failure::assert("probe-shared-p2-leak", "p2 PNG leaked"));
+            if p2.exists() || app.state.toplevel_icon.cached_file_count() != before_files {
+                return Err(Failure::assert(
+                    "probe-shared-p2-leak",
+                    format!(
+                        "shared PNG leaked after both toplevels destroyed: exists={} count={}",
+                        p2.exists(),
+                        app.state.toplevel_icon.cached_file_count()
+                    ),
+                ));
             }
             Ok(())
         }
@@ -726,12 +760,388 @@ pub fn run_probe(app: &mut ToplevelIconApp, kind: IconProbeKind) -> Result<(), F
         | IconProbeKind::ManagerDestroyLeavesLiveIcon
         | IconProbeKind::SharedIconTwoToplevels => run_lifecycle_probe(app, &mut cli, kind),
         IconProbeKind::SandboxVisibilityAndIcon => run_sandbox_probe(app, srv.id()),
+        IconProbeKind::PerClientLiveIconCap => run_live_icon_cap_probe(app, &mut cli, srv.id()),
+        IconProbeKind::PendingByteCapAndFreezeClearsBuilder => {
+            run_pending_byte_cap_probe(app, &mut cli, srv.id())
+        }
+        IconProbeKind::DeadWatcherPrunedAndUnmappedDedup => {
+            run_watcher_prune_and_unmapped_dedup_probe(app, &mut cli)
+        }
+        IconProbeKind::RetainedUnmappedRgbaQuota => {
+            run_retained_unmapped_rgba_quota_probe(app, &mut cli, srv.id())
+        }
         IconProbeKind::ClientDisconnectCleanup | IconProbeKind::ClientDisconnectWithActiveIcon => {
             unreachable!()
         }
     };
+    let cid = srv.id();
     drop(cli);
     drop(srv);
     pump_server_only(&mut app.display, &mut app.state);
-    res
+    pump_server_only(&mut app.display, &mut app.state);
+    res?;
+    if matches!(
+        kind,
+        IconProbeKind::PerClientLiveIconCap
+            | IconProbeKind::PendingByteCapAndFreezeClearsBuilder
+            | IconProbeKind::DeadWatcherPrunedAndUnmappedDedup
+            | IconProbeKind::RetainedUnmappedRgbaQuota
+    ) && app.state.toplevel_icon.client_quota_usage(&cid) != (0, 0)
+    {
+        return Err(Failure::assert(
+            "probe-quota-reset-on-disconnect",
+            format!(
+                "expected quota (0, 0) after disconnect, got {:?}",
+                app.state.toplevel_icon.client_quota_usage(&cid)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn run_live_icon_cap_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    client_id: smithay::reexports::wayland_server::backend::ClientId,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let tl = map_probe_toplevel(app, cli, "tear-probe-icon-cap")?;
+    let buf = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF33_4455)?;
+    let mut icons = Vec::with_capacity(MAX_ICONS_PER_CLIENT);
+    for _ in 0..MAX_ICONS_PER_CLIENT {
+        icons.push(mgr.create_icon(&qh, ()));
+    }
+    expect_no_error(pump_probe(app, cli), "probe-cap-create-64")?;
+    if app.state.toplevel_icon.client_quota_usage(&client_id) != (MAX_ICONS_PER_CLIENT, 0) {
+        return Err(Failure::assert(
+            "probe-cap-usage-64",
+            format!(
+                "expected ({MAX_ICONS_PER_CLIENT}, 0), got {:?}",
+                app.state.toplevel_icon.client_quota_usage(&client_id)
+            ),
+        ));
+    }
+
+    // Freeing one slot lets a replacement icon stay within quota.
+    icons.pop().unwrap().destroy();
+    expect_no_error(pump_probe(app, cli), "probe-cap-destroy-one")?;
+    let repl = mgr.create_icon(&qh, ());
+    repl.add_buffer(&buf.buffer, 1);
+    expect_no_error(pump_probe(app, cli), "probe-cap-repl-ok")?;
+    icons.push(repl);
+
+    // The 65th live icon ignores set_name, freezes to None, and rejects add_buffer.
+    let overflow = mgr.create_icon(&qh, ());
+    overflow.set_name("org.example.OverQuota".to_owned());
+    mgr.set_icon(&tl.toplevel, Some(&overflow));
+    tl.wl_surface.commit();
+    expect_no_error(pump_probe(app, cli), "probe-cap-overflow-inert-name")?;
+    let win_id = app
+        .state
+        .find_window_by_app_id("tear-probe-icon-cap")
+        .ok_or_else(|| Failure::assert("probe-cap-win", "missing window"))?;
+    if app.state.toplevel_icon.window_icon_metadata(win_id) != (None, None) {
+        return Err(Failure::assert(
+            "probe-cap-overflow-set-icon",
+            "over-quota icon must resolve to None",
+        ));
+    }
+    overflow.add_buffer(&buf.buffer, 1);
+    expect_error_code(
+        pump_probe(app, cli),
+        xdg_toplevel_icon_v1::Error::InvalidBuffer as u32,
+        "probe-cap-overflow-add-buffer",
+    )
+}
+
+fn run_pending_byte_cap_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    client_id: smithay::reexports::wayland_server::backend::ClientId,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let before_files = app.state.toplevel_icon.cached_file_count();
+    let tl = map_probe_toplevel(app, cli, "tear-probe-byte-cap")?;
+
+    let mut bufs = Vec::new();
+    let mut icons = Vec::new();
+    for _ in 0..4 {
+        bufs.push(create_sparse_shm_buffer(
+            &shm,
+            &qh,
+            MAX_TOPLEVEL_ICON_DIMENSION as i32,
+        )?);
+    }
+    for _ in 0..4 {
+        let icon = mgr.create_icon(&qh, ());
+        for (idx, buf) in bufs.iter().enumerate() {
+            icon.add_buffer(&buf.buffer, (idx + 1) as i32);
+        }
+        icons.push(icon);
+    }
+    expect_no_error(pump_probe(app, cli), "probe-bytes-fill-16m")?;
+    let usage = app.state.toplevel_icon.client_quota_usage(&client_id);
+    if usage != (4, MAX_PENDING_BYTES_PER_CLIENT) {
+        return Err(Failure::assert(
+            "probe-bytes-usage-16m",
+            format!("expected (4, {MAX_PENDING_BYTES_PER_CLIENT}), got {usage:?}"),
+        ));
+    }
+
+    // Freezing icon 0 drops its 3 non-best buffers (3 MiB) and retains best_rgba (1 MiB) without writing to disk yet.
+    mgr.set_icon(&tl.toplevel, Some(&icons[0]));
+    expect_no_error(pump_probe(app, cli), "probe-bytes-freeze-0")?;
+    let after_freeze = app.state.toplevel_icon.client_quota_usage(&client_id);
+    if after_freeze != (4, 13 * 1024 * 1024) {
+        return Err(Failure::assert(
+            "probe-bytes-after-freeze",
+            format!("expected (4, 13MiB) after freeze, got {after_freeze:?}"),
+        ));
+    }
+    if app.state.toplevel_icon.cached_file_count() != before_files {
+        return Err(Failure::assert(
+            "probe-bytes-deferred-encode",
+            "freeze must defer PNG encode until commit",
+        ));
+    }
+
+    // Re-fill back to 16 MiB with 3 buffers on icon 4, then overflow on icon 5.
+    let icon4 = mgr.create_icon(&qh, ());
+    for (idx, buf) in bufs.iter().take(3).enumerate() {
+        icon4.add_buffer(&buf.buffer, (idx + 1) as i32);
+    }
+    expect_no_error(pump_probe(app, cli), "probe-bytes-refill-16m")?;
+    let small = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_1122)?;
+    let icon5 = mgr.create_icon(&qh, ());
+    icon5.add_buffer(&small.buffer, 1);
+    expect_error_code(
+        pump_probe(app, cli),
+        xdg_toplevel_icon_v1::Error::InvalidBuffer as u32,
+        "probe-bytes-overflow-error",
+    )
+}
+
+fn run_watcher_prune_and_unmapped_dedup_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let comp = cli.data.compositor.clone().unwrap();
+    let wm = cli.data.wm_base.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let before_files = app.state.toplevel_icon.cached_file_count();
+    let before_watchers = app.state.toplevel_icon.watcher_count();
+
+    // Unmapped set_icon + commit must skip disk PNG encode.
+    let unmapped_wl = comp.create_surface(&qh, ());
+    let unmapped_xdg = wm.get_xdg_surface(&unmapped_wl, &qh, ());
+    let unmapped_tl = unmapped_xdg.get_toplevel(&qh, ());
+    let buf = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF55_AA33)?;
+    let icon_unmapped = mgr.create_icon(&qh, ());
+    icon_unmapped.add_buffer(&buf.buffer, 1);
+    mgr.set_icon(&unmapped_tl, Some(&icon_unmapped));
+    unmapped_wl.commit();
+    expect_no_error(pump_probe(app, cli), "probe-unmapped-commit")?;
+    if app.state.toplevel_icon.cached_file_count() != before_files {
+        return Err(Failure::assert(
+            "probe-unmapped-wrote-disk",
+            "unmapped toplevel set_icon must not write PNG to disk",
+        ));
+    }
+    icon_unmapped.destroy();
+    unmapped_tl.destroy();
+    unmapped_xdg.destroy();
+    unmapped_wl.destroy();
+    expect_no_error(pump_probe(app, cli), "probe-unmapped-destroy")?;
+
+    // Two distinct icon objects with identical RGBA pixels (different scale/name) share one PNG.
+    let tl1 = map_probe_toplevel(app, cli, "tear-probe-dedup-1")?;
+    let tl2 = map_probe_toplevel(app, cli, "tear-probe-dedup-2")?;
+    let i1 = mgr.create_icon(&qh, ());
+    i1.set_name("org.example.One".to_owned());
+    i1.add_buffer(&buf.buffer, 1);
+    let i2 = mgr.create_icon(&qh, ());
+    i2.set_name("org.example.Two".to_owned());
+    i2.add_buffer(&buf.buffer, 2);
+    expect_no_error(pump_probe(app, cli), "probe-dedup-watch")?;
+    if app.state.toplevel_icon.watcher_count() != before_watchers + 2 {
+        return Err(Failure::assert(
+            "probe-watcher-two",
+            format!(
+                "expected {} watchers, got {}",
+                before_watchers + 2,
+                app.state.toplevel_icon.watcher_count()
+            ),
+        ));
+    }
+    mgr.set_icon(&tl1.toplevel, Some(&i1));
+    mgr.set_icon(&tl2.toplevel, Some(&i2));
+    tl1.wl_surface.commit();
+    tl2.wl_surface.commit();
+    expect_no_error(pump_probe(app, cli), "probe-dedup-commit")?;
+    let w1 = app
+        .state
+        .find_window_by_app_id("tear-probe-dedup-1")
+        .ok_or_else(|| Failure::assert("probe-dedup-w1", "missing w1"))?;
+    let w2 = app
+        .state
+        .find_window_by_app_id("tear-probe-dedup-2")
+        .ok_or_else(|| Failure::assert("probe-dedup-w2", "missing w2"))?;
+    let p1 = app
+        .state
+        .toplevel_icon
+        .window_icon_path(w1)
+        .map(PathBuf::from);
+    let p2 = app
+        .state
+        .toplevel_icon
+        .window_icon_path(w2)
+        .map(PathBuf::from);
+    if p1.is_none() || p1 != p2 || app.state.toplevel_icon.cached_file_count() != before_files + 1 {
+        return Err(Failure::assert(
+            "probe-dedup-distinct-icons",
+            format!(
+                "distinct icons with identical pixels must dedup: p1={p1:?} p2={p2:?} count={}",
+                app.state.toplevel_icon.cached_file_count()
+            ),
+        ));
+    }
+
+    // Close toplevels first to confirm dedup refcount cleanup before triggering NoBuffer.
+    tl1.destroy();
+    tl2.destroy();
+    expect_no_error(pump_probe(app, cli), "probe-dedup-close-tls")?;
+    if app.state.toplevel_icon.cached_file_count() != before_files {
+        return Err(Failure::assert(
+            "probe-dedup-cleanup",
+            "cached file count not restored after cleanup",
+        ));
+    }
+
+    // Destroying i1 prunes its watcher before destroying buf triggers NoBuffer on i2.
+    i1.destroy();
+    expect_no_error(pump_probe(app, cli), "probe-watcher-prune-i1")?;
+    if app.state.toplevel_icon.watcher_count() != before_watchers + 1 {
+        return Err(Failure::assert(
+            "probe-watcher-after-prune",
+            format!(
+                "expected {} watchers after i1 destroy, got {}",
+                before_watchers + 1,
+                app.state.toplevel_icon.watcher_count()
+            ),
+        ));
+    }
+    buf.destroy();
+    expect_error_code(
+        pump_probe(app, cli),
+        xdg_toplevel_icon_v1::Error::NoBuffer as u32,
+        "probe-watcher-i2-nobuf",
+    )?;
+    if app.state.toplevel_icon.watcher_count() != before_watchers {
+        return Err(Failure::assert(
+            "probe-watcher-empty",
+            "expected dead watchers cleared after buffer destroy",
+        ));
+    }
+    Ok(())
+}
+
+fn run_retained_unmapped_rgba_quota_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    client_id: smithay::reexports::wayland_server::backend::ClientId,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let comp = cli.data.compositor.clone().unwrap();
+    let wm = cli.data.wm_base.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let before_files = app.state.toplevel_icon.cached_file_count();
+    let one_icon_bytes = (MAX_TOPLEVEL_ICON_DIMENSION as usize).pow(2) * 4;
+    let max_retained = MAX_PENDING_BYTES_PER_CLIENT / one_icon_bytes;
+    let big_buf = create_sparse_shm_buffer(&shm, &qh, MAX_TOPLEVEL_ICON_DIMENSION as i32)?;
+
+    let mut unmapped = Vec::with_capacity(max_retained);
+    for idx in 0..max_retained {
+        let wl = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&wl, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        let icon = mgr.create_icon(&qh, ());
+        icon.add_buffer(&big_buf.buffer, 1);
+        if idx == 0 {
+            icon.add_buffer(&big_buf.buffer, 2);
+            expect_no_error(pump_probe(app, cli), "probe-retained-two-bufs")?;
+            let pre_freeze = app.state.toplevel_icon.client_quota_usage(&client_id);
+            if pre_freeze != (1, one_icon_bytes * 2) {
+                return Err(Failure::assert(
+                    "probe-retained-pre-freeze",
+                    format!("expected (1, 2MiB), got {pre_freeze:?}"),
+                ));
+            }
+        }
+        mgr.set_icon(&tl, Some(&icon));
+        icon.destroy();
+        expect_no_error(pump_probe(app, cli), "probe-retained-set-and-destroy")?;
+        let usage = app.state.toplevel_icon.client_quota_usage(&client_id);
+        let expected = (0, one_icon_bytes * (idx + 1));
+        if usage != expected {
+            return Err(Failure::assert(
+                "probe-retained-usage",
+                format!("step {idx}: expected {expected:?}, got {usage:?}"),
+            ));
+        }
+        if app.state.toplevel_icon.cached_file_count() != before_files {
+            return Err(Failure::assert(
+                "probe-retained-no-disk",
+                "unmapped retained icon must not write PNG to disk",
+            ));
+        }
+        unmapped.push((wl, xdg, tl));
+    }
+
+    // Destroying one unmapped toplevel drops its retained RGBA lease immediately.
+    let (wl0, xdg0, tl0) = unmapped.pop().unwrap();
+    tl0.destroy();
+    xdg0.destroy();
+    wl0.destroy();
+    expect_no_error(pump_probe(app, cli), "probe-retained-drop-one")?;
+    let after_drop = app.state.toplevel_icon.client_quota_usage(&client_id);
+    if after_drop != (0, one_icon_bytes * (max_retained - 1)) {
+        return Err(Failure::assert(
+            "probe-retained-after-drop",
+            format!("expected (0, 15MiB), got {after_drop:?}"),
+        ));
+    }
+
+    // Re-fill back to the cap via another unmapped toplevel, then overflow on the next add_buffer.
+    let wl = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&wl, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    let refill = mgr.create_icon(&qh, ());
+    refill.add_buffer(&big_buf.buffer, 1);
+    mgr.set_icon(&tl, Some(&refill));
+    refill.destroy();
+    expect_no_error(pump_probe(app, cli), "probe-retained-refill")?;
+    unmapped.push((wl, xdg, tl));
+    let at_cap = app.state.toplevel_icon.client_quota_usage(&client_id);
+    if at_cap != (0, MAX_PENDING_BYTES_PER_CLIENT) {
+        return Err(Failure::assert(
+            "probe-retained-at-cap",
+            format!("expected (0, {MAX_PENDING_BYTES_PER_CLIENT}), got {at_cap:?}"),
+        ));
+    }
+
+    let small = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_1122)?;
+    let overflow = mgr.create_icon(&qh, ());
+    overflow.add_buffer(&small.buffer, 1);
+    expect_error_code(
+        pump_probe(app, cli),
+        xdg_toplevel_icon_v1::Error::InvalidBuffer as u32,
+        "probe-retained-overflow-error",
+    )
 }

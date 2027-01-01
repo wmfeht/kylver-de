@@ -1127,31 +1127,60 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     pace_inactive_workspace_frame_callbacks(rt);
 }
 
+fn predict_slot_next_vblank_clock(
+    vblank_pending: bool,
+    predict: impl FnOnce() -> Option<Instant>,
+    now: Instant,
+    clock_now: Duration,
+) -> Option<Duration> {
+    if vblank_pending {
+        return None;
+    }
+    predict().map(|vb| clock_now.saturating_add(vb.saturating_duration_since(now)))
+}
+
 fn poll_drm_frame_pacing(rt: &mut DrmRuntime) {
+    let has_fifo = rt.state.frame_pacing.active_fifo_count() > 0;
+    let has_timers = rt.state.frame_pacing.pending_timer_count() > 0;
+    if !has_fifo && !has_timers {
+        if rt.state.frame_pacing.has_pending_cleared_clients() {
+            let dh = rt.display_handle.clone();
+            rt.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+        }
+        return;
+    }
     let now = Instant::now();
     let clock_now = crate::presentation::current_clock_duration(rt.state.presentation_clock_id());
-    let sched_cfg = rt.effective_frame_scheduling_config();
-    let mut output_cutoffs = std::collections::HashMap::with_capacity(rt.outputs.len());
-    let mut max_cutoff = clock_now;
     let has_any_output = rt.outputs.values().any(DrmOutputSlot::is_active);
-    for (&output_id, slot) in &rt.outputs {
-        if !slot.is_active() {
-            continue;
+    let mut output_cutoffs = std::collections::HashMap::new();
+    let mut max_cutoff = clock_now;
+    if has_timers {
+        let sched_cfg = rt.effective_frame_scheduling_config();
+        output_cutoffs.reserve(rt.outputs.len());
+        for (&output_id, slot) in &rt.outputs {
+            if !slot.is_active() {
+                continue;
+            }
+            let bypass = slot_bypass_late_latch(&rt.state, slot, rt.slot_async_flip_caps(slot));
+            let may_present_immediately =
+                sched_cfg.frame_scheduling == crate::FrameSchedulingMode::Immediate || bypass;
+            let next_vblank_clock = predict_slot_next_vblank_clock(
+                slot.vblank_pending,
+                || {
+                    slot.scheduler
+                        .predict_next_vblank(now, slot_frame_interval(slot))
+                },
+                now,
+                clock_now,
+            );
+            let cutoff = crate::frame_pacing::commit_timing_latch_cutoff(
+                clock_now,
+                next_vblank_clock,
+                may_present_immediately,
+            );
+            max_cutoff = max_cutoff.max(cutoff);
+            output_cutoffs.insert(output_id, cutoff);
         }
-        let bypass = slot_bypass_late_latch(&rt.state, slot, rt.slot_async_flip_caps(slot));
-        let may_present_immediately =
-            sched_cfg.frame_scheduling == crate::FrameSchedulingMode::Immediate || bypass;
-        let next_vblank_clock = slot
-            .scheduler
-            .predict_next_vblank(now, slot_frame_interval(slot))
-            .map(|vb| clock_now.saturating_add(vb.saturating_duration_since(now)));
-        let cutoff = crate::frame_pacing::commit_timing_latch_cutoff(
-            clock_now,
-            next_vblank_clock,
-            may_present_immediately,
-        );
-        max_cutoff = max_cutoff.max(cutoff);
-        output_cutoffs.insert(output_id, cutoff);
     }
     let dh = rt.display_handle.clone();
     rt.state.poll_frame_pacing_with_cutoff(
@@ -1592,5 +1621,20 @@ mod tests {
             ..active_pending_vblank
         };
         assert!(!should_defer_post_render_output_capture(inactive));
+    }
+
+    #[test]
+    fn commit_timing_vblank_prediction_suppressed_while_flip_pending() {
+        let now = Instant::now();
+        let clock_now = Duration::from_millis(1_000);
+        let vb = now + Duration::from_millis(8);
+        assert_eq!(
+            predict_slot_next_vblank_clock(true, || Some(vb), now, clock_now),
+            None
+        );
+        assert_eq!(
+            predict_slot_next_vblank_clock(false, || Some(vb), now, clock_now),
+            Some(Duration::from_millis(1_008))
+        );
     }
 }

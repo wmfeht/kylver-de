@@ -965,7 +965,6 @@ impl KylverState {
     ) {
         self.ensure_initial_wayland_configure(win_id);
         self.sync_window_metadata(win_id);
-        self.sync_toplevel_icon_on_commit(surface);
         self.sync_window_size_hints(win_id);
         if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
             let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);
@@ -979,6 +978,9 @@ impl KylverState {
         let committed_size = self.resolve_window_committed_size(surface, snap);
         let is_pending = self.pending_toplevel_placement.contains_key(&win_id);
         let first_buffer = is_pending && self.has_mapping_buffer(surface, snap);
+        if !is_pending || first_buffer {
+            self.sync_toplevel_icon_on_commit(surface);
+        }
         let is_dragged = self.toplevel_drag.is_dragged_window(win_id);
         self.apply_committed_window_size(win_id, committed_size, false);
         if is_pending && !is_dragged {

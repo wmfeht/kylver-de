@@ -222,6 +222,7 @@ impl StageBSceneHost {
                 Some((view_id, ExternalTextureRef { view, generation }))
             })
             .chain(self.ghost_icon_cache.external_views())
+            .chain(self.window_icon_cache.external_views())
             .chain(self.wallpaper_blurs.external_views())
             .collect();
         let mut resources = SceneResources {

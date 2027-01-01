@@ -290,7 +290,12 @@ impl KylverState {
         if let Some((_, section)) = self.transparency_rule_match_for_window(id) {
             let theme = self.theme_store.snapshot();
             let trans = &theme.tokens.transparency;
-            let blur_px = effective_blur_px(trans);
+            let blur_px = match section.blur {
+                Some(true) => {
+                    effective_blur_px(trans).max(client_backdrop_blur_px_from_tokens(trans))
+                }
+                _ => effective_blur_px(trans),
+            };
             let ctx = TransparencyContext {
                 is_focused,
                 is_fullscreen,
@@ -324,19 +329,7 @@ impl KylverState {
     #[must_use]
     pub fn client_backdrop_blur_px(&self) -> u32 {
         let theme = self.theme_store.snapshot();
-        let trans = &theme.tokens.transparency;
-        // Bundled opaque presets (including the default `everfjord` theme) set
-        // `enabled = Some(false)` to keep shell chrome opaque while leaving
-        // `frosted_glass` and `backdrop_blur` configured; client-requested blur
-        // should remain available unless `frosted_glass` or `backdrop_blur` disables it.
-        if !trans.frosted_glass {
-            return 0;
-        }
-        if trans.backdrop_blur.is_finite() && trans.backdrop_blur > 0.0 {
-            trans.backdrop_blur.round().clamp(1.0, 64.0) as u32
-        } else {
-            0
-        }
+        client_backdrop_blur_px_from_tokens(&theme.tokens.transparency)
     }
 
     #[must_use]
@@ -465,6 +458,21 @@ fn resolve_rune_glass_transparency(
         blur_px: glass.blur_px.min(MAX_TRANSPARENCY_BLUR_PX),
         native_source: NativeTransparencySource::RuneSurface,
         fullscreen_exempted: false,
+    }
+}
+
+fn client_backdrop_blur_px_from_tokens(trans: &kylver_tokens::TransparencyTokens) -> u32 {
+    // Bundled opaque presets (including the default `everfjord` theme) set
+    // `enabled = Some(false)` to keep shell chrome opaque while leaving
+    // `frosted_glass` and `backdrop_blur` configured; client-requested blur
+    // should remain available unless `frosted_glass` or `backdrop_blur` disables it.
+    if !trans.frosted_glass {
+        return 0;
+    }
+    if trans.backdrop_blur.is_finite() && trans.backdrop_blur > 0.0 {
+        trans.backdrop_blur.round().clamp(1.0, 64.0) as u32
+    } else {
+        0
     }
 }
 

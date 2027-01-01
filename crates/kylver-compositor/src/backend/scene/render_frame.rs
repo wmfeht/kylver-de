@@ -638,6 +638,7 @@ impl StageBSceneHost {
             .values()
             .copied()
             .chain(self.ghost_icon_cache.external_view_generations())
+            .chain(self.window_icon_cache.external_view_generations())
             .chain(self.wallpaper_blurs.external_view_generations())
             .collect();
         let mut pending_items = Vec::with_capacity(prepared.ordered_windows.len() * 8 + 24);

@@ -78,6 +78,40 @@ pub struct PortalCandidate {
     pub icon_path: Option<String>,
 }
 
+const MAX_CANDIDATE_ICON_PATH_BYTES: usize = 4096;
+
+fn sanitize_candidate_icon_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CANDIDATE_ICON_PATH_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_candidates(candidates: &mut [PortalCandidate]) {
+    for candidate in candidates {
+        candidate.icon_name = candidate
+            .icon_name
+            .take()
+            .and_then(|s| crate::launcher::sanitize_window_icon_name(&s).map(str::to_owned));
+        candidate.icon_path = candidate
+            .icon_path
+            .take()
+            .and_then(|s| sanitize_candidate_icon_path(&s));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerOptions {
     #[serde(default = "default_true")]
@@ -214,6 +248,8 @@ pub struct PortalPickerSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<PortalPickerRequest>,
     pub queue_len: usize,
+    #[serde(default, skip)]
+    pub launcher_enriched_icons: Option<(String, std::collections::BTreeSet<String>)>,
 }
 
 fn candidate_window_icon(
@@ -248,22 +284,37 @@ pub fn enrich_portal_picker_snapshot_from_launcher(
     launcher: &crate::launcher::LauncherSnapshot,
 ) -> bool {
     let Some(req) = snapshot.active.as_mut() else {
+        snapshot.launcher_enriched_icons = None;
         return false;
+    };
+    let enriched_ids = match &mut snapshot.launcher_enriched_icons {
+        Some((req_id, ids)) if req_id == &req.request_id => ids,
+        slot => {
+            *slot = Some((req.request_id.clone(), std::collections::BTreeSet::new()));
+            &mut slot.as_mut().expect("just set").1
+        }
     };
     let mut changed = false;
     for candidate in &mut req.candidates {
         if candidate.kind != PortalSourceKind::Window {
             continue;
         }
-        if candidate.icon_name.is_some() || candidate.icon_path.is_some() {
+        let was_enriched = enriched_ids.contains(&candidate.id);
+        if !was_enriched && (candidate.icon_name.is_some() || candidate.icon_path.is_some()) {
             continue;
         }
         let (icon_name, icon_path) =
             candidate_window_icon(candidate, &launcher.open_windows, &launcher.apps);
-        if icon_name.is_some() || icon_path.is_some() {
+        let has_launcher_icon = icon_name.is_some() || icon_path.is_some();
+        if icon_name != candidate.icon_name || icon_path != candidate.icon_path {
             candidate.icon_name = icon_name;
             candidate.icon_path = icon_path;
             changed = true;
+        }
+        if has_launcher_icon {
+            enriched_ids.insert(candidate.id.clone());
+        } else {
+            enriched_ids.remove(&candidate.id);
         }
     }
     changed
@@ -307,7 +358,7 @@ pub fn parse_pick_sources_payload(
             .map_err(|e| PortalPickerDbusError::InvalidArgs(format!("invalid options_json: {e}")))?
     };
 
-    let candidates: Vec<PortalCandidate> = if candidates_json.trim().is_empty() {
+    let mut candidates: Vec<PortalCandidate> = if candidates_json.trim().is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(candidates_json).map_err(|e| {
@@ -325,6 +376,7 @@ pub fn parse_pick_sources_payload(
             "candidate id cannot be empty".to_owned(),
         ));
     }
+    sanitize_candidates(&mut candidates);
 
     Ok(PortalPickerRequest {
         request_id,
@@ -591,7 +643,7 @@ pub fn parse_remote_desktop_payload(
         ));
     }
 
-    let candidates: Vec<PortalCandidate> = if candidates_json.trim().is_empty() {
+    let mut candidates: Vec<PortalCandidate> = if candidates_json.trim().is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(candidates_json).map_err(|e| {
@@ -614,6 +666,7 @@ pub fn parse_remote_desktop_payload(
             "candidate id cannot be empty".to_owned(),
         ));
     }
+    sanitize_candidates(&mut candidates);
 
     Ok(PortalPickerRequest {
         request_id,
@@ -840,6 +893,7 @@ impl PortalPickerState {
         PortalPickerSnapshot {
             active: self.queue.front().map(|entry| entry.request.clone()),
             queue_len: self.queue.len(),
+            launcher_enriched_icons: None,
         }
     }
 }

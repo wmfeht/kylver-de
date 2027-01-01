@@ -77,8 +77,15 @@ struct FifoObjectMarker(AttachedObjectSlot);
 #[derive(Debug, Default)]
 struct CommitTimerObjectMarker(AttachedObjectSlot);
 
+#[derive(Debug, Clone)]
+struct PendingBarrierEntry {
+    barrier_id: u64,
+    barrier: Barrier,
+    created_while_sync: bool,
+}
+
 #[derive(Debug, Default)]
-struct FifoPendingBarrier(Mutex<Option<(u64, Barrier)>>);
+struct FifoPendingBarrier(Mutex<Option<PendingBarrierEntry>>);
 
 #[derive(Debug, Default)]
 struct ActiveFifoBarrierId(AtomicU64);
@@ -129,6 +136,7 @@ pub struct FramePacingState {
     model: FramePacingModel<ObjectId, Client, Barrier>,
     fifo_surfaces: HashMap<ObjectId, Weak<WlSurface>>,
     timer_surfaces: HashMap<ObjectId, Weak<WlSurface>>,
+    pending_cleared_clients: Vec<Client>,
 }
 
 impl FramePacingState {
@@ -144,6 +152,7 @@ impl FramePacingState {
             model: FramePacingModel::new(),
             fifo_surfaces: HashMap::new(),
             timer_surfaces: HashMap::new(),
+            pending_cleared_clients: Vec::new(),
         }
     }
 
@@ -167,6 +176,36 @@ impl FramePacingState {
         self.model.pending_timer_count()
     }
 
+    #[must_use]
+    pub fn has_pending_cleared_clients(&self) -> bool {
+        !self.pending_cleared_clients.is_empty()
+    }
+
+    #[must_use]
+    pub fn tracked_timer_surface_count(&self) -> usize {
+        self.timer_surfaces.len()
+    }
+
+    #[must_use]
+    pub fn timer_heap_len(&self) -> usize {
+        self.model.timer_heap_len()
+    }
+
+    fn queue_cleared_client(&mut self, client: Client) {
+        let client_id = client.id();
+        if self
+            .pending_cleared_clients
+            .iter()
+            .all(|existing| existing.id() != client_id)
+        {
+            self.pending_cleared_clients.push(client);
+        }
+    }
+
+    fn take_pending_cleared_clients(&mut self) -> Vec<Client> {
+        std::mem::take(&mut self.pending_cleared_clients)
+    }
+
     fn track_fifo_surface(&mut self, surface: &WlSurface) {
         self.fifo_surfaces.insert(surface.id(), surface.downgrade());
     }
@@ -184,10 +223,13 @@ impl FramePacingState {
         }
     }
 
-    fn prune_timer_surfaces_if_idle(&mut self) {
+    fn prune_timer_surfaces(&mut self) {
         if self.model.pending_timer_count() == 0 {
             self.timer_surfaces.clear();
+            return;
         }
+        let active_keys = self.model.active_timer_keys();
+        self.timer_surfaces.retain(|id, _| active_keys.contains(id));
     }
 
     fn resolve_surface(&self, surface_id: &ObjectId) -> Option<WlSurface> {
@@ -228,11 +270,16 @@ pub fn has_pending_fifo_set_barrier(states: &SurfaceData) -> bool {
         .set_barrier
 }
 
-fn signal_and_collect_clients(entries: Vec<(Client, Barrier)>) -> Vec<Client> {
+fn signal_and_collect_clients(entries: Vec<(Client, Barrier)>, extra: Vec<Client>) -> Vec<Client> {
     let mut seen = HashSet::new();
     let mut clients = Vec::new();
     for (client, barrier) in entries {
         barrier.signal();
+        if seen.insert(client.id()) {
+            clients.push(client);
+        }
+    }
+    for client in extra {
         if seen.insert(client.id()) {
             clients.push(client);
         }
@@ -287,28 +334,38 @@ fn prepare_fifo_pre_commit(state: &mut KylverState, surface: &WlSurface) {
         return;
     }
 
+    let sync_subsurface = is_sync_subsurface(surface);
     // Consume wait_barrier before creating any new barrier on this commit so a commit that
     // requests both waits on the previous barrier rather than deadlocking on itself.
-    let wait_target = if wait_barrier && !is_sync_subsurface(surface) {
+    let wait_target = if wait_barrier && !sync_subsurface {
         with_states(surface, |states| {
             states
                 .data_map
                 .get::<FifoPendingBarrier>()
                 .and_then(|slot| {
-                    slot.0
+                    let mut guard = slot
+                        .0
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Ignore a barrier created while synchronized until its commit applies.
+                    if guard
+                        .as_ref()
+                        .is_some_and(|entry| !entry.created_while_sync)
+                    {
+                        guard.take()
+                    } else {
+                        None
+                    }
                 })
         })
     } else {
         None
     };
 
-    if let Some((_, barrier)) = wait_target
-        && !barrier.is_signaled()
+    if let Some(entry) = wait_target
+        && !entry.barrier.is_signaled()
     {
-        add_blocker(surface, barrier);
+        add_blocker(surface, entry.barrier);
     }
 
     if set_barrier {
@@ -324,7 +381,11 @@ fn prepare_fifo_pre_commit(state: &mut KylverState, surface: &WlSurface) {
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((barrier_id, for_wait));
+                    Some(PendingBarrierEntry {
+                        barrier_id,
+                        barrier: for_wait,
+                        created_while_sync: sync_subsurface,
+                    });
             }
             if let Some(prev) = states
                 .cached_state
@@ -395,9 +456,15 @@ impl KylverState {
         if is_unmap {
             if let Some((_, b)) = applied_barrier {
                 b.signal();
+                if let Some(client) = surface.client() {
+                    self.frame_pacing.queue_cleared_client(client);
+                }
             }
-            if let Some((_, prev)) = self.frame_pacing.model.clear_fifo_for_surface(&surface_id) {
+            if let Some((client, prev)) =
+                self.frame_pacing.model.clear_fifo_for_surface(&surface_id)
+            {
                 prev.signal();
+                self.frame_pacing.queue_cleared_client(client);
             }
             set_active_fifo_barrier_id(surface, 0);
             self.frame_pacing.fifo_surfaces.remove(&surface_id);
@@ -407,6 +474,19 @@ impl KylverState {
         let Some((barrier_id, barrier)) = applied_barrier else {
             return;
         };
+        with_states(surface, |states| {
+            if let Some(slot) = states.data_map.get::<FifoPendingBarrier>() {
+                let mut guard = slot
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.as_mut()
+                    && entry.barrier_id == barrier_id
+                {
+                    entry.created_while_sync = false;
+                }
+            }
+        });
         let Some(client) = surface.client() else {
             barrier.signal();
             return;
@@ -421,8 +501,9 @@ impl KylverState {
             barrier,
             Instant::now(),
         );
-        if let Some((_, prev)) = superseded {
+        if let Some((prev_client, prev)) = superseded {
             prev.signal();
+            self.frame_pacing.queue_cleared_client(prev_client);
         }
         if surface_visible {
             self.needs_redraw = true;
@@ -433,8 +514,16 @@ impl KylverState {
         let cleared = self.frame_pacing.model.remove_surface(surface_id);
         self.frame_pacing.fifo_surfaces.remove(surface_id);
         self.frame_pacing.timer_surfaces.remove(surface_id);
-        for (_, barrier) in cleared {
+        for (client, barrier) in cleared {
             barrier.signal();
+            self.frame_pacing.queue_cleared_client(client);
+        }
+    }
+
+    pub fn flush_pending_frame_pacing_blocker_cleared(&mut self, dh: &DisplayHandle) {
+        let clients = self.frame_pacing.take_pending_cleared_clients();
+        if !clients.is_empty() {
+            notify_clients_blocker_cleared(self, dh, clients);
         }
     }
 
@@ -449,20 +538,43 @@ impl KylverState {
         map
     }
 
-    fn is_surface_visible_for_frame_pacing(&self, surface: &WlSurface) -> bool {
-        if self.session_lock.contains_surface(&surface.id()) {
-            return self.core.is_locked();
+    fn is_output_powered_for_frame_pacing(&self, output_id: OutputId) -> bool {
+        if self.session_lock.is_output_powered_off(output_id) {
+            return false;
+        }
+        self.core
+            .desired_output_power(output_id)
+            .is_none_or(kylver_core::DesiredOutputPower::is_on)
+    }
+
+    pub(crate) fn is_surface_visible_for_frame_pacing(&self, surface: &WlSurface) -> bool {
+        let root = self.resolve_surface_root(surface);
+        let root_id = root.as_ref().map_or_else(|| surface.id(), Resource::id);
+        if self.session_lock.contains_surface(&root_id) {
+            if !self.core.is_locked() {
+                return false;
+            }
+            return self
+                .session_lock
+                .live_surfaces()
+                .find(|entry| entry.lock_surface.wl_surface().id() == root_id)
+                .is_none_or(|entry| self.is_output_powered_for_frame_pacing(entry.output_id));
         }
         if let Some(win_id) = self.window_id_for_surface(surface) {
-            return !self.core.is_locked() && self.is_window_visible(win_id);
+            let on_powered_output = self
+                .core
+                .output_for_window(win_id)
+                .is_none_or(|oid| self.is_output_powered_for_frame_pacing(oid));
+            return !self.core.is_locked() && self.is_window_visible(win_id) && on_powered_output;
         }
-        if let Some(root) = self.resolve_surface_root(surface)
+        if let Some(ref root) = root
             && let Some(record) = self.layer_shell.record_for_surface(&root.id())
         {
             return !self.core.is_locked()
+                && self.is_output_powered_for_frame_pacing(record.output_id)
                 && record.is_visible(self.core.has_fullscreen_on_output(record.output_id));
         }
-        !self.core.is_locked()
+        !self.core.is_locked() && self.core.is_dpms_on()
     }
 
     pub(crate) fn output_for_pacing_surface(&self, surface_id: &ObjectId) -> Option<OutputId> {
@@ -506,8 +618,9 @@ impl KylverState {
                 }
             }
         }
-        if !cleared.is_empty() {
-            let clients = signal_and_collect_clients(cleared);
+        if !cleared.is_empty() || self.frame_pacing.has_pending_cleared_clients() {
+            let extra = self.frame_pacing.take_pending_cleared_clients();
+            let clients = signal_and_collect_clients(cleared, extra);
             notify_clients_blocker_cleared(self, dh, clients);
         }
     }
@@ -536,14 +649,18 @@ impl KylverState {
             cleared.push((client, barrier));
         }
         let clock_now = current_clock_duration(self.presentation_clock_id());
-        cleared.extend(
-            self.frame_pacing
-                .model
-                .poll_commit_timers(clock_now, |_| clock_now),
-        );
-        if !cleared.is_empty() {
-            self.frame_pacing.prune_timer_surfaces_if_idle();
-            let clients = signal_and_collect_clients(cleared);
+        let released_timers = self
+            .frame_pacing
+            .model
+            .poll_commit_timers(clock_now, |_| clock_now);
+        let timers_released = !released_timers.is_empty();
+        cleared.extend(released_timers);
+        if timers_released {
+            self.frame_pacing.prune_timer_surfaces();
+        }
+        if !cleared.is_empty() || self.frame_pacing.has_pending_cleared_clients() {
+            let extra = self.frame_pacing.take_pending_cleared_clients();
+            let clients = signal_and_collect_clients(cleared, extra);
             notify_clients_blocker_cleared(self, dh, clients);
         }
     }
@@ -569,27 +686,30 @@ impl KylverState {
             cleared.push((client, barrier));
         }
 
-        let surface_outputs: HashMap<ObjectId, Option<OutputId>> =
-            if self.frame_pacing.pending_timer_count() > 0 {
-                self.frame_pacing
-                    .timer_surfaces
-                    .keys()
-                    .map(|id| (id.clone(), self.output_for_pacing_surface(id)))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-        let released_timers = self
-            .frame_pacing
-            .model
-            .poll_commit_timers(max_cutoff, |id| {
-                cutoff_for_output(surface_outputs.get(id).copied().flatten())
-            });
+        let released_timers = if self.frame_pacing.pending_timer_count() > 0 {
+            let surface_outputs: HashMap<ObjectId, Option<OutputId>> = self
+                .frame_pacing
+                .timer_surfaces
+                .keys()
+                .map(|id| (id.clone(), self.output_for_pacing_surface(id)))
+                .collect();
+            self.frame_pacing
+                .model
+                .poll_commit_timers(max_cutoff, |id| {
+                    cutoff_for_output(surface_outputs.get(id).copied().flatten())
+                })
+        } else {
+            Vec::new()
+        };
+        let timers_released = !released_timers.is_empty();
         cleared.extend(released_timers);
+        if timers_released {
+            self.frame_pacing.prune_timer_surfaces();
+        }
 
-        if !cleared.is_empty() {
-            self.frame_pacing.prune_timer_surfaces_if_idle();
-            let clients = signal_and_collect_clients(cleared);
+        if !cleared.is_empty() || self.frame_pacing.has_pending_cleared_clients() {
+            let extra = self.frame_pacing.take_pending_cleared_clients();
+            let clients = signal_and_collect_clients(cleared, extra);
             notify_clients_blocker_cleared(self, dh, clients);
         }
     }
@@ -606,8 +726,9 @@ impl KylverState {
         for id in &ids {
             self.frame_pacing.clear_active_surface_marker(id);
         }
-        if !cleared.is_empty() {
-            let clients = signal_and_collect_clients(cleared);
+        if !cleared.is_empty() || self.frame_pacing.has_pending_cleared_clients() {
+            let extra = self.frame_pacing.take_pending_cleared_clients();
+            let clients = signal_and_collect_clients(cleared, extra);
             notify_clients_blocker_cleared(self, dh, clients);
         }
     }
@@ -618,6 +739,9 @@ impl KylverState {
         now: Instant,
         clock_now: Duration,
     ) -> Option<Duration> {
+        if self.frame_pacing.has_pending_cleared_clients() {
+            return Some(Duration::ZERO);
+        }
         if self.frame_pacing.model.is_idle() {
             return None;
         }

@@ -1016,3 +1016,162 @@ fn paused_output_poll_clears_fifo_and_releases_due_commit_timers() {
     assert_eq!(s.state.frame_pacing.pending_timer_count(), 0);
     assert_eq!(surface_content_commit_seq(&server_surface), base_seq + 2);
 }
+
+#[test]
+fn sync_subsurface_set_barrier_then_desync_wait_barrier_does_not_deadlock() {
+    let mut s = PacingSession::new("fifo-sync-desync", ClientState::default());
+    let (parent, _toplevel, parent_server) = s.create_mapped_window();
+    let qh = s.qh();
+    let comp = s.client.compositor.clone().expect("comp");
+    let subcomp = s.client.subcompositor.clone().expect("subcomp");
+    let fifo_mgr = s.client.fifo_mgr.clone().expect("fifo_mgr");
+    let child = comp.create_surface(&qh, ());
+    let sub = subcomp.get_subsurface(&child, &parent, &qh, ());
+    sub.set_sync();
+    let fifo = fifo_mgr.get_fifo(&child, &qh, ());
+    let buf1 = s.make_buffer();
+    let buf2 = s.make_buffer();
+    let base_seq = surface_content_commit_seq(&parent_server);
+
+    fifo.set_barrier();
+    commit_new_buffer(&child, &buf1);
+    assert!(s.pump().is_none());
+
+    sub.set_desync();
+    fifo.wait_barrier();
+    commit_new_buffer(&child, &buf2);
+    assert!(s.pump().is_none());
+    assert_eq!(surface_content_commit_seq(&parent_server), base_seq);
+    assert!(s.state.frame_pacing.active_fifo_count() <= 1);
+    parent.commit();
+    assert!(s.pump().is_none());
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 1);
+}
+
+#[test]
+fn unmap_and_destroy_queue_blocker_cleared_and_timer_surfaces_prune_incrementally() {
+    // 1. Unmap queues blocker_cleared so a waiting commit unblocks on the next poll.
+    {
+        let mut s = PacingSession::new("fifo-unmap-drain", ClientState::default());
+        let (surface, _toplevel, server_surface) = s.create_mapped_window();
+        let qh = s.qh();
+        let fifo = s
+            .client
+            .fifo_mgr
+            .clone()
+            .expect("fifo_mgr")
+            .get_fifo(&surface, &qh, ());
+        let buf1 = s.make_buffer();
+        let base_seq = surface_content_commit_seq(&server_surface);
+
+        fifo.set_barrier();
+        commit_new_buffer(&surface, &buf1);
+        assert!(s.pump().is_none());
+        assert_eq!(s.state.frame_pacing.active_fifo_count(), 1);
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        assert!(s.pump().is_none());
+        assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
+        assert!(s.state.frame_pacing.has_pending_cleared_clients());
+        let dh = s.display.handle();
+        s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+        assert!(!s.state.frame_pacing.has_pending_cleared_clients());
+        assert!(surface_content_commit_seq(&server_surface) >= base_seq);
+    }
+
+    // 2. DPMS off hides output surfaces from frame-pacing visibility.
+    {
+        let mut s = PacingSession::new("fifo-dpms-vis", ClientState::default());
+        let (_surface, _toplevel, server_surface) = s.create_mapped_window();
+        let out_id = s.state.core.focused_output();
+        s.state.dispatch(Action::SetOutputDpms {
+            output: out_id,
+            mode: kylver_core::DpmsMode::Off,
+        });
+        assert!(!s.state.is_surface_visible_for_frame_pacing(&server_surface));
+        s.state.dispatch(Action::SetOutputDpms {
+            output: out_id,
+            mode: kylver_core::DpmsMode::On,
+        });
+        assert!(s.state.is_surface_visible_for_frame_pacing(&server_surface));
+    }
+
+    // 3. Releasing one surface's timer prunes timer_surfaces while far-future timer remains.
+    {
+        let mut s = PacingSession::new("ct-prune-inc", ClientState::default());
+        let (s1, _t1, _srv1) = s.create_mapped_window();
+        let (s2, _t2, _srv2) = s.create_mapped_window();
+        let qh = s.qh();
+        let mgr = s.client.commit_timing_mgr.clone().expect("mgr");
+        let timer1 = mgr.get_timer(&s1, &qh, ());
+        let timer2 = mgr.get_timer(&s2, &qh, ());
+        let buf1 = s.make_buffer();
+        let buf2 = s.make_buffer();
+        let now_clock = current_clock_duration(s.state.presentation_clock_id());
+
+        let (hi1, lo1, ns1) = split_clock_wire(now_clock + Duration::from_millis(20));
+        timer1.set_timestamp(hi1, lo1, ns1);
+        commit_new_buffer(&s1, &buf1);
+        let (hi2, lo2, ns2) = split_clock_wire(now_clock + Duration::from_secs(60));
+        timer2.set_timestamp(hi2, lo2, ns2);
+        commit_new_buffer(&s2, &buf2);
+        assert!(s.pump().is_none());
+        assert_eq!(s.state.frame_pacing.tracked_timer_surface_count(), 2);
+
+        let dh = s.display.handle();
+        let cutoff = now_clock + Duration::from_millis(50);
+        s.state
+            .poll_frame_pacing_with_cutoff(Instant::now(), cutoff, true, |_| cutoff, &dh);
+        assert_eq!(s.state.frame_pacing.pending_timer_count(), 1);
+        assert_eq!(s.state.frame_pacing.tracked_timer_surface_count(), 1);
+
+        s2.destroy();
+        assert!(s.pump().is_none());
+        assert!(s.state.frame_pacing.has_pending_cleared_clients());
+        s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+        assert!(!s.state.frame_pacing.has_pending_cleared_clients());
+    }
+}
+
+#[test]
+fn blocked_unmap_set_barrier_wakes_queued_wait_barrier() {
+    let mut s = PacingSession::new("fifo-unmap-set-wait", ClientState::default());
+    let (surface, _toplevel, server_surface) = s.create_mapped_window();
+    let qh = s.qh();
+    let fifo = s
+        .client
+        .fifo_mgr
+        .clone()
+        .expect("fifo_mgr")
+        .get_fifo(&surface, &qh, ());
+    let buf2 = s.make_buffer();
+    let srv_id = server_surface.id();
+
+    let acq = smithay::wayland::compositor::Barrier::new(false);
+    smithay::wayland::compositor::add_blocker(&server_surface, acq.clone());
+    fifo.set_barrier();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    fifo.wait_barrier();
+    commit_new_buffer(&surface, &buf2);
+    assert!(s.pump().is_none());
+
+    let dh = s.display.handle();
+    acq.signal();
+    if let Some(cli) = server_surface.client()
+        && let Some(cs) = cli.get_data::<ClientState>()
+    {
+        cs.compositor_state.blocker_cleared(&mut s.state, &dh);
+    }
+    assert!(s.state.frame_pacing.has_pending_cleared_clients());
+    s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+    assert!(s.pump().is_none());
+    let remapped = s
+        .state
+        .windows
+        .values()
+        .any(|w| w.wl_surface().is_some_and(|ws| ws.id() == srv_id));
+    assert!(remapped, "queued wait_barrier commit must not strand");
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
+}

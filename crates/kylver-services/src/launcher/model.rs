@@ -225,10 +225,13 @@ pub struct ResolvedWindowIcon {
     pub icon_path: Option<String>,
 }
 
+pub const MAX_WINDOW_ICON_NAME_BYTES: usize = 255;
+
 #[must_use]
 pub fn sanitize_window_icon_name(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed.len() > MAX_WINDOW_ICON_NAME_BYTES
         || trimmed.starts_with('.')
         || trimmed.contains(['/', '\\', '\0'])
         || trimmed.contains("..")

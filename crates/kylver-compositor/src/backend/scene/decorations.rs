@@ -345,7 +345,7 @@ fn decoration_compile_size(pose: &WindowPose) -> (u32, u32) {
 }
 
 fn collect_primary_sync_entries(
-    state: &KylverState,
+    state: &mut KylverState,
     overview_active: bool,
     seen_ids: &mut HashSet<WindowId>,
 ) -> Vec<SyncWindowEntry> {
@@ -376,13 +376,13 @@ fn collect_primary_sync_entries(
             outgoing: entry.outgoing,
             title,
             app_id,
-            icon_path: state
-                .toplevel_icon
-                .window_icon_path(entry.id)
-                .map(str::to_owned),
+            icon_path: None,
             badge,
             tab_strip,
         });
+    }
+    for entry in &mut entries {
+        entry.icon_path = state.toplevel_icon.overview_icon_path(entry.id);
     }
     entries
 }
@@ -514,10 +514,7 @@ fn collect_entries_for_secondary_output(
             outgoing: false,
             title,
             app_id,
-            icon_path: state
-                .toplevel_icon
-                .window_icon_path(win.id)
-                .map(str::to_owned),
+            icon_path: state.toplevel_icon.overview_icon_path(win.id),
             badge,
             tab_strip,
         });
@@ -675,7 +672,8 @@ impl StageBSceneHost {
             .unwrap_or(entry.vis_w)
             .min(build.overview.out_w)
             .max(1);
-        let label_icon_view = self.load_ghost_icon_for_path(build.ctx, entry.icon_path.as_deref());
+        let label_icon_view =
+            self.load_window_icon_for_window(build.ctx, entry.id, entry.icon_path.as_deref());
         let spec = WindowLabelSpec {
             window_id: entry.id,
             title: entry.title,
@@ -832,6 +830,9 @@ impl StageBSceneHost {
         for removed in self.decoration_host.prune_windows(&live_ids) {
             self.evict_decoration_view_id(removed);
         }
+        self.prune_window_icons(&live_ids);
+        self.window_icon_cache.begin_pass();
+        self.ghost_icon_cache.begin_pass();
 
         let mut seen_ids = HashSet::new();
         let mut entries = collect_primary_sync_entries(state, viewport.active, &mut seen_ids);
@@ -874,6 +875,8 @@ impl StageBSceneHost {
             can_confirm_empty_preview: overview_can_confirm_empty_preview(state.core.overview()),
         };
         let keep = self.sync_overview_decorations(state, (&ov_ctx, &next_plans), &mut updated);
+        self.window_icon_cache.end_pass();
+        self.ghost_icon_cache.end_pass();
         self.evict_stale_decorations(&next_plans, (viewport.active, &keep));
         self.window_decorations = next_plans;
         updated

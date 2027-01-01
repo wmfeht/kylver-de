@@ -2,7 +2,7 @@
 
 use kylver_gpu::wgpu;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Cursor, Read as _},
     path::Path,
@@ -14,6 +14,8 @@ use kylver_gpu::{ExternalTextureRef, VulkanHostContext};
 use super::types::FROZEN_CAPTURE_VIEW_ID;
 
 pub(super) const MAX_GHOST_ICON_CACHE_ENTRIES: usize = 16;
+pub(super) const MAX_WINDOW_ICON_CACHE_ENTRIES: usize = 128;
+pub(super) const MAX_ICON_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_GHOST_ICON_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const MAX_GHOST_ICON_DIMENSION: u32 = 2048;
 pub(super) const MAX_GHOST_ICON_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
@@ -27,6 +29,7 @@ enum GhostIconCacheEntry {
         generation: u64,
         width: u32,
         height: u32,
+        byte_len: usize,
         last_used: u64,
     },
     Unavailable {
@@ -53,22 +56,72 @@ impl GhostIconCacheEntry {
             Self::Unavailable { .. } => None,
         }
     }
+
+    const fn byte_len(&self) -> usize {
+        match self {
+            Self::Loaded { byte_len, .. } => *byte_len,
+            Self::Unavailable { .. } => 0,
+        }
+    }
 }
 
-#[derive(Default)]
 pub(super) struct GhostIconCache {
     entries: HashMap<String, GhostIconCacheEntry>,
+    pinned_keys: HashSet<String>,
+    in_pass: bool,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     access_counter: u64,
     next_generation: u64,
 }
 
+impl Default for GhostIconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GhostIconCache {
     pub(super) fn new() -> Self {
+        Self::with_limits(MAX_GHOST_ICON_CACHE_ENTRIES, MAX_ICON_CACHE_BYTES)
+    }
+
+    pub(super) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            pinned_keys: HashSet::new(),
+            in_pass: false,
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
             access_counter: 0,
             next_generation: 1,
         }
+    }
+
+    pub(super) fn begin_pass(&mut self) {
+        self.pinned_keys.clear();
+        self.in_pass = true;
+    }
+
+    pub(super) fn end_pass(&mut self) {
+        self.pinned_keys.clear();
+        self.in_pass = false;
+    }
+
+    fn pin_if_in_pass(&mut self, key: &str) {
+        if self.in_pass {
+            self.pinned_keys.insert(key.to_owned());
+        }
+    }
+
+    pub(super) fn remove_key(&mut self, key: &str) -> Option<u64> {
+        let trimmed = key.trim();
+        self.pinned_keys.remove(trimmed);
+        let removed = self.entries.remove(trimmed)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+        removed.view_id()
     }
 
     pub(super) fn clear(&mut self) -> Vec<u64> {
@@ -78,6 +131,9 @@ impl GhostIconCache {
             .filter_map(GhostIconCacheEntry::view_id)
             .collect();
         self.entries.clear();
+        self.pinned_keys.clear();
+        self.in_pass = false;
+        self.total_bytes = 0;
         evicted
     }
 
@@ -139,17 +195,22 @@ impl GhostIconCache {
 
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touch(tick);
-            return (cached_entry_info(entry), Vec::new());
+            let info = cached_entry_info(entry);
+            self.pin_if_in_pass(key);
+            return (info, Vec::new());
         }
 
-        let evicted = self.evict_if_full();
+        let mut evicted = self.evict_if_full(0);
         let Some((width, height, rgba)) = decode_png_icon_file(Path::new(key)) else {
             self.entries.insert(
                 key.to_owned(),
                 GhostIconCacheEntry::Unavailable { last_used: tick },
             );
+            self.pin_if_in_pass(key);
             return (None, evicted);
         };
+        let byte_len = rgba.len();
+        evicted.extend(self.evict_if_full(byte_len));
 
         let (texture, view) = upload_ghost_icon_texture(ctx, width, height, &rgba);
         let view_id = *next_view_id;
@@ -157,6 +218,8 @@ impl GhostIconCache {
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
 
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.pin_if_in_pass(key);
         self.entries.insert(
             key.to_owned(),
             GhostIconCacheEntry::Loaded {
@@ -166,27 +229,33 @@ impl GhostIconCache {
                 generation,
                 width,
                 height,
+                byte_len,
                 last_used: tick,
             },
         );
         (Some((view_id, width, height)), evicted)
     }
 
-    fn evict_if_full(&mut self) -> Vec<u64> {
+    fn evict_if_full(&mut self, incoming_bytes: usize) -> Vec<u64> {
         let mut evicted = Vec::new();
-        while self.entries.len() >= MAX_GHOST_ICON_CACHE_ENTRIES {
+        while self.entries.len() >= self.max_entries
+            || (incoming_bytes > 0
+                && self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
             let Some(oldest_key) = self
                 .entries
                 .iter()
+                .filter(|(k, _)| !self.pinned_keys.contains(k.as_str()))
                 .min_by_key(|(_, entry)| entry.last_used())
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest_key)
-                && let Some(view_id) = removed.view_id()
-            {
-                evicted.push(view_id);
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+                if let Some(view_id) = removed.view_id() {
+                    evicted.push(view_id);
+                }
             }
         }
         evicted

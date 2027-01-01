@@ -899,7 +899,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     })
                 })
                 .unwrap_or(SsdInsets::ZERO);
-            let popup_blur_px = if item.pose.opacity > 0.01 {
+            let popup_blur_px = if !self.isolating_window && item.pose.opacity > 0.01 {
                 self.client_blur_px
             } else {
                 0

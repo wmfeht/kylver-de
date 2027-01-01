@@ -749,3 +749,45 @@ fn empty_preview_hint_redraws_when_selection_blocks_confirm() {
     assert_ne!(blocked_key, preview_key);
     assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
 }
+
+#[test]
+fn window_icon_cache_is_separate_from_ghost_cache_and_evicts_superseded_paths() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ctx = panel_host.context();
+    host.window_icon_cache.begin_pass();
+    let mut paths = Vec::new();
+    for i in 0..20 {
+        let p = dir.path().join(format!("win-{i}-1.png"));
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([i as u8 * 10, 100, 200, 255]));
+        img.save(&p).expect("save icon");
+        let s = p.to_string_lossy().into_owned();
+        let loaded = host.load_window_icon_for_window(ctx, WindowId(i + 1), Some(&s));
+        assert!(loaded.is_some());
+        paths.push(s);
+    }
+    assert_eq!(host.window_icon_cache.loaded_count(), 20);
+    assert_eq!(host.ghost_icon_cache.loaded_count(), 0);
+
+    // Updating window 1 to a new icon path evicts its superseded win-0-1.png entry.
+    let updated = dir.path().join("win-0-2.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .save(&updated)
+        .expect("save updated");
+    let updated_s = updated.to_string_lossy().into_owned();
+    assert!(
+        host.load_window_icon_for_window(ctx, WindowId(1), Some(&updated_s))
+            .is_some()
+    );
+    assert_eq!(host.window_icon_cache.loaded_count(), 20);
+    // Clearing window 1 removes its icon entry immediately.
+    assert!(
+        host.load_window_icon_for_window(ctx, WindowId(1), None)
+            .is_none()
+    );
+    assert_eq!(host.window_icon_cache.loaded_count(), 19);
+    let _ = paths;
+}
