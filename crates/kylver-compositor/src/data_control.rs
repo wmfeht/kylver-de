@@ -189,10 +189,16 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
                 state.toplevel_drag.mark_source_used_for_selection(src_id);
             }
             wl_data_device::Request::StartDrag { source, serial, .. } => {
-                if !crate::toplevel_drag::ToplevelDragState::can_start_drag(
-                    state.input_owner(),
-                    state.core.is_overview_active(),
-                ) {
+                if !state.dnd_active && state.toplevel_drag.has_pending_finalize() {
+                    state.flush_pending_toplevel_drag_finalize();
+                }
+                if state.dnd_active
+                    || state.toplevel_drag.has_active_drag()
+                    || !crate::toplevel_drag::ToplevelDragState::can_start_drag(
+                        state.input_owner(),
+                        state.core.is_overview_active(),
+                    )
+                {
                     if let Some(src) = source.as_ref() {
                         src.cancelled();
                     }

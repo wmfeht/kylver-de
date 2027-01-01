@@ -46,6 +46,7 @@ pub(crate) struct DragRestoreState {
     workspace: u32,
     floating: bool,
     floating_rect: Option<Rect>,
+    pre_maximize_floating_rect: Option<Rect>,
     maximized: bool,
     placement_source: PlacementSource,
     placement_rule_id: Option<String>,
@@ -109,6 +110,7 @@ pub struct ToplevelDragState {
     selection_sources: HashSet<ObjectId>,
     started_sources: HashSet<ObjectId>,
     active_drag: Option<DragId>,
+    active_dnd_source: Option<ObjectId>,
     pending_input: DragInput,
     pending_cancel: bool,
     pending_finalize: Option<PendingDragFinalize>,
@@ -142,6 +144,7 @@ impl ToplevelDragState {
             selection_sources: HashSet::new(),
             started_sources: HashSet::new(),
             active_drag: None,
+            active_dnd_source: None,
             pending_input: DragInput::None,
             pending_cancel: false,
             pending_finalize: None,
@@ -205,8 +208,16 @@ impl ToplevelDragState {
     }
 
     #[must_use]
-    pub(crate) fn has_pending_finalize(&self) -> bool {
+    pub fn has_pending_finalize(&self) -> bool {
         self.pending_finalize.is_some()
+    }
+
+    pub(crate) fn set_active_dnd_source(&mut self, source_id: Option<ObjectId>) {
+        self.active_dnd_source = source_id;
+    }
+
+    pub(crate) fn take_active_dnd_source(&mut self) -> Option<ObjectId> {
+        self.active_dnd_source.take()
     }
 
     fn active_record(&self) -> Option<&ToplevelDragRecord> {
@@ -234,6 +245,14 @@ impl ToplevelDragState {
     pub(crate) fn is_active_touch_drag(&self) -> bool {
         self.active_record()
             .is_some_and(|r| matches!(r.input, DragInput::Touch(_)))
+    }
+
+    #[must_use]
+    pub(crate) fn active_touch_drag_slot(&self) -> Option<TouchSlot> {
+        match self.active_record()?.input {
+            DragInput::Touch(slot) => Some(slot),
+            DragInput::None | DragInput::Pointer => None,
+        }
     }
 
     #[must_use]
@@ -292,6 +311,9 @@ impl ToplevelDragState {
     ) -> Option<DragId> {
         let src_id = source_id?;
         self.started_sources.insert(src_id.clone());
+        if self.active_drag.is_some() {
+            return None;
+        }
         let &drag_id = self.by_source.get(&src_id)?;
         let record = self.drags.get_mut(&drag_id)?;
         if record.lifecycle != DragLifecycle::Pending {
@@ -324,9 +346,21 @@ impl ToplevelDragState {
         }
     }
 
-    fn finish_active_drag(&mut self) -> Option<DragEndOutcome> {
-        let drag_id = self.active_drag.take()?;
+    fn finish_active_drag(&mut self, expected_source: Option<&ObjectId>) -> Option<DragEndOutcome> {
+        let drag_id = self.active_drag?;
+        if let Some(expected) = expected_source
+            && self
+                .drags
+                .get(&drag_id)
+                .is_some_and(|r| r.source_id != *expected)
+        {
+            return None;
+        }
+        self.active_drag = None;
         let record = self.drags.get_mut(&drag_id)?;
+        if self.active_dnd_source.as_ref() == Some(&record.source_id) {
+            self.active_dnd_source = None;
+        }
         record.lifecycle = DragLifecycle::Ended;
         let attached = record.attached.take();
         let (window_id, restore) = match attached {
@@ -350,6 +384,9 @@ impl ToplevelDragState {
             self.selection_sources.remove(source_id);
             self.started_sources.remove(source_id);
             self.drag_sources.remove(source_id);
+        }
+        if self.active_dnd_source.as_ref() == Some(source_id) {
+            self.active_dnd_source = None;
         }
         let drag_id = self.by_source.remove(source_id)?;
         let record = self.drags.get_mut(&drag_id)?;
@@ -375,6 +412,9 @@ impl ToplevelDragState {
         let record = self.drags.remove(&drag_id)?;
         if self.by_source.get(&record.source_id) == Some(&drag_id) {
             self.by_source.remove(&record.source_id);
+        }
+        if self.active_dnd_source.as_ref() == Some(&record.source_id) {
+            self.active_dnd_source = None;
         }
         let was_active = self.active_drag == Some(drag_id);
         if was_active {
@@ -430,6 +470,7 @@ impl KylverState {
             workspace: win.workspace,
             floating: win.floating,
             floating_rect: win.floating_rect,
+            pre_maximize_floating_rect: win.pre_maximize_floating_rect,
             maximized: win.maximized,
             placement_source: self.window_placement_source(id),
             placement_rule_id: self.window_placement_rule_ids.get(&id).cloned(),
@@ -494,10 +535,7 @@ impl KylverState {
             let serial = SERIAL_COUNTER.next_serial();
             let time_ms = self.elapsed_ms();
             if matches!(outcome.input, DragInput::Touch(_)) {
-                let touch = self.touch.clone();
-                if touch.is_grabbed() {
-                    touch.unset_grab(self);
-                }
+                self.cancel_touch_dnd_grab(time_ms);
             }
             self.cancel_dnd(serial, time_ms);
         }
@@ -533,6 +571,13 @@ impl KylverState {
         let Some(&win_id) = self.surface_to_window.get(&wl_id) else {
             return;
         };
+        if self
+            .core
+            .window(win_id)
+            .is_some_and(|w| w.stashed || w.fullscreen)
+        {
+            return;
+        }
         let restore = self.snapshot_drag_restore(win_id);
         if let Some(record) = self.toplevel_drag.drags.get_mut(&drag_id)
             && let Some(attached) = record.attached.as_mut()
@@ -598,11 +643,14 @@ impl KylverState {
 
     // Called from Smithay's PointerGrab/TouchGrab::unset while PointerInternal/TouchInternal
     // is locked, so record finalization here and execute core dispatches after unset returns.
-    pub(crate) fn defer_finish_active_toplevel_drag(&mut self) {
-        let cancelled = self.toplevel_drag.take_pending_cancel();
-        let Some(outcome) = self.toplevel_drag.finish_active_drag() else {
+    pub(crate) fn defer_finish_active_toplevel_drag_for_source(
+        &mut self,
+        expected_source: Option<&ObjectId>,
+    ) {
+        let Some(outcome) = self.toplevel_drag.finish_active_drag(expected_source) else {
             return;
         };
+        let cancelled = self.toplevel_drag.take_pending_cancel();
         if let Some(window_id) = outcome.window_id {
             self.toplevel_drag.pending_finalize = Some(PendingDragFinalize {
                 window_id,
@@ -614,7 +662,7 @@ impl KylverState {
 
     pub(crate) fn flush_pending_toplevel_drag_finalize(&mut self) {
         if self.toplevel_drag.has_active_drag() {
-            self.defer_finish_active_toplevel_drag();
+            self.defer_finish_active_toplevel_drag_for_source(None);
         } else {
             self.toplevel_drag.end_cancel();
         }
@@ -638,6 +686,7 @@ impl KylverState {
         let Some(rect) = self
             .core
             .window(id)
+            .filter(|w| !w.stashed && !w.fullscreen)
             .map(|w| w.floating_rect.unwrap_or(w.desired_pose.rect))
         else {
             return;
@@ -675,7 +724,14 @@ impl KylverState {
             });
         }
         if restore.floating {
-            let target_rect = restore.floating_rect.unwrap_or(cur_rect);
+            let target_rect = if restore.maximized {
+                restore
+                    .pre_maximize_floating_rect
+                    .or(restore.floating_rect)
+                    .unwrap_or(cur_rect)
+            } else {
+                restore.floating_rect.unwrap_or(cur_rect)
+            };
             self.dispatch_rule_action(Action::SetFloatingRect {
                 id,
                 rect: target_rect,

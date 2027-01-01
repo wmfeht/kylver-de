@@ -292,6 +292,7 @@ pub(crate) fn handle_update_dragged_floating_window(
             win.output = new_key.output;
             win.workspace = new_key.index;
         }
+        super::workspace_move::ensure_active_workspace_focus_valid(ctx.state, None);
     }
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         win.floating = true;

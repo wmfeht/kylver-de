@@ -11,7 +11,7 @@ use smithay::{
             GesturePinchEndEvent as PointerGesturePinchEndEvent,
             GestureSwipeEndEvent as PointerGestureSwipeEndEvent, MotionEvent,
         },
-        touch::TouchTarget,
+        touch::{MotionEvent as TouchMotionEventData, TouchTarget},
     },
     reexports::wayland_server::{
         Resource,
@@ -160,7 +160,64 @@ impl KylverState {
         }
     }
 
+    pub(crate) fn is_touch_dnd_active(&self) -> bool {
+        self.dnd_active
+            && (self.toplevel_drag.is_active_touch_drag()
+                || (!self.pointer.is_grabbed() && self.touch.is_grabbed()))
+    }
+
+    pub(crate) fn cancel_touch_dnd_grab(&mut self, time_ms: u32) {
+        let touch = self.touch.clone();
+        if !touch.is_grabbed() {
+            return;
+        }
+        let slot = touch
+            .grab_start_data()
+            .map(|d| d.slot)
+            .or_else(|| self.toplevel_drag.active_touch_drag_slot());
+        if let Some(slot) = slot {
+            let location = self
+                .touch_location_for_slot(slot)
+                .unwrap_or(self.pointer_location);
+            touch.motion(
+                self,
+                None,
+                &TouchMotionEventData {
+                    slot,
+                    location,
+                    time: time_ms,
+                },
+            );
+        }
+        touch.unset_grab(self);
+    }
+
+    pub(super) fn cancel_grabbed_touch_for_pruned_surface(&mut self) {
+        let is_touch_drag = self.is_touch_dnd_active();
+        if is_touch_drag {
+            let time_ms = self.elapsed_ms();
+            self.toplevel_drag.begin_cancel();
+            self.cancel_touch_dnd_grab(time_ms);
+            self.dnd_active = false;
+            self.dnd_icon = None;
+            self.flush_pending_toplevel_drag_finalize();
+        } else {
+            let touch = self.touch.clone();
+            touch.unset_grab(self);
+            if self.toplevel_drag.has_pending_finalize() {
+                self.flush_pending_toplevel_drag_finalize();
+            }
+        }
+    }
+
     pub(super) fn cancel_active_touches(&mut self) {
+        let time_ms = self.elapsed_ms();
+        let is_touch_drag = self.is_touch_dnd_active();
+        if is_touch_drag {
+            self.toplevel_drag.begin_cancel();
+            self.cancel_touch_dnd_grab(time_ms);
+        }
+
         let active_slots = std::mem::take(&mut self.active_touch_points);
         let unframed_slots = std::mem::take(&mut self.touch_unframed_slots);
         self.active_touch_origins.clear();
@@ -169,10 +226,6 @@ impl KylverState {
 
         let mut already_cancelled = collect_unframed_touch_clients(&active_slots, &unframed_slots);
 
-        let is_touch_drag = self.dnd_active && self.toplevel_drag.is_active_touch_drag();
-        if is_touch_drag {
-            self.toplevel_drag.begin_cancel();
-        }
         let touch = self.touch.clone();
         touch.cancel(self);
         if touch.is_grabbed() {
@@ -182,7 +235,7 @@ impl KylverState {
             self.dnd_active = false;
             self.dnd_icon = None;
         }
-        if self.toplevel_drag.has_pending_finalize() {
+        if is_touch_drag || self.toplevel_drag.has_pending_finalize() {
             self.flush_pending_toplevel_drag_finalize();
         }
 
@@ -202,6 +255,14 @@ impl KylverState {
     }
 
     pub(crate) fn prune_touch_points_for_surface(&mut self, surface_id: &ObjectId) {
+        let grab_matches = self
+            .touch
+            .grab_start_data()
+            .and_then(|data| data.focus)
+            .is_some_and(|(target, _)| self.target_matches_surface_tree(&target, surface_id));
+        if grab_matches {
+            self.cancel_grabbed_touch_for_pruned_surface();
+        }
         let stale_slots: Vec<TouchSlot> = self
             .active_touch_points
             .iter()
@@ -215,15 +276,6 @@ impl KylverState {
             self.active_touch_origins.remove(&slot);
             self.active_touch_locations.remove(&slot);
             self.touch_unframed_slots.remove(&slot);
-        }
-        let grab_matches = self
-            .touch
-            .grab_start_data()
-            .and_then(|data| data.focus)
-            .is_some_and(|(target, _)| self.target_matches_surface_tree(&target, surface_id));
-        if grab_matches {
-            let touch = self.touch.clone();
-            touch.unset_grab(self);
         }
     }
 
@@ -260,7 +312,7 @@ impl KylverState {
             self.flush_pending_toplevel_drag_finalize();
             return;
         }
-        let is_touch_drag = self.toplevel_drag.is_active_touch_drag();
+        let is_touch_drag = self.is_touch_dnd_active();
         self.toplevel_drag.begin_cancel();
         self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
@@ -276,10 +328,7 @@ impl KylverState {
         pointer.unset_grab(self, serial, time_ms);
         pointer.frame(self);
         if is_touch_drag {
-            let touch = self.touch.clone();
-            if touch.is_grabbed() {
-                touch.unset_grab(self);
-            }
+            self.cancel_touch_dnd_grab(time_ms);
         }
         self.dnd_active = false;
         self.dnd_icon = None;

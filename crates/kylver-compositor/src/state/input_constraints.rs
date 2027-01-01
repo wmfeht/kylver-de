@@ -130,12 +130,12 @@ impl KylverState {
         let pose = self
             .visual_pose(win_id)
             .unwrap_or_else(|| win.desired_pose.clone());
-        let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
-        let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
+        let raw_vis_w = f64::from(pose.rect.width * pose.scale);
+        let raw_vis_h = f64::from(pose.rect.height * pose.scale);
         let vis_x = f64::from(pose.rect.x)
-            + (f64::from(pose.rect.width) - vis_w) * f64::from(pose.anchor.x);
+            + (f64::from(pose.rect.width) - raw_vis_w) * f64::from(pose.anchor.x);
         let vis_y = f64::from(pose.rect.y)
-            + (f64::from(pose.rect.height) - vis_h) * f64::from(pose.anchor.y);
+            + (f64::from(pose.rect.height) - raw_vis_h) * f64::from(pose.anchor.y);
         let geo_offset = if self
             .windows
             .get(&win_id)
@@ -154,19 +154,23 @@ impl KylverState {
         let content_rect = insets.content_rect(pose.rect);
         let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
+        let content_x = vis_x + f64::from(insets.left + anchor_dx) * pose_scale;
+        let content_y = vis_y + f64::from(insets.top + anchor_dy) * pose_scale;
+        let content_w = f64::from((content_rect.width * pose.scale).max(1.0));
+        let content_h = f64::from((content_rect.height * pose.scale).max(1.0));
         Some(Rectangle::new(
             (
                 f64::from(
-                    (vis_x + f64::from(anchor_dx) * pose_scale).round() as i32
+                    content_x.round() as i32
                         - (f64::from(geo_offset.x) * pose_scale).round() as i32,
                 ),
                 f64::from(
-                    (vis_y + f64::from(anchor_dy) * pose_scale).round() as i32
+                    content_y.round() as i32
                         - (f64::from(geo_offset.y) * pose_scale).round() as i32,
                 ),
             )
                 .into(),
-            (vis_w, vis_h).into(),
+            (content_w, content_h).into(),
         ))
     }
 

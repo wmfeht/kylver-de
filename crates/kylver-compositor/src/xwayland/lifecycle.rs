@@ -157,10 +157,12 @@ impl KylverState {
         if let Some(win) = self.windows.remove(&id)
             && let Some(wl) = win.wl_surface()
         {
+            let wl_id = wl.id();
+            self.on_shortcuts_inhibit_surface_gone(&wl_id);
             if prune_touch {
-                self.prune_touch_points_for_surface(&wl.id());
+                self.prune_touch_points_for_surface(&wl_id);
             }
-            self.surface_to_window.remove(&wl.id());
+            self.surface_to_window.remove(&wl_id);
         }
     }
 }

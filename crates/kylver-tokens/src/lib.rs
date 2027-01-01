@@ -45,8 +45,8 @@ pub use input::{
     MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED, MIN_CURSOR_SIZE, MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE,
     MIN_SCROLL_FACTOR, PointerConfig, PointerConfigOverride, ReleaseChord, ReleaseModifiers,
     SYSTEM_INPUT_PATH, ScrollMethod, ShortcutsConfig, ShortcutsConfigOverride, TapButtonMap,
-    TouchpadConfig, TouchpadConfigOverride, device_pattern_matches, user_input_path,
-    user_input_path_with_env,
+    TouchpadConfig, TouchpadConfigOverride, canonicalize_release_key_name, device_pattern_matches,
+    user_input_path, user_input_path_with_env,
 };
 pub use loader::{
     AnsiOverride, BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR,

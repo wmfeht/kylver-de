@@ -546,14 +546,25 @@ fn apply_release_modifier_token(token: &str, modifiers: &mut ReleaseModifiers) -
     }
 }
 
-fn canonicalize_release_key_name(raw: &str) -> String {
+pub fn canonicalize_release_key_name(raw: &str) -> String {
     let lowered = raw.trim().to_ascii_lowercase();
     match lowered.as_str() {
         "esc" | "escape" => "escape".to_owned(),
         "enter" | "return" => "return".to_owned(),
         "spacebar" | "space" => "space".to_owned(),
+        "del" | "delete" => "delete".to_owned(),
+        "pgdn" | "pagedown" | "page_down" | "next" => "next".to_owned(),
+        "pgup" | "pageup" | "page_up" | "prior" => "prior".to_owned(),
+        "ins" | "insert" => "insert".to_owned(),
         _ => lowered,
     }
+}
+
+fn rejected_release_chord(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    ReleaseChord::parse(trimmed)
+        .is_err()
+        .then(|| trimmed.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1049,6 +1060,7 @@ impl ShortcutsConfigOverride {
 pub struct InputConfigSnapshot {
     pub config: InputConfig,
     pub revision: u64,
+    pub rejected_release_chord: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1086,11 +1098,13 @@ impl InputConfigStore {
 
     #[must_use]
     pub fn load_from_layers(system_paths: Vec<PathBuf>, user_path: Option<PathBuf>) -> Self {
-        let config = load_merged_input_config_graceful(&system_paths, user_path.as_deref());
+        let (config, rejected_release_chord) =
+            load_merged_input_config_graceful(&system_paths, user_path.as_deref());
         Self {
             snapshot: Arc::new(RwLock::new(InputConfigSnapshot {
                 config,
                 revision: 1,
+                rejected_release_chord,
             })),
             write_lock: Arc::new(Mutex::new(())),
             system_paths,
@@ -1100,10 +1114,12 @@ impl InputConfigStore {
 
     #[must_use]
     pub fn in_memory(config: InputConfig) -> Self {
+        let rejected_release_chord = rejected_release_chord(Some(&config.shortcuts.release_chord));
         Self {
             snapshot: Arc::new(RwLock::new(InputConfigSnapshot {
                 config: config.normalized(),
                 revision: 1,
+                rejected_release_chord,
             })),
             write_lock: Arc::new(Mutex::new(())),
             system_paths: Vec::new(),
@@ -1152,16 +1168,17 @@ impl InputConfigStore {
         if self.system_paths.is_empty() && self.user_path.is_none() {
             return Ok(false);
         }
-        let next_config =
+        let (next_config, next_rejected) =
             load_merged_input_config_strict(&self.system_paths, self.user_path.as_deref())?;
         let mut guard = self
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.config == next_config {
+        if guard.config == next_config && guard.rejected_release_chord == next_rejected {
             return Ok(false);
         }
         guard.config = next_config;
+        guard.rejected_release_chord = next_rejected;
         guard.revision = guard.revision.saturating_add(1);
         Ok(true)
     }
@@ -1183,8 +1200,10 @@ impl InputConfigStore {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut next = guard.config.clone();
-            ov.apply_to(&mut next);
+            let mut raw_chord = guard.rejected_release_chord.clone();
+            apply_override_tracking_release_chord(&ov, &mut next, &mut raw_chord);
             guard.config = next;
+            guard.rejected_release_chord = rejected_release_chord(raw_chord.as_deref());
             guard.revision = guard.revision.saturating_add(1);
             return Ok(guard.clone());
         };
@@ -1196,14 +1215,16 @@ impl InputConfigStore {
         let serialized = ov.to_toml_string_pretty()?;
         atomic_write_string(user_path, &serialized)?;
 
-        let mut next = load_merged_input_config_graceful(&self.system_paths, None);
-        ov.apply_to(&mut next);
+        let (mut next, mut raw_chord) = load_merged_input_config_graceful(&self.system_paths, None);
+        apply_override_tracking_release_chord(&ov, &mut next, &mut raw_chord);
+        let rejected = rejected_release_chord(raw_chord.as_deref());
 
         let mut guard = self
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.config = next;
+        guard.rejected_release_chord = rejected;
         guard.revision = guard.revision.saturating_add(1);
         Ok(guard.clone())
     }
@@ -1266,40 +1287,63 @@ fn read_override_if_exists(path: &Path) -> Result<Option<InputConfigOverride>, T
     }
 }
 
+fn apply_override_tracking_release_chord(
+    ov: &InputConfigOverride,
+    config: &mut InputConfig,
+    raw_chord: &mut Option<String>,
+) {
+    if let Some(chord) = ov
+        .shortcuts
+        .as_ref()
+        .and_then(|sc| sc.release_chord.as_deref())
+    {
+        *raw_chord = Some(chord.to_owned());
+    }
+    ov.apply_to(config);
+}
+
 fn load_merged_input_config_graceful(
     system_paths: &[PathBuf],
     user_path: Option<&Path>,
-) -> InputConfig {
+) -> (InputConfig, Option<String>) {
     let mut config = InputConfig::default();
+    let mut raw_chord = None;
     for path in system_paths {
         if let Ok(ov) = InputConfigOverride::from_toml_file(path) {
-            ov.apply_to(&mut config);
+            apply_override_tracking_release_chord(&ov, &mut config, &mut raw_chord);
         }
     }
     if let Some(path) = user_path
         && let Ok(ov) = InputConfigOverride::from_toml_file(path)
     {
-        ov.apply_to(&mut config);
+        apply_override_tracking_release_chord(&ov, &mut config, &mut raw_chord);
     }
-    config.normalized()
+    (
+        config.normalized(),
+        rejected_release_chord(raw_chord.as_deref()),
+    )
 }
 
 fn load_merged_input_config_strict(
     system_paths: &[PathBuf],
     user_path: Option<&Path>,
-) -> Result<InputConfig, TokenError> {
+) -> Result<(InputConfig, Option<String>), TokenError> {
     let mut config = InputConfig::default();
+    let mut raw_chord = None;
     for path in system_paths {
         if let Some(ov) = read_override_if_exists(path)? {
-            ov.apply_to(&mut config);
+            apply_override_tracking_release_chord(&ov, &mut config, &mut raw_chord);
         }
     }
     if let Some(path) = user_path
         && let Some(ov) = read_override_if_exists(path)?
     {
-        ov.apply_to(&mut config);
+        apply_override_tracking_release_chord(&ov, &mut config, &mut raw_chord);
     }
-    Ok(config.normalized())
+    Ok((
+        config.normalized(),
+        rejected_release_chord(raw_chord.as_deref()),
+    ))
 }
 
 pub(crate) fn atomic_write_string(path: &Path, content: &str) -> Result<(), TokenError> {
@@ -2054,5 +2098,68 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         assert!(enter_alias.matches(super_only, "Return", false));
         let space_alias = ReleaseChord::parse("Super+Spacebar").expect("parse Super+Spacebar");
         assert!(space_alias.matches(super_only, "space", false));
+        let del_alias = ReleaseChord::parse("Ctrl+Alt+Del").expect("parse Ctrl+Alt+Del");
+        assert_eq!(del_alias.key, "delete");
+        assert!(del_alias.matches(ctrl_alt, "Delete", false));
+        let pgdn_alias = ReleaseChord::parse("Super+PgDn").expect("parse Super+PgDn");
+        assert_eq!(pgdn_alias.key, "next");
+        assert!(pgdn_alias.matches(super_only, "Next", false));
+        let pgup_alias = ReleaseChord::parse("Super+Page_Up").expect("parse Super+Page_Up");
+        assert_eq!(pgup_alias.key, "prior");
+        assert!(pgup_alias.matches(super_only, "Prior", false));
+        let ins_alias = ReleaseChord::parse("Super+Ins").expect("parse Super+Ins");
+        assert_eq!(ins_alias.key, "insert");
+        assert!(ins_alias.matches(super_only, "Insert", false));
+    }
+
+    #[test]
+    fn input_config_store_preserves_rejected_release_chord_for_diagnostics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_path = dir.path().join("input.toml");
+        fs::write(&user_path, "[shortcuts]\nrelease_chord = \"Escape\"\n").expect("write invalid");
+        let store = InputConfigStore::load_from_paths(None, Some(user_path.clone()));
+        let snap = store.snapshot();
+        assert_eq!(snap.config.shortcuts.release_chord, DEFAULT_RELEASE_CHORD);
+        assert_eq!(snap.rejected_release_chord.as_deref(), Some("Escape"));
+
+        fs::write(&user_path, "[shortcuts]\nrelease_chord = \"Shift+A\"\n").expect("write shift");
+        assert!(store.reload().expect("reload changed rejected chord"));
+        assert_eq!(
+            store.snapshot().rejected_release_chord.as_deref(),
+            Some("Shift+A")
+        );
+
+        let updated = store
+            .update_user_override(|ov| {
+                ov.shortcuts.get_or_insert_default().release_chord =
+                    Some("Ctrl+Alt+Escape".to_owned());
+            })
+            .expect("update valid chord");
+        assert_eq!(updated.config.shortcuts.release_chord, "Ctrl+Alt+Escape");
+        assert_eq!(updated.rejected_release_chord, None);
+
+        let mem = InputConfigStore::in_memory(InputConfig {
+            shortcuts: ShortcutsConfig {
+                release_chord: "Super+".to_owned(),
+            },
+            ..InputConfig::default()
+        });
+        assert_eq!(
+            mem.snapshot().config.shortcuts.release_chord,
+            DEFAULT_RELEASE_CHORD
+        );
+        assert_eq!(
+            mem.snapshot().rejected_release_chord.as_deref(),
+            Some("Super+")
+        );
+        let mem_updated = mem
+            .update_user_override(|ov| {
+                ov.shortcuts.get_or_insert_default().release_chord = Some("Escape".to_owned());
+            })
+            .expect("update in-memory invalid chord");
+        assert_eq!(
+            mem_updated.rejected_release_chord.as_deref(),
+            Some("Escape")
+        );
     }
 }
