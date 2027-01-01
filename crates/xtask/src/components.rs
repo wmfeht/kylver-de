@@ -86,6 +86,7 @@ impl BuildProfile {
 pub enum Component {
     Shell,
     Settings,
+    PluginPreview,
     Portal,
     Recorder,
     Broker,
@@ -99,6 +100,7 @@ impl Component {
         Self::Compositor,
         Self::Shell,
         Self::Settings,
+        Self::PluginPreview,
         Self::Portal,
         Self::Recorder,
         Self::Broker,
@@ -111,6 +113,7 @@ impl Component {
         match self {
             Self::Shell => "shell",
             Self::Settings => "settings",
+            Self::PluginPreview => "plugin-preview",
             Self::Portal => "portal",
             Self::Recorder => "recorder",
             Self::Broker => "broker",
@@ -133,6 +136,7 @@ impl Component {
                 is_assets: false,
             },
             Self::Settings => ComponentSpec::binary_only("kylver-settings"),
+            Self::PluginPreview => ComponentSpec::binary_only("kylver-plugin-preview"),
             Self::Portal => ComponentSpec {
                 binary: Some("kylver-portal"),
                 unit: Some((
@@ -690,7 +694,11 @@ fn describe_post_change_action(
             out,
             "[dry-run] Note: compositor changes take effect on next login (live session untouched)."
         )?,
-        Component::Recorder | Component::Settings | Component::Ctl | Component::Assets => {}
+        Component::Recorder
+        | Component::Settings
+        | Component::PluginPreview
+        | Component::Ctl
+        | Component::Assets => {}
     }
     Ok(())
 }
@@ -705,7 +713,7 @@ fn apply_post_change_action(
         Component::Portal => restart_unit("xdg-desktop-portal-kylver.service", ctx),
         Component::Broker => report_broker_next_login(batch, ctx),
         Component::Assets => reload_assets(ctx),
-        Component::Recorder | Component::Settings | Component::Ctl => {
+        Component::Recorder | Component::Settings | Component::PluginPreview | Component::Ctl => {
             report_next_launch(component, batch.is_uninstall, ctx)
         }
         Component::Compositor => {

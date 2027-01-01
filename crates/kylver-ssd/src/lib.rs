@@ -10,6 +10,7 @@ pub mod overview_ghost;
 pub mod overview_section;
 pub mod overview_target;
 pub mod policy;
+pub mod preview;
 pub mod renderer;
 mod renderer_chrome;
 pub mod resolve;
@@ -29,6 +30,7 @@ pub use policy::{
     DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets, SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy,
     SsdTabItem, SsdWindowSpec, SsdWindowState, compute_ssd_insets, negotiate_chrome_mode,
 };
+pub use preview::{build_ssd_preview_el, resolve_preview_decoration};
 pub use renderer::{SsdFrameOutput, SsdSceneBuilder, SsdSyncOptions};
 
 use std::collections::{HashMap, HashSet};

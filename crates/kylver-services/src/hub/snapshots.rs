@@ -302,6 +302,13 @@ impl ServiceHub {
             .set_slice(ServiceSlice::Clock, |snap| &mut snap.clock, clock);
     }
 
+    pub fn patch_snapshot_slices(
+        &self,
+        update: impl FnOnce(&mut ShellSnapshot) -> Vec<ServiceSlice>,
+    ) {
+        self.inner.mutate_slices(update);
+    }
+
     pub fn sync_service_snapshots(&self) {
         // Read each service before acquiring the shared state lock. Publish once.
         let clipboard = self.inner.clipboard.list();

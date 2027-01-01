@@ -4,7 +4,8 @@ use super::*;
 
 pub(crate) fn binaries(pkgdir: &Path) {
     // 1. All binaries in <pkgdir>/usr/bin (0755)
-    assert_eq!(BINARIES.len(), 7);
+    assert_eq!(BINARIES.len(), 8);
+    assert!(BINARIES.contains(&"kylver-plugin-preview"));
     assert!(BINARIES.contains(&"kylver-portal"));
     assert!(BINARIES.contains(&"kylver-recorder"));
     assert!(BINARIES.contains(&"kylver-broker"));

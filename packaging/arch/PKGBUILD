@@ -14,6 +14,7 @@ options=('!lto')
 provides=(
   'kylver'
   'kylver-broker'
+  'kylver-plugin-preview'
   'kylver-portal'
   'kylver-recorder'
   'kylver-shell'
@@ -140,6 +141,7 @@ build() {
   cargo build --profile "$profile" --locked --offline \
     -p kylver \
     -p kylver-broker \
+    -p kylver-plugin-preview \
     -p kylver-portal \
     -p kylver-recorder \
     -p kylver-shell \

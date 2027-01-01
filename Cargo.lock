@@ -1749,6 +1749,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-plugin-preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calloop 0.13.0",
+ "calloop-wayland-source",
+ "image",
+ "kylver-core",
+ "kylver-kit",
+ "kylver-luau",
+ "kylver-protocol",
+ "kylver-services",
+ "kylver-shell-core",
+ "kylver-shell-harness",
+ "kylver-shell-ui",
+ "kylver-ssd",
+ "kylver-tokens",
+ "notify",
+ "rune",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-client",
+ "wayland-protocols",
+ "xkbcommon",
+]
+
+[[package]]
 name = "kylver-portal"
 version = "0.1.0"
 dependencies = [

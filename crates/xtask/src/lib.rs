@@ -51,6 +51,7 @@ use crate::runner::{
 pub const BINARIES: &[&str] = &[
     "kylver",
     "kylver-broker",
+    "kylver-plugin-preview",
     "kylver-portal",
     "kylver-recorder",
     "kylver-shell",

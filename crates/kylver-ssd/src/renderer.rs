@@ -469,6 +469,10 @@ impl SsdSceneBuilder {
 }
 
 fn build_ssd_view(state: &SsdViewState, _cx: &mut Cx<SsdViewState>) -> El {
+    build_ssd_el(state)
+}
+
+pub(super) fn build_ssd_el(state: &SsdViewState) -> El {
     match state.chrome_mode {
         ChromeMode::None => {
             if state.draw_border {
@@ -482,7 +486,7 @@ fn build_ssd_view(state: &SsdViewState, _cx: &mut Cx<SsdViewState>) -> El {
     }
 }
 
-fn quantize_px(val: f32) -> u32 {
+pub(super) fn quantize_px(val: f32) -> u32 {
     if val.is_finite() && val > 0.0 {
         val.round().clamp(0.0, 16_384.0) as u32
     } else {

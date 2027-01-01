@@ -1,0 +1,40 @@
+[package]
+name = "kylver-plugin-preview"
+description = "Interactive and headless preview utility for Kylver shell extensions and chrome decoration packs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+image.workspace = true
+kylver-core.workspace = true
+kylver-kit.workspace = true
+kylver-luau.workspace = true
+kylver-protocol = { workspace = true, features = ["client"] }
+kylver-services.workspace = true
+kylver-shell-core.workspace = true
+kylver-shell-harness.workspace = true
+kylver-shell-ui.workspace = true
+kylver-ssd.workspace = true
+kylver-tokens.workspace = true
+notify.workspace = true
+rune = { workspace = true, features = ["cpu-boot", "tooling"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+xkbcommon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,6 +6,7 @@ mod drive;
 mod format;
 mod launch;
 mod login_manager;
+mod plugin;
 mod shell_control;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,7 @@ fn execute_local_command(
         Command::Launch(options) => {
             Some(launch::execute(options, &cli.socket_path(), cli.json, err))
         }
+        Command::Plugin { command } => Some(plugin::execute(command, cli.json, err)),
         Command::Doctor { strict, automation } => {
             let ctx = DoctorContext::from_env(cli.socket.clone());
             let options = DoctorOptions {
