@@ -211,6 +211,27 @@ fn snap_commands_follow_gap_changes_and_restore_the_original_frame() {
 }
 
 #[test]
+fn free_move_can_straddle_a_monitor_boundary_without_transferring_ownership() {
+    let mut layouts = Layouts::discover(Some(DEFAULT_FLOATING_LAYOUT_ID));
+    let mut desk = layouts.desktop(DEFAULT_FLOATING_LAYOUT_ID, FULL_HD);
+    desk.apply(Action::OutputAdded(super::floating::second_output(2)));
+    desk.apply(Action::FocusOutput { id: OutputId(1) });
+    let [id] = desk.add_windows();
+    let r = desk.rect(id);
+    desk.apply(Action::BeginMove {
+        window: id,
+        pointer: (r.x + 300.0, r.y + 20.0),
+    });
+    desk.apply(Action::UpdateGrab {
+        pointer: (1800.0, 200.0),
+    });
+    assert_eq!(desk.state.drop_preview(), None);
+    desk.apply(Action::EndGrab);
+    assert_eq!(desk.window(id).output, OutputId(1));
+    assert_eq!(desk.rect(id), Rect::new(1500.0, 180.0, r.width, r.height));
+}
+
+#[test]
 fn moving_a_snapped_window_to_another_output_keeps_the_drop_position() {
     let mut layouts = Layouts::discover(Some(DEFAULT_FLOATING_LAYOUT_ID));
     let mut desk = layouts.desktop(DEFAULT_FLOATING_LAYOUT_ID, FULL_HD);

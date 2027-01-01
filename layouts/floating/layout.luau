@@ -194,7 +194,13 @@ local function moved(state: State, ctx: Context, a: Area, win: Window, d: Drag, 
 	local r = pane.restore or start
 	local u = clamp((d.x - start.x) / start.width, 0, 1)
 	local v = if d.y - start.y <= 48 then d.y - start.y else (d.y - start.y) * r.height / start.height
-	local result = fit(rect(x - u * r.width, y - v, r.width, r.height), win, a)
+	-- Leave a grabbable strip on this output while the rest can span another monitor.
+	local w = clamp(round(r.width), limits(win, a, true))
+	local h = clamp(round(r.height), limits(win, a, false))
+	local visibleX, visibleY = math.min(w, 48), math.min(h, 32)
+	local left = clamp(round(x - u * w), a.x + visibleX - w, a.x + a.width - visibleX)
+	local top = clamp(round(y - v), a.y, a.y + a.height - visibleY)
+	local result = rect(left, top, w, h)
 	local dx = magnet(state, ctx, a, win.id, result, true)
 	local dy = magnet(state, ctx, a, win.id, result, false)
 	result.x += dx

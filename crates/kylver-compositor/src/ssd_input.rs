@@ -1234,6 +1234,11 @@ mod tests {
             ],
             default_layout: kylver_core::FLOATING_LAYOUT_ID.to_owned(),
         });
+        // Select this workspace even if a previous test saved an explicit layout.
+        let _ = kylver_core::reduce(
+            &mut state.core,
+            Action::SetWorkspaceLayout(kylver_core::FLOATING_LAYOUT_ID.to_owned()),
+        );
     }
 
     fn add_floating_window(state: &mut KylverState, rect: Rect) -> WindowId {
@@ -1391,6 +1396,23 @@ mod tests {
                 start_resize: Some(ResizeEdge::BottomRight),
                 close_window: false,
             }
+        );
+    }
+
+    #[test]
+    fn unpinned_floating_layout_window_has_a_resizable_border() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
+        let id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id });
+        settle_reconciler(&mut state);
+        assert!(!state.core.window(id).expect("window").floating);
+        let spec = build_ssd_window_spec(&state, id, None).expect("frame");
+        assert!(spec.is_floating);
+        let r = spec.pose.rect;
+        assert_eq!(
+            hit_test_windows_ssd(&state, r.x + 1.0, r.y + r.height * 0.5),
+            Some((id, SsdHitZone::BorderResize(ResizeEdge::Left)))
         );
     }
 
