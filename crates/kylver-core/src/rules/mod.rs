@@ -217,7 +217,12 @@ pub fn resolve_placement<'a>(
     rules: &'a [WindowRule],
     input: WindowRuleInput<'_>,
 ) -> Option<(&'a WindowRule, &'a PlacementRuleSection)> {
-    find_winning_for_domain(rules, input, |r| r.config.placement.as_ref())
+    find_winning_for_domain(rules, input, |r| {
+        r.config
+            .placement
+            .as_ref()
+            .filter(|section| placement_sets_behavior(section))
+    })
 }
 
 #[must_use]
@@ -295,15 +300,18 @@ pub fn resolve_initial_placement(
 }
 
 #[must_use]
+pub const fn placement_sets_behavior(section: &PlacementRuleSection) -> bool {
+    section.floating.is_some() || section.centered.is_some() || section.initial_size.is_some()
+}
+
+#[must_use]
 pub const fn placement_source_for_rule(
     rule: Option<(&WindowRule, &PlacementRuleSection)>,
 ) -> PlacementSource {
     let Some((meta, section)) = rule else {
         return PlacementSource::Default;
     };
-    let sets_placement =
-        section.floating.is_some() || section.centered.is_some() || section.initial_size.is_some();
-    if !sets_placement {
+    if !placement_sets_behavior(section) {
         return PlacementSource::Default;
     }
     if meta.config.matcher.tag.is_some() {

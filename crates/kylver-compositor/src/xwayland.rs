@@ -145,6 +145,7 @@ impl XwmHandler for KylverState {
             && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
         {
             self.notify_window_hdr_changed(win_id);
+            crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         }
     }
 

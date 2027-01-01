@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
+use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use kylver_compositor::state::KylverState;
-use kylver_core::rules::{
-    InitialPlacement, PlacementSource, WindowRuleInput, resolve_initial_placement_with_source,
-    resolve_placement,
+use kylver_compositor::toplevel_tag::{
+    MAX_TOPLEVEL_DESCRIPTION_BYTES, MAX_TOPLEVEL_TAG_BYTES, sanitize_toplevel_description,
+    sanitize_toplevel_tag,
 };
-use kylver_core::{Action, ResizeEdges, WindowId};
+use kylver_core::rules::{
+    DialogSignals, InitialPlacement, PlacementSource, WindowRuleInput,
+    resolve_initial_placement_with_source, resolve_placement,
+};
+use kylver_core::{Action, CloseOverviewMode, ResizeEdges, Size, WindowId};
 use smithay::reexports::wayland_server::Display;
 use tear_host::Failure;
+use tempfile::TempDir;
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
 use super::client::{
     APP_GLOB, APP_PLAIN, APP_SETTINGS, APP_TAG, ConnectedTagClient, DescPreset, TagPreset,
 };
-use super::{TagProbeKind, ToplevelTagApp};
-use crate::wl_pump::{pump_client_once, pump_server_only};
+use super::{TagProbeKind, ToplevelTagApp, repo_rules_dir};
+use crate::wl_pump::{create_headless_display, pump_client_once, pump_server_only};
 
 fn pump_pair(
     display: &mut Display<KylverState>,
@@ -115,6 +121,19 @@ pub fn run_probe(app: &mut ToplevelTagApp, kind: TagProbeKind) -> Result<(), Fai
             probe_shared_tag_multi_client(app)
         }
         TagProbeKind::InitialMaximizeReconcileOnPendingTag => probe_initial_maximize_reconcile(app),
+        TagProbeKind::LockOverviewGrabGuards => probe_lock_overview_grab_guards(),
+        TagProbeKind::EndGrabDetachAndFloatingLayoutOverride => {
+            probe_end_grab_detach_and_floating_layout_override()
+        }
+        TagProbeKind::RuleKeyingAndFloatCenteredUpdate => probe_rule_keying_and_centered_update(),
+        TagProbeKind::RawSanitizationRejectsBeforeTrimAndBidi => probe_raw_sanitization_and_bidi(),
+        TagProbeKind::EmptyPlacementDoesNotShadowRule => probe_empty_placement_does_not_shadow(),
+        TagProbeKind::PendingFloatToTiledInitialMaximizeReconcile => {
+            probe_pending_float_to_tiled_max_reconcile()
+        }
+        TagProbeKind::RuleIdNoneForSessionRestoreAndModal => {
+            probe_rule_id_none_for_restore_and_modal(app)
+        }
     }
 }
 
@@ -437,10 +456,22 @@ fn probe_post_map_transitions(app: &mut ToplevelTagApp) -> Result<(), Failure> {
         .window(wid)
         .and_then(|w| w.floating_rect)
         .ok_or_else(|| Failure::assert("trans-nosize-rect", "expected floating_rect"))?;
-    if r_nosize != r_pip {
+    let usable = app
+        .state
+        .core
+        .usable_rect_for_output(app.state.core.window(wid).unwrap().output);
+    let exp_cx = usable.x + (usable.width - r_pip.width) * 0.5;
+    let exp_cy = usable.y + (usable.height - r_pip.height) * 0.5;
+    if (r_nosize.width - r_pip.width).abs() > 0.5
+        || (r_nosize.height - r_pip.height).abs() > 0.5
+        || (r_nosize.x - exp_cx).abs() > 2.0
+        || (r_nosize.y - exp_cy).abs() > 2.0
+    {
         return Err(Failure::assert(
-            "trans-nosize-preserve",
-            format!("float-nosize unexpectedly changed rect {r_pip:?} -> {r_nosize:?}"),
+            "trans-nosize-recenter",
+            format!(
+                "float-nosize should preserve size and center from pip: {r_pip:?} -> {r_nosize:?} (expected origin ({exp_cx}, {exp_cy}))"
+            ),
         ));
     }
 
@@ -1243,6 +1274,864 @@ fn probe_initial_maximize_reconcile(app: &mut ToplevelTagApp) -> Result<(), Fail
     h.destroy_all(&mut cli.data);
     assert_no_err(
         "imax-drop",
+        pump_pair(&mut app.display, &mut app.state, &mut cli),
+    )?;
+    Ok(())
+}
+
+fn check_cond(label: &str, cond: bool, msg: impl Into<String>) -> Result<(), Failure> {
+    if cond {
+        Ok(())
+    } else {
+        Err(Failure::assert(label, msg.into()))
+    }
+}
+
+fn isolated_tag_env(
+    name: &str,
+    user_rules: &[(&str, &str)],
+    include_system_rules: bool,
+) -> Result<
+    (
+        TempDir,
+        Display<KylverState>,
+        KylverState,
+        ConnectedTagClient,
+    ),
+    Failure,
+> {
+    let tmp = TempDir::new().map_err(|e| Failure::assert("tag-tmp", format!("{e}")))?;
+    let user_dir = tmp.path().join("user-rules");
+    fs::create_dir_all(&user_dir).map_err(|e| Failure::assert("tag-mkdir", format!("{e}")))?;
+    for (fname, body) in user_rules {
+        fs::write(user_dir.join(fname), body.trim_start())
+            .map_err(|e| Failure::assert("tag-write-rule", format!("{fname}: {e}")))?;
+    }
+    let (mut display, mut state) = create_headless_display(name, Size::new(1600, 900))?;
+    let mut dirs = Vec::new();
+    if include_system_rules {
+        dirs.push(repo_rules_dir());
+    }
+    dirs.push(user_dir.clone());
+    state.reload_rules_from_dirs(dirs, Some(user_dir));
+    check_cond(
+        "tag-rules-errors",
+        state.rules_store.last_errors().is_empty(),
+        format!("rule errors: {:?}", state.rules_store.last_errors()),
+    )?;
+    let mut cli = ConnectedTagClient::connect_pair(&mut display)?;
+    assert_no_err(
+        "tag-iso-conn",
+        pump_pair(&mut display, &mut state, &mut cli),
+    )?;
+    Ok((tmp, display, state, cli))
+}
+
+fn probe_lock_overview_grab_guards() -> Result<(), Failure> {
+    let rules = [
+        (
+            "pip.toml",
+            r#"
+[rule]
+id = "pip"
+priority = 0
+[match]
+tag = { mode = "exact", value = "pip" }
+[placement]
+floating = true
+centered = true
+initial_size = [420, 260]
+"#,
+        ),
+        (
+            "tiled.toml",
+            r#"
+[rule]
+id = "tiled"
+priority = 0
+[match]
+tag = { mode = "exact", value = "tiled" }
+[placement]
+floating = false
+"#,
+        ),
+    ];
+    let (_tmp, mut display, mut state, mut cli) = isolated_tag_env("tag-guards", &rules, false)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h_tiled = cli.create_toplevel(APP_PLAIN, "TiledGuard")?;
+    h_tiled.wl_surface.commit();
+    assert_no_err("lg-t1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid_tiled = newest_window_id(&before, &state)?;
+    cli.attach_buffer(&mut h_tiled, 640, 480)?;
+    assert_no_err("lg-t2", pump_pair(&mut display, &mut state, &mut cli))?;
+
+    let before2: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h_float = cli.create_toplevel(APP_PLAIN, "FloatGuard")?;
+    mgr.set_toplevel_tag(&h_float.toplevel, "pip".to_owned());
+    h_float.wl_surface.commit();
+    assert_no_err("lg-f1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid_float = newest_window_id(&before2, &state)?;
+    cli.attach_buffer(&mut h_float, 420, 260)?;
+    assert_no_err("lg-f2", pump_pair(&mut display, &mut state, &mut cli))?;
+
+    state.dispatch(Action::LockSession);
+    mgr.set_toplevel_tag(&h_tiled.toplevel, "pip".to_owned());
+    mgr.set_toplevel_tag(&h_float.toplevel, "tiled".to_owned());
+    assert_no_err("lg-locked", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "lg-locked-tiled",
+        state.core.window(wid_tiled).is_some_and(|w| !w.floating),
+        "locked tag=pip mutated tiled window behind lockscreen",
+    )?;
+    check_cond(
+        "lg-locked-float",
+        state.core.window(wid_float).is_some_and(|w| w.floating),
+        "locked tag=tiled mutated floating window behind lockscreen",
+    )?;
+    check_cond(
+        "lg-locked-source",
+        state.window_placement_source(wid_tiled) == PlacementSource::Default,
+        "locked tag update altered placement_source",
+    )?;
+    state.dispatch(Action::SessionUnlocked);
+
+    state.dispatch(Action::OpenOverview);
+    check_cond(
+        "lg-ov-active",
+        state.core.is_overview_active(),
+        "expected overview active",
+    )?;
+    mgr.set_toplevel_tag(&h_tiled.toplevel, "pip".to_owned());
+    mgr.set_toplevel_tag(&h_float.toplevel, "tiled".to_owned());
+    assert_no_err("lg-ov", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "lg-ov-blocked",
+        state.core.window(wid_tiled).is_some_and(|w| !w.floating)
+            && state.core.window(wid_float).is_some_and(|w| w.floating),
+        "overview tag update must not mutate floating state",
+    )?;
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Cancel,
+    });
+
+    mgr.set_toplevel_tag(&h_tiled.toplevel, String::new());
+    mgr.set_toplevel_tag(&h_float.toplevel, "pip".to_owned());
+    assert_no_err("lg-reset", pump_pair(&mut display, &mut state, &mut cli))?;
+    let frect = state.core.window(wid_float).unwrap().desired_pose.rect;
+    state.dispatch(Action::BeginMove {
+        window: wid_float,
+        pointer: (frect.x + 20.0, frect.y + 10.0),
+    });
+    check_cond(
+        "lg-grabbed",
+        state.core.grabbed_window() == Some(wid_float),
+        "expected grab on floating window",
+    )?;
+    mgr.set_toplevel_tag(&h_float.toplevel, "tiled".to_owned());
+    assert_no_err("lg-grab-tag", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "lg-grab-preserved",
+        state.core.grabbed_window() == Some(wid_float)
+            && state.core.window(wid_float).is_some_and(|w| w.floating),
+        "mid-grab tag update must not abort grab or re-tile window",
+    )?;
+    state.dispatch(Action::CancelGrab);
+
+    h_tiled.destroy_all(&mut cli.data);
+    h_float.destroy_all(&mut cli.data);
+    assert_no_err("lg-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_end_grab_detach_and_floating_layout_override() -> Result<(), Failure> {
+    let rules = [
+        (
+            "tiled.toml",
+            r#"
+[rule]
+id = "tiled"
+priority = 0
+[match]
+tag = { mode = "exact", value = "tiled" }
+[placement]
+floating = false
+"#,
+        ),
+        (
+            "pip.toml",
+            r#"
+[rule]
+id = "pip"
+priority = 0
+[match]
+tag = { mode = "exact", value = "pip" }
+[placement]
+floating = true
+centered = true
+initial_size = [420, 260]
+"#,
+        ),
+    ];
+    let (_tmp, mut display, mut state, mut cli) = isolated_tag_env("tag-endgrab", &rules, false)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h1 = cli.create_toplevel(APP_PLAIN, "SoleTiled")?;
+    mgr.set_toplevel_tag(&h1.toplevel, "tiled".to_owned());
+    h1.wl_surface.commit();
+    assert_no_err("eg-1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid1 = newest_window_id(&before, &state)?;
+    cli.attach_buffer(&mut h1, 640, 480)?;
+    assert_no_err("eg-2", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "eg-init-source",
+        state.window_placement_source(wid1) == PlacementSource::TagRule,
+        format!("got {:?}", state.window_placement_source(wid1)),
+    )?;
+
+    state.dispatch(Action::BeginMove {
+        window: wid1,
+        pointer: (200.0, 200.0),
+    });
+    check_cond(
+        "eg-pre-endgrab-no-override",
+        state.window_placement_source(wid1) == PlacementSource::TagRule,
+        "BeginMove on tiled window must not stamp UserOverride before EndGrab detach",
+    )?;
+    state.dispatch(Action::UpdateGrab {
+        pointer: (240.0, 240.0),
+    });
+    check_cond(
+        "eg-update-still-tiled",
+        state.core.window(wid1).is_some_and(|w| !w.floating),
+        "sole tiled window expected to detach on EndGrab",
+    )?;
+    state.dispatch(Action::EndGrab);
+    check_cond(
+        "eg-endgrab-detached",
+        state.core.window(wid1).is_some_and(|w| w.floating)
+            && state.window_placement_source(wid1) == PlacementSource::UserOverride,
+        format!(
+            "EndGrab detach must float and stamp UserOverride (float={:?}, src={:?})",
+            state.core.window(wid1).map(|w| w.floating),
+            state.window_placement_source(wid1)
+        ),
+    )?;
+    let detached_rect = state.core.window(wid1).and_then(|w| w.floating_rect);
+    mgr.set_toplevel_tag(&h1.toplevel, "pip".to_owned());
+    mgr.set_toplevel_tag(&h1.toplevel, "tiled".to_owned());
+    assert_no_err("eg-post-tag", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "eg-no-snap-back",
+        state.core.window(wid1).is_some_and(|w| w.floating)
+            && state.core.window(wid1).and_then(|w| w.floating_rect) == detached_rect,
+        "tag update snapped detached window back",
+    )?;
+
+    // Two tiled windows: EndGrab without detach must NOT stamp UserOverride.
+    state.dispatch(Action::SwitchWorkspace(2));
+    let before_a: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut ha = cli.create_toplevel(APP_PLAIN, "PairA")?;
+    mgr.set_toplevel_tag(&ha.toplevel, "tiled".to_owned());
+    ha.wl_surface.commit();
+    assert_no_err("eg-pa", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wida = newest_window_id(&before_a, &state)?;
+    cli.attach_buffer(&mut ha, 400, 300)?;
+    let before_b: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut hb = cli.create_toplevel(APP_PLAIN, "PairB")?;
+    hb.wl_surface.commit();
+    assert_no_err("eg-pb", pump_pair(&mut display, &mut state, &mut cli))?;
+    let _widb = newest_window_id(&before_b, &state)?;
+    cli.attach_buffer(&mut hb, 400, 300)?;
+    assert_no_err("eg-pair", pump_pair(&mut display, &mut state, &mut cli))?;
+    let ra = state.core.window(wida).unwrap().desired_pose.rect;
+    state.dispatch(Action::BeginMove {
+        window: wida,
+        pointer: (ra.x + 20.0, ra.y + 20.0),
+    });
+    state.dispatch(Action::UpdateGrab {
+        pointer: (ra.x + 40.0, ra.y + 40.0),
+    });
+    state.dispatch(Action::EndGrab);
+    check_cond(
+        "eg-pair-no-override",
+        state.core.window(wida).is_some_and(|w| !w.floating)
+            && state.window_placement_source(wida) == PlacementSource::TagRule,
+        "non-detaching tiled EndGrab must not stamp UserOverride",
+    )?;
+
+    // Floating-layout workspace: win.floating stays false, yet BeginMove & BeginResize stamp UserOverride.
+    let mut layouts = state.core.available_layouts().to_vec();
+    if !layouts.iter().any(|id| id == "kylver.floating") {
+        layouts.push("kylver.floating".to_owned());
+    }
+    let default_layout = layouts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "kylver.master".to_owned());
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts,
+        default_layout,
+    });
+    state.dispatch(Action::SwitchWorkspace(3));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.floating".into()));
+    check_cond(
+        "eg-fws-layout-active",
+        state.core.is_workspace_floating_layout(3),
+        "expected workspace 3 to use kylver.floating layout",
+    )?;
+    let before_f1: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut hf1 = cli.create_toplevel(APP_PLAIN, "FloatWsMove")?;
+    mgr.set_toplevel_tag(&hf1.toplevel, "tiled".to_owned());
+    hf1.wl_surface.commit();
+    assert_no_err("eg-f1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wf1 = newest_window_id(&before_f1, &state)?;
+    cli.attach_buffer(&mut hf1, 480, 320)?;
+    let before_f2: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut hf2 = cli.create_toplevel(APP_PLAIN, "FloatWsResize")?;
+    mgr.set_toplevel_tag(&hf2.toplevel, "tiled".to_owned());
+    hf2.wl_surface.commit();
+    assert_no_err("eg-f2", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wf2 = newest_window_id(&before_f2, &state)?;
+    cli.attach_buffer(&mut hf2, 480, 320)?;
+    assert_no_err("eg-fws", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "eg-fws-not-explicit-float",
+        state.core.window(wf1).is_some_and(|w| !w.floating)
+            && state.core.window(wf2).is_some_and(|w| !w.floating),
+        "expected win.floating == false on floating-layout workspace",
+    )?;
+    let rf1 = state.core.window(wf1).unwrap().desired_pose.rect;
+    state.dispatch(Action::BeginMove {
+        window: wf1,
+        pointer: (rf1.x + 20.0, rf1.y + 20.0),
+    });
+    state.dispatch(Action::EndGrab);
+    check_cond(
+        "eg-fws-move-override",
+        state.window_placement_source(wf1) == PlacementSource::UserOverride,
+        format!(
+            "floating-layout move did not stamp UserOverride: {:?}",
+            state.window_placement_source(wf1)
+        ),
+    )?;
+    let rf2 = state.core.window(wf2).unwrap().desired_pose.rect;
+    state.dispatch(Action::BeginResize {
+        window: wf2,
+        pointer: (rf2.x + rf2.width, rf2.y + rf2.height),
+        edges: Some(ResizeEdges::BOTTOM_RIGHT),
+    });
+    state.dispatch(Action::EndGrab);
+    check_cond(
+        "eg-fws-resize-override",
+        state.window_placement_source(wf2) == PlacementSource::UserOverride,
+        format!(
+            "floating-layout resize did not stamp UserOverride: {:?}",
+            state.window_placement_source(wf2)
+        ),
+    )?;
+    mgr.set_toplevel_tag(&hf1.toplevel, "pip".to_owned());
+    assert_no_err("eg-fws-tag", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "eg-fws-source-protected",
+        state.window_placement_source(wf1) == PlacementSource::UserOverride,
+        "tag=pip overwrote floating-layout UserOverride",
+    )?;
+
+    for h in [h1, ha, hb, hf1, hf2] {
+        h.destroy_all(&mut cli.data);
+    }
+    assert_no_err("eg-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_rule_keying_and_centered_update() -> Result<(), Failure> {
+    let rules = [
+        (
+            "shared-a.toml",
+            r#"
+[rule]
+id = "shared-id"
+priority = 0
+[match]
+tag = { mode = "exact", value = "shared-a" }
+[placement]
+floating = true
+centered = true
+initial_size = [400, 260]
+"#,
+        ),
+        (
+            "shared-b.toml",
+            r#"
+[rule]
+id = "shared-id"
+priority = 0
+[match]
+tag = { mode = "exact", value = "shared-b" }
+[placement]
+floating = true
+centered = false
+initial_size = [520, 320]
+"#,
+        ),
+        (
+            "nosize-origin.toml",
+            r#"
+[rule]
+id = "shared-id"
+priority = 0
+[match]
+tag = { mode = "exact", value = "nosize-origin" }
+[placement]
+floating = true
+centered = false
+"#,
+        ),
+        (
+            "nosize-center.toml",
+            r#"
+[rule]
+id = "shared-id"
+priority = 0
+[match]
+tag = { mode = "exact", value = "nosize-center" }
+[placement]
+floating = true
+centered = true
+"#,
+        ),
+    ];
+    let (_tmp, mut display, mut state, mut cli) = isolated_tag_env("tag-keying", &rules, false)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h = cli.create_toplevel(APP_PLAIN, "SharedRuleId")?;
+    mgr.set_toplevel_tag(&h.toplevel, "shared-a".to_owned());
+    h.wl_surface.commit();
+    assert_no_err("rk-1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid = newest_window_id(&before, &state)?;
+    cli.attach_buffer(&mut h, 400, 260)?;
+    assert_no_err("rk-2", pump_pair(&mut display, &mut state, &mut cli))?;
+
+    let key_a = state
+        .window_placement_rule_id(wid)
+        .unwrap_or_default()
+        .to_owned();
+    check_cond(
+        "rk-key-format-a",
+        key_a.starts_with("user:") && key_a.ends_with("shared-a.toml"),
+        format!("unexpected rule key {key_a:?}"),
+    )?;
+    let usable = state
+        .core
+        .usable_rect_for_output(state.core.window(wid).unwrap().output);
+    let rect_a = state
+        .core
+        .window(wid)
+        .and_then(|w| w.floating_rect)
+        .unwrap();
+    check_cond(
+        "rk-a-centered",
+        rect_a.x > usable.x + 10.0,
+        format!("expected shared-a centered, got {rect_a:?}"),
+    )?;
+
+    // Distinct file sharing the same [rule] id must still re-evaluate.
+    mgr.set_toplevel_tag(&h.toplevel, "shared-b".to_owned());
+    assert_no_err("rk-b", pump_pair(&mut display, &mut state, &mut cli))?;
+    let key_b = state
+        .window_placement_rule_id(wid)
+        .unwrap_or_default()
+        .to_owned();
+    let rect_b = state
+        .core
+        .window(wid)
+        .and_then(|w| w.floating_rect)
+        .unwrap();
+    check_cond(
+        "rk-key-format-b",
+        key_b.starts_with("user:") && key_b.ends_with("shared-b.toml") && key_b != key_a,
+        format!("expected distinct user:shared-b.toml key, got {key_b:?}"),
+    )?;
+    check_cond(
+        "rk-b-updated",
+        (rect_b.x - usable.x).abs() <= 2.0
+            && (rect_b.y - usable.y).abs() <= 2.0
+            && rect_b.width > rect_a.width + 80.0,
+        format!("expected shared-b resized & uncentered: {rect_a:?} -> {rect_b:?}"),
+    )?;
+
+    // Float -> float with initial_size = None must reposition on centered=false -> true -> false.
+    mgr.set_toplevel_tag(&h.toplevel, "nosize-center".to_owned());
+    assert_no_err("rk-nc", pump_pair(&mut display, &mut state, &mut cli))?;
+    let rect_nc = state
+        .core
+        .window(wid)
+        .and_then(|w| w.floating_rect)
+        .unwrap();
+    let exp_cx = usable.x + (usable.width - rect_b.width) * 0.5;
+    let exp_cy = usable.y + (usable.height - rect_b.height) * 0.5;
+    check_cond(
+        "rk-nosize-center",
+        (rect_nc.width - rect_b.width).abs() <= 0.5
+            && (rect_nc.height - rect_b.height).abs() <= 0.5
+            && (rect_nc.x - exp_cx).abs() <= 2.0
+            && (rect_nc.y - exp_cy).abs() <= 2.0,
+        format!("nosize-center did not center while keeping size: {rect_nc:?}"),
+    )?;
+
+    mgr.set_toplevel_tag(&h.toplevel, "nosize-origin".to_owned());
+    assert_no_err("rk-no", pump_pair(&mut display, &mut state, &mut cli))?;
+    let rect_no = state
+        .core
+        .window(wid)
+        .and_then(|w| w.floating_rect)
+        .unwrap();
+    check_cond(
+        "rk-nosize-origin",
+        (rect_no.width - rect_b.width).abs() <= 0.5
+            && (rect_no.height - rect_b.height).abs() <= 0.5
+            && (rect_no.x - usable.x).abs() <= 2.0
+            && (rect_no.y - usable.y).abs() <= 2.0,
+        format!("nosize-origin did not move to usable origin while keeping size: {rect_no:?}"),
+    )?;
+
+    h.destroy_all(&mut cli.data);
+    assert_no_err("rk-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_raw_sanitization_and_bidi() -> Result<(), Failure> {
+    let (_tmp, mut display, mut state, mut cli) = isolated_tag_env("tag-sanitize", &[], false)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h = cli.create_toplevel(APP_PLAIN, "Sanitize")?;
+    mgr.set_toplevel_tag(&h.toplevel, "  seed  ".to_owned());
+    mgr.set_toplevel_description(&h.toplevel, "  desc  ".to_owned());
+    h.wl_surface.commit();
+    assert_no_err("san-1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid = newest_window_id(&before, &state)?;
+    cli.attach_buffer(&mut h, 400, 300)?;
+    assert_no_err("san-2", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "san-trim-valid",
+        state.toplevel_tag.window_metadata(wid)
+            == (Some("seed".to_owned()), Some("desc".to_owned())),
+        format!("got {:?}", state.toplevel_tag.window_metadata(wid)),
+    )?;
+
+    let bad_tags = [
+        format!(" {} ", "a".repeat(MAX_TOPLEVEL_TAG_BYTES)),
+        format!("{} ", "a".repeat(MAX_TOPLEVEL_TAG_BYTES)),
+        "\nfoo".to_owned(),
+        "foo\n".to_owned(),
+        "\tfoo".to_owned(),
+        "foo\r".to_owned(),
+        "a\u{061C}b".to_owned(),
+        "a\u{200E}b".to_owned(),
+        "a\u{200F}b".to_owned(),
+        "a\u{2028}b".to_owned(),
+        "a\u{2029}b".to_owned(),
+        "a\u{202A}b".to_owned(),
+        "a\u{202E}b".to_owned(),
+        "a\u{2066}b".to_owned(),
+        "a\u{2069}b".to_owned(),
+    ];
+    for bad in &bad_tags {
+        check_cond(
+            "san-helper-tag",
+            sanitize_toplevel_tag(bad).is_none(),
+            format!("helper accepted bad tag {bad:?}"),
+        )?;
+        mgr.set_toplevel_tag(&h.toplevel, "seed".to_owned());
+        mgr.set_toplevel_tag(&h.toplevel, bad.clone());
+        assert_no_err(
+            "san-wire-tag",
+            pump_pair(&mut display, &mut state, &mut cli),
+        )?;
+        check_cond(
+            "san-wire-tag-cleared",
+            state.toplevel_tag.window_metadata(wid).0.is_none(),
+            format!("wire accepted bad tag {bad:?}"),
+        )?;
+        let pub_snap = state.public_compositor_snapshot();
+        check_cond(
+            "san-snap-tag-omitted",
+            pub_snap
+                .windows
+                .iter()
+                .find(|w| w.id == wid.0)
+                .is_some_and(|w| w.tag.is_none()),
+            format!("WindowSummary leaked bad tag {bad:?}"),
+        )?;
+    }
+
+    let bad_descs = [
+        format!(" {} ", "d".repeat(MAX_TOPLEVEL_DESCRIPTION_BYTES)),
+        "\tdesc".to_owned(),
+        "desc\n".to_owned(),
+        "d\u{2028}e".to_owned(),
+        "d\u{202E}e".to_owned(),
+        "d\u{2066}e".to_owned(),
+        "d\u{2069}e".to_owned(),
+    ];
+    for bad in &bad_descs {
+        check_cond(
+            "san-helper-desc",
+            sanitize_toplevel_description(bad).is_none(),
+            format!("helper accepted bad desc {bad:?}"),
+        )?;
+        mgr.set_toplevel_description(&h.toplevel, "desc".to_owned());
+        mgr.set_toplevel_description(&h.toplevel, bad.clone());
+        assert_no_err(
+            "san-wire-desc",
+            pump_pair(&mut display, &mut state, &mut cli),
+        )?;
+        check_cond(
+            "san-wire-desc-cleared",
+            state.toplevel_tag.window_metadata(wid).1.is_none(),
+            format!("wire accepted bad desc {bad:?}"),
+        )?;
+    }
+    check_cond(
+        "san-nul",
+        sanitize_toplevel_tag("a\0b").is_none() && sanitize_toplevel_description("a\0b").is_none(),
+        "NUL byte accepted",
+    )?;
+
+    h.destroy_all(&mut cli.data);
+    assert_no_err("san-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_empty_placement_does_not_shadow() -> Result<(), Failure> {
+    let rules = [(
+        "meta-only.toml",
+        r#"
+[rule]
+id = "meta-only"
+priority = 100
+[match]
+app_id = { mode = "exact", value = "org.kylver.Settings" }
+tag = { mode = "exact", value = "meta-only" }
+[placement]
+[transparency]
+mode = "compositor"
+opacity = 0.80
+"#,
+    )];
+    let (_tmp, mut display, mut state, mut cli) =
+        isolated_tag_env("tag-empty-placement", &rules, true)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h = cli.create_toplevel(APP_SETTINGS, "SettingsMetaOnly")?;
+    mgr.set_toplevel_tag(&h.toplevel, "meta-only".to_owned());
+    h.wl_surface.commit();
+    assert_no_err("ep-1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid = newest_window_id(&before, &state)?;
+    cli.attach_buffer(&mut h, 1200, 760)?;
+    assert_no_err("ep-2", pump_pair(&mut display, &mut state, &mut cli))?;
+
+    check_cond(
+        "ep-inherits-settings-float",
+        state.core.window(wid).is_some_and(|w| w.floating)
+            && state.window_placement_source(wid) == PlacementSource::Rule,
+        format!(
+            "empty [placement] shadowed kylver-settings (float={:?}, src={:?})",
+            state.core.window(wid).map(|w| w.floating),
+            state.window_placement_source(wid)
+        ),
+    )?;
+    let key = state
+        .window_placement_rule_id(wid)
+        .unwrap_or_default()
+        .to_owned();
+    check_cond(
+        "ep-rule-key",
+        key.starts_with("system:") && key.ends_with("kylver-settings.toml"),
+        format!("expected system:kylver-settings.toml, got {key:?}"),
+    )?;
+    let op = state
+        .transparency_rule_match_for_window(wid)
+        .and_then(|(_, s)| s.opacity);
+    check_cond(
+        "ep-transparency-applied",
+        op == Some(0.80),
+        format!("expected meta-only opacity 0.80, got {op:?}"),
+    )?;
+
+    h.destroy_all(&mut cli.data);
+    assert_no_err("ep-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_pending_float_to_tiled_max_reconcile() -> Result<(), Failure> {
+    let rules = [
+        (
+            "float.toml",
+            r#"
+[rule]
+id = "float"
+priority = 0
+[match]
+tag = { mode = "exact", value = "float" }
+[placement]
+floating = true
+centered = true
+initial_size = [500, 320]
+"#,
+        ),
+        (
+            "tiled.toml",
+            r#"
+[rule]
+id = "tiled"
+priority = 0
+[match]
+tag = { mode = "exact", value = "tiled" }
+[placement]
+floating = false
+"#,
+        ),
+    ];
+    let (_tmp, mut display, mut state, mut cli) =
+        isolated_tag_env("tag-pending-f2t", &rules, false)?;
+    let mgr = cli.data.tag_mgr.clone().expect("tag_mgr");
+    let before: HashSet<_> = state.core.window_order().iter().copied().collect();
+    let mut h = cli.create_toplevel(APP_PLAIN, "PendF2T")?;
+    mgr.set_toplevel_tag(&h.toplevel, "float".to_owned());
+    h.toplevel.set_maximized();
+    h.wl_surface.commit();
+    assert_no_err("f2t-1", pump_pair(&mut display, &mut state, &mut cli))?;
+    let wid = newest_window_id(&before, &state)?;
+    check_cond(
+        "f2t-initial-float-max",
+        state
+            .core
+            .window(wid)
+            .is_some_and(|w| w.floating && w.maximized),
+        "expected initial floating+maximized",
+    )?;
+
+    mgr.set_toplevel_tag(&h.toplevel, "tiled".to_owned());
+    assert_no_err("f2t-2", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "f2t-tiled-unmaximized",
+        state
+            .core
+            .window(wid)
+            .is_some_and(|w| !w.floating && !w.maximized),
+        format!(
+            "pending float->tiled must clear deferred maximize: {:?}",
+            state.core.window(wid).map(|w| (w.floating, w.maximized))
+        ),
+    )?;
+    check_cond(
+        "f2t-cfg-tiled-no-max",
+        cli.last_configure(&h)
+            .is_some_and(|c| c.is_tiled() && !c.has_state(xdg_toplevel::State::Maximized)),
+        "expected tiled configure without Maximized",
+    )?;
+
+    mgr.set_toplevel_tag(&h.toplevel, "float".to_owned());
+    assert_no_err("f2t-3", pump_pair(&mut display, &mut state, &mut cli))?;
+    check_cond(
+        "f2t-back-to-float-max",
+        state
+            .core
+            .window(wid)
+            .is_some_and(|w| w.floating && w.maximized)
+            && cli
+                .last_configure(&h)
+                .is_some_and(|c| c.has_state(xdg_toplevel::State::Maximized)),
+        "pending tiled->float should restore client_maximize intent",
+    )?;
+
+    cli.attach_buffer(&mut h, 500, 320)?;
+    assert_no_err("f2t-map", pump_pair(&mut display, &mut state, &mut cli))?;
+    h.destroy_all(&mut cli.data);
+    assert_no_err("f2t-drop", pump_pair(&mut display, &mut state, &mut cli))?;
+    Ok(())
+}
+
+fn probe_rule_id_none_for_restore_and_modal(app: &mut ToplevelTagApp) -> Result<(), Failure> {
+    let mut cli = connect_probe_client(app)?;
+    let wm_dialog = cli
+        .data
+        .wm_dialog
+        .clone()
+        .ok_or_else(|| Failure::assert("rid-dlg", "missing xdg_wm_dialog_v1"))?;
+    let before: HashSet<_> = app.state.core.window_order().iter().copied().collect();
+    let mut h_modal = cli.create_toplevel(APP_SETTINGS, "ModalSettings")?;
+    let dlg = wm_dialog.get_xdg_dialog(&h_modal.toplevel, &cli.qh, ());
+    dlg.set_modal();
+    h_modal.dialog = Some(dlg);
+    h_modal.wl_surface.commit();
+    assert_no_err(
+        "rid-1",
+        pump_pair(&mut app.display, &mut app.state, &mut cli),
+    )?;
+    let wid_modal = newest_window_id(&before, &app.state)?;
+    cli.attach_buffer(&mut h_modal, 500, 400)?;
+    assert_no_err(
+        "rid-2",
+        pump_pair(&mut app.display, &mut app.state, &mut cli),
+    )?;
+    check_cond(
+        "rid-modal-none",
+        app.state.window_placement_source(wid_modal) == PlacementSource::Default
+            && app.state.window_placement_rule_id(wid_modal).is_none(),
+        format!(
+            "modal settings recorded src={:?} rule_id={:?}",
+            app.state.window_placement_source(wid_modal),
+            app.state.window_placement_rule_id(wid_modal)
+        ),
+    )?;
+
+    let before_reg: HashSet<_> = app.state.core.window_order().iter().copied().collect();
+    let mut h_reg = cli.create_toplevel(APP_SETTINGS, "NormalSettings")?;
+    h_reg.wl_surface.commit();
+    assert_no_err(
+        "rid-3",
+        pump_pair(&mut app.display, &mut app.state, &mut cli),
+    )?;
+    let wid_reg = newest_window_id(&before_reg, &app.state)?;
+    cli.attach_buffer(&mut h_reg, 1200, 760)?;
+    assert_no_err(
+        "rid-4",
+        pump_pair(&mut app.display, &mut app.state, &mut cli),
+    )?;
+    let reg_key = app
+        .state
+        .window_placement_rule_id(wid_reg)
+        .unwrap_or_default()
+        .to_owned();
+    check_cond(
+        "rid-regular-system-key",
+        reg_key.starts_with("system:") && reg_key.ends_with("kylver-settings.toml"),
+        format!("expected system:kylver-settings.toml, got {reg_key:?}"),
+    )?;
+
+    let input = WindowRuleInput {
+        app_id: APP_SETTINGS,
+        ..WindowRuleInput::default()
+    };
+    let matched = resolve_placement(app.state.rules_store.rules(), input);
+    let (_, src_restore) = resolve_initial_placement_with_source(
+        DialogSignals::default(),
+        matched,
+        Some(InitialPlacement::Tiled),
+    );
+    check_cond(
+        "rid-sr-src",
+        src_restore == PlacementSource::SessionRestore,
+        "expected SessionRestore",
+    )?;
+
+    h_modal.destroy_all(&mut cli.data);
+    h_reg.destroy_all(&mut cli.data);
+    assert_no_err(
+        "rid-drop",
         pump_pair(&mut app.display, &mut app.state, &mut cli),
     )?;
     Ok(())

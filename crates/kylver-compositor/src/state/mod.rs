@@ -336,6 +336,7 @@ pub struct KylverState {
     pub(crate) rules_watcher: Option<ThemeWatcher>,
     pub(crate) window_placement_sources: HashMap<WindowId, kylver_core::rules::PlacementSource>,
     pub(crate) window_placement_rule_ids: HashMap<WindowId, String>,
+    pub(crate) window_placement_centered: HashMap<WindowId, bool>,
     suppress_placement_override: bool,
     pub(crate) sync_opacity_cache: transparency::ActiveSyncOpacityCache,
     pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,

@@ -400,3 +400,230 @@ fn sandbox_namespaces_isolate_sessions_even_with_identical_ids() {
     assert!(store.get(&same_id_other_sandbox).is_none());
     assert!(store.get(&same_id_unsandboxed).is_none());
 }
+
+#[test]
+fn sanitize_namespace_component_is_injective_past_256_bytes() {
+    let prefix_255 = "a".repeat(255);
+    let prefix_256 = "a".repeat(256);
+    let candidates = [
+        prefix_255.clone(),
+        format!("{prefix_255}/"),
+        format!("{prefix_255}%"),
+        format!("{prefix_255}\\"),
+        format!("{prefix_255}.."),
+        format!("{prefix_256}x"),
+        format!("{prefix_256}y"),
+    ];
+    let encoded: HashSet<String> = candidates
+        .iter()
+        .map(|s| sanitize_namespace_component(s))
+        .collect();
+    assert_eq!(encoded.len(), candidates.len());
+}
+
+#[test]
+fn namespace_and_output_ids_escape_once_across_update_and_reload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("sessions");
+    let mut store = SessionStore::load_from_dir(Some(dir.clone()), 1_000);
+    let active = HashSet::new();
+    let ns = SessionNamespace::sandboxed(Some("org.example/Eng%"), Some("app\\..one"));
+    let (key, _) = store
+        .create_session(ns.clone(), &active, 1_000, Instant::now())
+        .expect("create");
+    let saved = PersistedToplevelState {
+        has_saved_state: true,
+        workspace: 2,
+        last_used_epoch_secs: 1_000,
+        ..PersistedToplevelState::default()
+    }
+    .from_raw_output("SN/1%", "DP-1\\..");
+    assert_eq!(saved.output_serial, "SN%2F1%25");
+    assert_eq!(saved.output_name, "DP-1%5C%2E%2E");
+    assert!(store.update_toplevel_state(&key, "main", saved.clone(), 1_000, Instant::now()));
+    assert!(
+        !store.update_toplevel_state(&key, "main", saved.clone(), 1_001, Instant::now()),
+        "identical already-encoded state must not re-dirty the session"
+    );
+    assert_eq!(store.flush_all(), 1);
+
+    let reloaded = SessionStore::load_from_dir(Some(dir), 1_002);
+    let sess = reloaded.get(&key).expect("reloaded session");
+    assert_eq!(sess.namespace, ns);
+    assert_eq!(sess.toplevels.get("main"), Some(&saved));
+    assert_eq!(
+        reloaded
+            .get(&key)
+            .and_then(|s| s.toplevels.get("main"))
+            .map(|t| t.output_serial.as_str()),
+        Some("SN%2F1%25")
+    );
+    assert_ne!(
+        SessionNamespace::MissingClientState,
+        SessionNamespace::sandboxed(Some("unknown"), None)
+    );
+}
+
+#[test]
+fn sandbox_quota_and_active_protection_never_evict_active_or_other_namespaces() {
+    let mut store = SessionStore::in_memory();
+    let mut active = HashSet::new();
+    let victim_ns = SessionNamespace::Unsandboxed;
+    let (victim, _) = store
+        .create_session(victim_ns.clone(), &active, 10, Instant::now())
+        .expect("victim");
+    active.insert(victim.clone());
+
+    let spam_ns = SessionNamespace::sandboxed(Some("flatpak"), Some("org.evil.Spam"));
+    for i in 0..super::MAX_SESSIONS_PER_SANDBOX_NAMESPACE {
+        let (k, evicted) = store
+            .create_session(spam_ns.clone(), &active, 100 + i as u64, Instant::now())
+            .expect("fill sandbox");
+        assert!(evicted.is_empty());
+        active.insert(k);
+    }
+    let err = store
+        .create_session(spam_ns.clone(), &active, 500, Instant::now())
+        .expect_err("full active sandbox must refuse");
+    assert_eq!(err.kind(), std::io::ErrorKind::QuotaExceeded);
+    assert!(store.get(&victim).is_some());
+    assert_eq!(
+        store.namespace_session_count(&spam_ns),
+        super::MAX_SESSIONS_PER_SANDBOX_NAMESPACE
+    );
+
+    let mut global_active = HashSet::new();
+    let mut global_store = SessionStore::in_memory();
+    for i in 0..MAX_SESSIONS {
+        let (k, _) = global_store
+            .create_session(
+                SessionNamespace::Unsandboxed,
+                &global_active,
+                100 + i as u64,
+                Instant::now(),
+            )
+            .expect("fill global");
+        global_active.insert(k);
+    }
+    let err = global_store
+        .create_session(
+            SessionNamespace::sandboxed(Some("flatpak"), Some("org.other.App")),
+            &global_active,
+            999,
+            Instant::now(),
+        )
+        .expect_err("global full of active sessions must refuse");
+    assert_eq!(err.kind(), std::io::ErrorKind::QuotaExceeded);
+    assert_eq!(global_store.session_count(), MAX_SESSIONS);
+
+    // Invalid namespace must fail before evicting existing valid sessions.
+    let mut invalid_test_store = SessionStore::in_memory();
+    let empty_active = HashSet::new();
+    let (existing, _) = invalid_test_store
+        .create_session(
+            SessionNamespace::Unsandboxed,
+            &empty_active,
+            1,
+            Instant::now(),
+        )
+        .expect("existing");
+    let invalid_ns = SessionNamespace::Sandboxed {
+        sandbox_engine: "bad/raw".to_owned(),
+        app_id: "ok".to_owned(),
+    };
+    let err = invalid_test_store
+        .create_session(invalid_ns, &empty_active, 2, Instant::now())
+        .expect_err("invalid encoded namespace rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(invalid_test_store.get(&existing).is_some());
+}
+
+#[test]
+fn reload_rejects_non_private_dir_and_file_and_cleans_stale_tmp() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("sessions");
+    let mut store = SessionStore::load_from_dir(Some(dir.clone()), 1_000);
+    let active = HashSet::new();
+    let (key, _) = store
+        .create_session(
+            SessionNamespace::Unsandboxed,
+            &active,
+            1_000,
+            Instant::now(),
+        )
+        .expect("create");
+    assert_eq!(store.flush_all(), 1);
+    let file_path = dir.join(format!("{}.json", key.session_id));
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    assert_eq!(
+        SessionStore::load_from_dir(Some(dir.clone()), 1_001).session_count(),
+        0
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(SESSION_DIR_MODE)).expect("chmod 700");
+
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    assert_eq!(
+        SessionStore::load_from_dir(Some(dir.clone()), 1_001).session_count(),
+        0
+    );
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(SESSION_FILE_MODE))
+        .expect("chmod 600");
+
+    let stale_tmp = dir.join(format!(".{}.tmp.1.1", "f".repeat(32)));
+    let fresh_tmp = dir.join(format!(".{}.tmp.1.2", "e".repeat(32)));
+    fs::write(&stale_tmp, b"stale").expect("write stale tmp");
+    fs::write(&fresh_tmp, b"fresh").expect("write fresh tmp");
+    let old_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_tmp)
+        .expect("open stale");
+    old_file
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+        .expect("backdate stale tmp");
+    drop(old_file);
+
+    let reloaded = SessionStore::load_from_dir(Some(dir), 1_001);
+    assert_eq!(reloaded.session_count(), 1);
+    assert!(!stale_tmp.exists());
+    assert!(fresh_tmp.exists());
+}
+
+#[test]
+fn flush_retains_dirty_ids_on_write_failure_and_retries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let blocker = tmp.path().join("sessions");
+    fs::write(&blocker, b"not-a-dir").expect("write blocker file");
+    let mut store = SessionStore::load_from_dir(Some(blocker.clone()), 1_000);
+    let active = HashSet::new();
+    let (key, _) = store
+        .create_session(
+            SessionNamespace::Unsandboxed,
+            &active,
+            1_000,
+            Instant::now(),
+        )
+        .expect("create");
+    let _ = store.update_toplevel_state(
+        &key,
+        "a",
+        sample_window_state(1, 1_000),
+        1_000,
+        Instant::now(),
+    );
+    assert_eq!(store.flush_all(), 0);
+    assert_eq!(store.dirty_count(), 1);
+
+    assert!(store.remove_toplevel_immediately(&key, "a", 1_001));
+    assert_eq!(store.dirty_count(), 1);
+
+    fs::remove_file(&blocker).expect("remove blocker");
+    assert_eq!(store.flush_all(), 1);
+    assert_eq!(store.dirty_count(), 0);
+    let reloaded = SessionStore::load_from_dir(Some(blocker), 1_002);
+    assert!(
+        reloaded
+            .get(&key)
+            .is_some_and(|s| !s.toplevels.contains_key("a"))
+    );
+}

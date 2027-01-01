@@ -582,6 +582,8 @@ fn control_requests_maximize_minimize_fullscreen_activate_close_and_rect() {
     h_a.set_fullscreen(Some(&out2_wl));
     pump_two(&mut display, &mut state, &mut app, &mut obs);
     assert_eq!(state.core.output_for_window(win_a), Some(out2_id));
+    assert_eq!(state.core.focused_output(), out2_id);
+    assert_eq!(state.core.focused_window(), Some(win_a));
     assert!(state.core.window(win_a).expect("win_a").fullscreen);
     assert!(
         obs.state
@@ -755,6 +757,47 @@ fn lockscreen_closed_handle_stop_and_disconnect_safety() {
     drop(obs2);
     pump_one(&mut display, &mut state, &mut app);
     assert_eq!(state.wlr_foreign_toplevel.bound_manager_count(), 0);
+}
+
+#[test]
+fn unchanged_metadata_commit_does_not_emit_done_and_limbo_blocks_unstash() {
+    let (mut display, mut state) = new_state("kylver-wlr-ft-noop-limbo");
+    let (_app_srv, mut app, _app_reg) =
+        connect_client(&display, ClientState::default(), AppClient::default());
+    let (_obs_srv, mut obs, _obs_reg) =
+        connect_client(&display, ClientState::default(), ObserverClient::new(true));
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+
+    let (surf_a, _xdg_a, _tl_a) = map_window(&app, "Steady", "org.kylver.Steady", None);
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    let win_a = *state.windows.keys().next().expect("steady window");
+    let done_before = obs.state.by_title("Steady").done_count;
+
+    surf_a.commit();
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    assert!(!state.sync_window_metadata(win_a));
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    assert_eq!(obs.state.by_title("Steady").done_count, done_before);
+
+    let only_out = state.core.focused_output();
+    let h_a = obs
+        .state
+        .by_title("Steady")
+        .handle
+        .clone()
+        .expect("steady handle");
+    h_a.set_minimized();
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    assert!(state.core.window(win_a).expect("stashed").stashed);
+
+    state.remove_output(only_out);
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    h_a.unset_minimized();
+    pump_two(&mut display, &mut state, &mut app, &mut obs);
+    assert!(
+        state.core.window(win_a).expect("remains stashed").stashed,
+        "must not unstash into stale focused_output when no independent output exists"
+    );
 }
 
 fn pump_one<A: 'static>(

@@ -94,7 +94,7 @@ pub(crate) fn handle_set_fullscreen(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, f
     if !ctx.state.is_workspace_key_visible(key) || ctx.state.overview.active {
         return;
     }
-    update_focus_after_fullscreen(ctx, id, fullscreen);
+    update_focus_after_fullscreen(ctx, key, id, fullscreen);
     ctx.layout_dirty = true;
 }
 
@@ -112,8 +112,13 @@ fn record_fullscreen_state(
     }
 }
 
-fn update_focus_after_fullscreen(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, fullscreen: bool) {
-    if fullscreen && !ctx.state.is_locked() {
+fn update_focus_after_fullscreen(
+    ctx: &mut ReduceCtx<'_, '_>,
+    key: WorkspaceKey,
+    id: WindowId,
+    fullscreen: bool,
+) {
+    if fullscreen && !ctx.state.is_locked() && key.output == ctx.state.focused_output {
         ctx.state.focused = Some(id);
     } else if !fullscreen && ctx.state.focused == Some(id) {
         ctx.check_obstructing_visibility = true;

@@ -104,10 +104,17 @@ pub enum TagProbeKind {
     SandboxedSecurityContextEndToEnd,
     SharedTagMultiClientIsolationAndDisconnect,
     InitialMaximizeReconcileOnPendingTag,
+    LockOverviewGrabGuards,
+    EndGrabDetachAndFloatingLayoutOverride,
+    RuleKeyingAndFloatCenteredUpdate,
+    RawSanitizationRejectsBeforeTrimAndBidi,
+    EmptyPlacementDoesNotShadowRule,
+    PendingFloatToTiledInitialMaximizeReconcile,
+    RuleIdNoneForSessionRestoreAndModal,
 }
 
 impl TagProbeKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 22] = [
         Self::PreCommitAndPostMapTagDescIndependence,
         Self::ManagerDestroyPreservesMetadataAndRebindWorks,
         Self::PreCommitInitialConfigureRules,
@@ -123,6 +130,13 @@ impl TagProbeKind {
         Self::SandboxedSecurityContextEndToEnd,
         Self::SharedTagMultiClientIsolationAndDisconnect,
         Self::InitialMaximizeReconcileOnPendingTag,
+        Self::LockOverviewGrabGuards,
+        Self::EndGrabDetachAndFloatingLayoutOverride,
+        Self::RuleKeyingAndFloatCenteredUpdate,
+        Self::RawSanitizationRejectsBeforeTrimAndBidi,
+        Self::EmptyPlacementDoesNotShadowRule,
+        Self::PendingFloatToTiledInitialMaximizeReconcile,
+        Self::RuleIdNoneForSessionRestoreAndModal,
     ];
 }
 

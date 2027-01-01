@@ -75,15 +75,6 @@ struct BoundGroup {
 #[derive(Clone, Debug)]
 enum PendingOp {
     Activate(ObjectId),
-    Deactivate(ObjectId),
-    Assign {
-        workspace: ObjectId,
-        group: ObjectId,
-    },
-    CreateWorkspace {
-        group: ObjectId,
-    },
-    Remove(ObjectId),
 }
 
 struct BoundManager {
@@ -561,16 +552,6 @@ fn resolve_live_workspace(
     None
 }
 
-fn resolve_live_group(bound: &BoundManager, group_obj: &ObjectId) -> Option<OutputId> {
-    bound.groups.iter().find_map(|(&output_id, group)| {
-        group
-            .resource
-            .as_ref()
-            .is_some_and(|r| r.id() == *group_obj)
-            .then_some(output_id)
-    })
-}
-
 fn commit_pending_ops(state: &mut KylverState, manager_id: WorkspaceManagerId) {
     let Some(ops) = state
         .ext_workspace
@@ -587,12 +568,17 @@ fn commit_pending_ops(state: &mut KylverState, manager_id: WorkspaceManagerId) {
         return;
     }
     let prev_suppress = state.ext_workspace.suppress_sync;
+    let prev_wlr_suppress = state.wlr_foreign_toplevel.set_suppress_sync(true);
     state.ext_workspace.suppress_sync = true;
     for op in ops {
         execute_pending_op(state, manager_id, op);
     }
     state.ext_workspace.suppress_sync = prev_suppress;
+    state
+        .wlr_foreign_toplevel
+        .set_suppress_sync(prev_wlr_suppress);
     sync_ext_workspaces(state);
+    crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(state);
 }
 
 fn execute_pending_op(state: &mut KylverState, manager_id: WorkspaceManagerId, op: PendingOp) {
@@ -622,33 +608,6 @@ fn execute_pending_op(state: &mut KylverState, manager_id: WorkspaceManagerId, o
                     workspace,
                 });
             }
-        }
-        PendingOp::Deactivate(workspace_obj) => {
-            let _ = state
-                .ext_workspace
-                .managers
-                .get(&manager_id)
-                .and_then(|bound| resolve_live_workspace(bound, &workspace_obj));
-        }
-        PendingOp::Assign { workspace, group } => {
-            if let Some(bound) = state.ext_workspace.managers.get(&manager_id) {
-                let _ = resolve_live_workspace(bound, &workspace);
-                let _ = resolve_live_group(bound, &group);
-            }
-        }
-        PendingOp::CreateWorkspace { group } => {
-            let _ = state
-                .ext_workspace
-                .managers
-                .get(&manager_id)
-                .and_then(|bound| resolve_live_group(bound, &group));
-        }
-        PendingOp::Remove(workspace_obj) => {
-            let _ = state
-                .ext_workspace
-                .managers
-                .get(&manager_id)
-                .and_then(|bound| resolve_live_workspace(bound, &workspace_obj));
         }
     }
 }
@@ -738,23 +697,7 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ExtWorkspaceGroupData> for KylverState 
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            ext_workspace_group_handle_v1::Request::CreateWorkspace { .. } => {
-                let valid = state
-                    .ext_workspace
-                    .managers
-                    .get(&data.manager_id)
-                    .and_then(|bound| bound.groups.get(&data.output_id))
-                    .is_some_and(|g| g.resource.as_ref().is_some_and(|r| r.id() == resource.id()));
-                if valid {
-                    queue_op(
-                        state,
-                        data.manager_id,
-                        PendingOp::CreateWorkspace {
-                            group: resource.id(),
-                        },
-                    );
-                }
-            }
+            ext_workspace_group_handle_v1::Request::CreateWorkspace { .. } => {}
             ext_workspace_group_handle_v1::Request::Destroy => {
                 if let Some(group) = state
                     .ext_workspace
@@ -794,50 +737,9 @@ impl Dispatch<ExtWorkspaceHandleV1, ExtWorkspaceHandleData> for KylverState {
                     );
                 }
             }
-            ext_workspace_handle_v1::Request::Deactivate => {
-                if is_live_workspace_handle(state, data, resource) {
-                    queue_op(
-                        state,
-                        data.manager_id,
-                        PendingOp::Deactivate(ws_object_id(resource)),
-                    );
-                }
-            }
-            ext_workspace_handle_v1::Request::Assign { workspace_group } => {
-                let Some(group_data) = workspace_group.data::<ExtWorkspaceGroupData>() else {
-                    return;
-                };
-                if group_data.manager_id != data.manager_id {
-                    return;
-                }
-                if is_live_workspace_handle(state, data, resource)
-                    && state
-                        .ext_workspace
-                        .managers
-                        .get(&data.manager_id)
-                        .is_some_and(|bound| {
-                            resolve_live_group(bound, &workspace_group.id()).is_some()
-                        })
-                {
-                    queue_op(
-                        state,
-                        data.manager_id,
-                        PendingOp::Assign {
-                            workspace: ws_object_id(resource),
-                            group: workspace_group.id(),
-                        },
-                    );
-                }
-            }
-            ext_workspace_handle_v1::Request::Remove => {
-                if is_live_workspace_handle(state, data, resource) {
-                    queue_op(
-                        state,
-                        data.manager_id,
-                        PendingOp::Remove(ws_object_id(resource)),
-                    );
-                }
-            }
+            ext_workspace_handle_v1::Request::Deactivate
+            | ext_workspace_handle_v1::Request::Assign { .. }
+            | ext_workspace_handle_v1::Request::Remove => {}
             ext_workspace_handle_v1::Request::Destroy => {
                 if let Some(ws) = state
                     .ext_workspace

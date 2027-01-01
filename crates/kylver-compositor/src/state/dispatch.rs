@@ -54,6 +54,7 @@ struct DispatchContext {
 enum PendingPlacementOverride {
     ToggleFloating { id: WindowId, was_floating: bool },
     Grab { id: WindowId },
+    EndGrab { id: WindowId, was_floating: bool },
 }
 
 fn action_may_change_floating(action: &Action) -> bool {
@@ -178,6 +179,13 @@ fn action_may_mutate_session_state(action: &Action) -> bool {
             | Action::WindowCommittedSize { .. }
             | Action::SetWindowSizeHints { .. }
             | Action::WindowMetadataChanged { .. }
+            | Action::UpdateGrab { .. }
+            | Action::UpdateDraggedFloatingWindow { .. }
+            | Action::FocusWindow { .. }
+            | Action::FocusNext
+            | Action::FocusPrev
+            | Action::FocusDirection(_)
+            | Action::FocusOutput { .. }
     )
 }
 
@@ -871,8 +879,27 @@ impl KylverState {
                 .window(window)
                 .is_some()
                 .then_some(PendingPlacementOverride::Grab { id: window }),
+            Action::EndGrab => match self.core.active_grab() {
+                Some(kylver_core::ActiveGrab::Move { window, .. }) => self
+                    .core
+                    .window(*window)
+                    .map(|w| PendingPlacementOverride::EndGrab {
+                        id: *window,
+                        was_floating: w.floating,
+                    }),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    fn is_window_effectively_floating(&self, id: WindowId) -> bool {
+        self.core.window(id).is_some_and(|w| {
+            w.floating
+                || self
+                    .core
+                    .is_workspace_key_floating_layout(w.workspace_key())
+        })
     }
 
     fn commit_pending_placement_override(&mut self, pending: Option<PendingPlacementOverride>) {
@@ -888,8 +915,13 @@ impl KylverState {
             ),
             PendingPlacementOverride::Grab { id } => (
                 id,
-                self.core.grabbed_window() == Some(id)
-                    && self.core.window(id).is_some_and(|w| w.floating),
+                self.core.grabbed_window() == Some(id) && self.is_window_effectively_floating(id),
+            ),
+            PendingPlacementOverride::EndGrab { id, was_floating } => (
+                id,
+                self.core
+                    .window(id)
+                    .is_some_and(|w| !was_floating && w.floating),
             ),
         };
         if applied
@@ -1045,8 +1077,9 @@ impl KylverState {
             return false;
         };
         let (app_id, title) = managed_window_metadata(managed);
-        self.foreign_toplevels.update_metadata(id, &title, &app_id);
-        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
+        if self.foreign_toplevels.update_metadata(id, &title, &app_id) {
+            crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
+        }
         let changed = self
             .core
             .window(id)
