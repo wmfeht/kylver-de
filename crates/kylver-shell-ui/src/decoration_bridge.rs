@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::{
-    KylverLook, ShellBorderPaint, ShellBorderSpec, ShellDecorationChrome, ShellShadowSpec,
-    to_rune_color,
+    ShellBorderPaint, ShellBorderSpec, ShellDecorationChrome, ShellShadowSpec, to_rune_color,
 };
 use kylver_tokens::{
     BorderEffect, GlowPlacement, ResolvedWindowStyle, SemanticTokens, WindowStyleState,
@@ -10,16 +9,9 @@ use kylver_tokens::{
 };
 
 #[must_use]
-pub fn resolve_shell_decoration_chrome(
-    tokens: &SemanticTokens,
-    _look: &KylverLook,
-) -> Option<ShellDecorationChrome> {
+pub fn resolve_shell_decoration_chrome(tokens: &SemanticTokens) -> Option<ShellDecorationChrome> {
     let animations_enabled = tokens.motion.normalized().animations_enabled;
-    let outer_base = if tokens.base_radius.is_finite() {
-        tokens.base_radius.clamp(0.0, 32.0) * 2.0
-    } else {
-        8.0
-    };
+    let outer_base = tokens.window_outer_base_radius();
     let corner_radius = Some(tokens.scaled_radius(outer_base).max(0.0));
     let resolved = resolve_window_style(WindowStyleState::Focused, tokens);
 
@@ -107,8 +99,7 @@ mod tests {
             thickness: Some(4.0),
             ..BorderStyleOverride::default()
         });
-        let look = KylverLook::from_tokens(&tokens);
-        let chrome = resolve_shell_decoration_chrome(&tokens, &look).expect("chrome resolves");
+        let chrome = resolve_shell_decoration_chrome(&tokens).expect("chrome resolves");
         assert_eq!(chrome.pack_id, "window_styles");
         let border = chrome.border.expect("border present");
         assert_eq!(border.max_width(), 4.0);
@@ -124,7 +115,7 @@ mod tests {
             .overrides
             .for_state_mut(WindowStyleState::Focused)
             .use_at_rest = Some(true);
-        let linked = resolve_shell_decoration_chrome(&tokens, &look).expect("linked resolves");
+        let linked = resolve_shell_decoration_chrome(&tokens).expect("linked resolves");
         assert_eq!(linked.border.expect("at-rest border").max_width(), 2.0);
         assert!(linked.glows.is_empty());
     }
@@ -150,8 +141,7 @@ mod tests {
                 effect: Some(effect),
                 ..BorderStyleOverride::default()
             });
-            let look = KylverLook::from_tokens(&tokens);
-            let chrome = resolve_shell_decoration_chrome(&tokens, &look).expect("chrome");
+            let chrome = resolve_shell_decoration_chrome(&tokens).expect("chrome");
             assert!(chrome.reduced_motion);
             assert_eq!(chrome.border.expect("border").widths, expected_widths);
         }

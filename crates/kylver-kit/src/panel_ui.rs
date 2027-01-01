@@ -1252,7 +1252,7 @@ mod tests {
         use crate::look::{ShellBorderPaint, ShellBorderSpec, ShellShadowSpec};
 
         ShellDecorationChrome {
-            pack_id: "kylver.neon".to_owned(),
+            pack_id: "window_styles".to_owned(),
             corner_radius: Some(10.0),
             border: Some(ShellBorderSpec {
                 widths: [2.5; 4],

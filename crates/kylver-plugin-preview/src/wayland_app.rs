@@ -538,6 +538,7 @@ struct LoopData {
     runtime: CpuPanelRuntime<ComponentHost>,
     watcher: PreviewWatcher,
     plugin_dir: std::path::PathBuf,
+    explicit_data_path: Option<std::path::PathBuf>,
     logical_width: u32,
     logical_height: u32,
     scale: f32,
@@ -595,7 +596,16 @@ impl LoopData {
                         .unwrap_or(false)
                 });
             }
-            WindowEvent::PointerLeave => self.runtime.pointer_leave(),
+            WindowEvent::PointerLeave => {
+                self.runtime.pointer_leave();
+                let _ = self.runtime.update_state(|host, _| {
+                    host.component
+                        .on_command("pointer_leave", &[], &host.dispatcher)
+                        .ok()
+                        .and_then(|v| v.get("changed").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false)
+                });
+            }
             WindowEvent::PointerButton {
                 x,
                 y,
@@ -675,11 +685,18 @@ impl LoopData {
 
     fn poll_and_render(&mut self) {
         if let Some(WatchEvent::Reload(_)) = self.watcher.poll() {
+            let mut next_overlay = self.explicit_data_path.clone();
             let _ = self.runtime.update_state(|host, _| {
-                let _ = host.component.on_command("reload", &[], &host.dispatcher);
+                if let Ok(val) = host.component.on_command("reload", &[], &host.dispatcher)
+                    && let Some(path_str) =
+                        val.get("overlay_path").and_then(serde_json::Value::as_str)
+                {
+                    next_overlay = Some(std::path::PathBuf::from(path_str));
+                }
                 true
             });
-            self.watcher.update_extra_file(&self.plugin_dir, None);
+            self.watcher
+                .update_extra_file(&self.plugin_dir, next_overlay);
         }
 
         let t_secs = self.started_at.elapsed().as_secs_f64();
@@ -704,6 +721,7 @@ impl LoopData {
         };
         match self.runtime.step_frame(dt, glass) {
             Ok(Some(meta)) => {
+                self.sync_layout_bounds();
                 if self.runtime.take_ring_reattach() {
                     self.rune_surface
                         .attach_ring(self.runtime.ring_fd(), self.runtime.ring_byte_size());
@@ -736,6 +754,33 @@ impl LoopData {
             Ok(None) => {}
             Err(err) => tracing::error!(error = %err, "failed to render plugin preview frame"),
         }
+    }
+
+    fn sync_layout_bounds(&mut self) {
+        let elements = self.runtime.runtime_mut().elements();
+        let find_rect = |key: &str| {
+            elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+                .map(|el| el.rect)
+        };
+        let mock = find_rect("preview-chrome-window").unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        let toolbar_h = find_rect("preview-toolbar").map_or(0.0, |r| r[3]);
+        let banner_h = find_rect("preview-diagnostics-banner").map_or(0.0, |r| r[3]);
+        let args = [
+            mock[0].to_string(),
+            mock[1].to_string(),
+            mock[2].to_string(),
+            mock[3].to_string(),
+            toolbar_h.to_string(),
+            banner_h.to_string(),
+        ];
+        let _ = self.runtime.update_state(|host, _| {
+            let _ = host
+                .component
+                .on_command("layout_bounds", &args, &host.dispatcher);
+            false
+        });
     }
 }
 
@@ -849,6 +894,7 @@ pub fn run_wayland_preview(cli: &CliConfig) -> Result<()> {
         runtime,
         watcher,
         plugin_dir,
+        explicit_data_path: cli.data_path.clone(),
         logical_width: w,
         logical_height: h,
         scale: cli.scale,

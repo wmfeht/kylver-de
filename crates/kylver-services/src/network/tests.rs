@@ -320,3 +320,9 @@ async fn offline_vpn_connect_and_disconnect_reject_cleanly_without_host_calls() 
     assert_offline(svc.vpn_disconnect("Connecting VPN").await);
     assert_offline(svc.refresh().await);
 }
+
+#[test]
+fn offline_network_service_does_not_read_host_sys_class_net() {
+    let svc = NetworkService::offline();
+    assert!(svc.sample_stats(Some("lo")).is_err());
+}

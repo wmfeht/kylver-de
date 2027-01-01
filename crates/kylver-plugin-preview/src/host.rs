@@ -16,7 +16,6 @@ use crate::overlay::load_overlay;
 use crate::state::{DiagnosticReport, PreviewAction, PreviewEffect, PreviewUiState, update};
 
 pub const TOOLBAR_HEIGHT_PX: f32 = 44.0;
-pub const TOOLBAR_MAX_HEIGHT_PX: f32 = 84.0;
 
 pub enum PreviewBackend {
     Extension(Box<ExtensionPreviewHost>),
@@ -125,13 +124,14 @@ impl PreviewApp {
                 if initial_diag.is_none() {
                     initial_diag = ext_host.diagnostic().cloned();
                 }
-                if cli.open_panel {
-                    ui.panel_open = true;
-                    ext_host.set_panel_open(true, &ui);
-                }
                 if cli.open_modal {
                     ui.modal_open = true;
+                    ui.panel_open = false;
                     let _ = ext_host.set_modal_open(true);
+                } else if cli.open_panel {
+                    ui.panel_open = true;
+                    ui.modal_open = false;
+                    ext_host.set_panel_open(true, &ui);
                 }
                 PreviewBackend::Extension(Box::new(ext_host))
             }
@@ -190,9 +190,7 @@ impl PreviewApp {
             PreviewEffect::ApplyFixture(profile) => {
                 if let PreviewBackend::Extension(ext) = &mut self.backend {
                     let diag = ext.apply_fixture_and_overlay(profile, &self.ui);
-                    if let Some(d) = diag {
-                        self.ui.diagnostic = Some(d);
-                    }
+                    self.ui.diagnostic = diag;
                 }
             }
             PreviewEffect::ApplyTheme { preset, tone } => {
@@ -244,8 +242,8 @@ impl PreviewApp {
     pub fn reload_all(&mut self) {
         let overlay_res = load_overlay(&self.plugin.dir, self.explicit_data_path.as_deref());
         let mut overlay_err: Option<DiagnosticReport> = None;
-        let loaded_overlay = match overlay_res {
-            Ok(ov) => ov,
+        let updated_overlay = match overlay_res {
+            Ok(ov) => Some(ov),
             Err(err) => {
                 overlay_err = Some(DiagnosticReport {
                     kind: "Overlay error",
@@ -260,29 +258,37 @@ impl PreviewApp {
             }
         };
 
-        if let Some(ref ov) = loaded_overlay {
-            self.overlay_path = ov.source_path.clone();
-            self.ui.synthetic_events = ov.events.clone();
+        if let Some(ref maybe_ov) = updated_overlay {
+            self.overlay_path = maybe_ov.as_ref().and_then(|o| o.source_path.clone());
+            self.ui.synthetic_events = maybe_ov
+                .as_ref()
+                .map_or_else(Vec::new, |o| o.events.clone());
+            if let Some(mode) = maybe_ov
+                .as_ref()
+                .and_then(|o| o.chrome.as_ref())
+                .and_then(crate::overlay::ChromeOverlay::parsed_chrome_mode)
+            {
+                self.ui.chrome_mode = mode;
+            }
         }
 
         let (plugin_diag, status) = match &mut self.backend {
             PreviewBackend::Extension(ext) => {
-                if let Some(ov) = loaded_overlay {
-                    ext.set_overlay(Some(ov));
+                if let Some(ov) = updated_overlay {
+                    ext.set_overlay(ov);
                     let _ = ext.apply_fixture_and_overlay(self.ui.fixture, &self.ui);
                 }
                 let res = ext.reload_extension(true);
-                if self.ui.panel_open {
-                    ext.set_panel_open(true, &self.ui);
-                }
                 if self.ui.modal_open {
                     let _ = ext.set_modal_open(true);
+                } else if self.ui.panel_open {
+                    ext.set_panel_open(true, &self.ui);
                 }
                 res
             }
             PreviewBackend::Chrome(chrome) => {
-                if let Some(ov) = loaded_overlay {
-                    chrome.set_overlay(ov.chrome);
+                if let Some(ov) = updated_overlay {
+                    chrome.set_overlay(ov.and_then(|o| o.chrome));
                 }
                 chrome.reload(true)
             }
@@ -317,7 +323,7 @@ impl PreviewApp {
         match &mut self.backend {
             PreviewBackend::Extension(ext) => {
                 let (changed, diag) = ext.poll_tick(t_secs, &self.ui);
-                if diag != self.ui.diagnostic && diag.is_some() {
+                if diag != self.ui.diagnostic {
                     self.ui.diagnostic = diag;
                 }
                 changed
@@ -326,17 +332,40 @@ impl PreviewApp {
         }
     }
 
+    pub fn update_layout_bounds(
+        &mut self,
+        mock_rect: Option<kylver_core::Rect>,
+        toolbar_height: f32,
+        banner_height: f32,
+    ) {
+        let reserved = (toolbar_height.max(0.0) + banner_height.max(0.0)).max(TOOLBAR_HEIGHT_PX);
+        self.toolbar_height = reserved;
+        let canvas = self.canvas_size();
+        match &mut self.backend {
+            PreviewBackend::Extension(ext) => ext.set_viewport(canvas, self.ui.scale),
+            PreviewBackend::Chrome(chrome) => chrome.set_rendered_mock_rect(mock_rect),
+        }
+    }
+
     pub fn on_pointer_move(&mut self, x: f32, y: f32) -> bool {
         let canvas = self.canvas_size();
-        if y >= canvas.1 {
-            return false;
-        }
-        let PreviewBackend::Chrome(chrome) = &self.backend else {
+        let next_zone = if y >= canvas.1 {
+            None
+        } else if let PreviewBackend::Chrome(chrome) = &self.backend {
+            chrome.hit_test_canvas_point(&self.ui, &self.tokens, canvas, x, y)
+        } else {
             return false;
         };
-        let next_zone = chrome.hit_test_canvas_point(&self.ui, &self.tokens, canvas, x, y);
         if next_zone != self.ui.pointer_hit_zone {
             self.dispatch(PreviewAction::SetPointerHitZone(next_zone));
+            return true;
+        }
+        false
+    }
+
+    pub fn on_pointer_leave(&mut self) -> bool {
+        if self.ui.pointer_hit_zone.is_some() {
+            self.dispatch(PreviewAction::SetPointerHitZone(None));
             return true;
         }
         false

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::{
-    ButtonSide, ButtonStyle, ChromeDivider, ChromeMode, ChromeSpec, MAX_TITLEBAR_BUTTONS, Rect,
-    TabCloseVisibility, TabStyle, TitlebarAlign, TitlebarButton, WindowId, WindowPose,
+    ButtonSide, ButtonStyle, ChromeDivider, ChromeMode, ChromeSpec, MAX_COMPACT_INDICATOR_PX,
+    MAX_TITLEBAR_BUTTONS, MIN_COMPACT_INDICATOR_PX, Rect, TabCloseVisibility, TabStyle,
+    TitlebarAlign, TitlebarButton, WindowId, WindowPose,
 };
 use kylver_tokens::SemanticTokens;
 
@@ -250,11 +251,8 @@ impl SsdMetrics {
     #[must_use]
     pub fn from_tokens_and_chrome(tokens: &SemanticTokens, chrome: &ChromeSpec) -> Self {
         let space = tokens.space.normalized();
-        let base_radius = if tokens.base_radius.is_finite() {
-            tokens.base_radius.clamp(0.0, 32.0)
-        } else {
-            4.0
-        };
+        let outer_base = tokens.window_outer_base_radius();
+        let base_radius = outer_base * 0.5;
         let border_width_unfocused = DEFAULT_UNFOCUSED_BORDER_PX;
         let border_width_focused = DEFAULT_FOCUSED_BORDER_PX;
         let resize_handle_thickness = DEFAULT_RESIZE_HANDLE_PX;
@@ -292,7 +290,6 @@ impl SsdMetrics {
             button_count += 1;
         }
 
-        let outer_base = base_radius * 2.0;
         let outer_radius = tokens.scaled_radius(outer_base);
         let inner_radius_unfocused =
             tokens.concentric_inner_radius(outer_base, border_width_unfocused);
@@ -321,7 +318,14 @@ impl SsdMetrics {
                 .close_size
                 .unwrap_or(DEFAULT_CONTROL_TARGET_PX)
                 .clamp(16.0, 40.0),
-            tab_indicator_height: ts.indicator_height.clamp(1.0, 6.0),
+            tab_indicator_height: if ts.style == TabStyle::Compact {
+                (ts.compact_indicator_thickness as f32).clamp(
+                    MIN_COMPACT_INDICATOR_PX as f32,
+                    MAX_COMPACT_INDICATOR_PX as f32,
+                )
+            } else {
+                ts.indicator_height.clamp(1.0, 6.0)
+            },
             titlebar_divider_px: divider_px(tb.divider),
             tab_divider_px: divider_px(ts.divider),
             outer_radius,
@@ -536,5 +540,20 @@ mod tests {
             dm.insets(ChromeMode::TabStrip, SsdWindowState::Focused),
             SsdInsets::ZERO
         );
+    }
+
+    #[test]
+    fn compact_tab_style_uses_compact_indicator_thickness() {
+        let tokens = SemanticTokens::dark_default();
+        let mut chrome = ChromeSpec::default();
+        chrome.tab_strip.style = TabStyle::Compact;
+        chrome.tab_strip.indicator_height = 2.0;
+        chrome.tab_strip.compact_indicator_thickness = 5;
+        let compact_metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &chrome);
+        assert_eq!(compact_metrics.tab_indicator_height, 5.0);
+
+        chrome.tab_strip.style = TabStyle::Pills;
+        let pill_metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &chrome);
+        assert_eq!(pill_metrics.tab_indicator_height, 2.0);
     }
 }

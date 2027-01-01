@@ -353,7 +353,7 @@ fn transparency_honors_disabled_and_low_medium_high_opacity_without_high_floors(
 
 fn neon_chrome() -> ShellDecorationChrome {
     ShellDecorationChrome {
-        pack_id: "kylver.neon".to_owned(),
+        pack_id: "window_styles".to_owned(),
         corner_radius: Some(10.0),
         border: Some(ShellBorderSpec {
             widths: [2.5; 4],

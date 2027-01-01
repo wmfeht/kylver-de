@@ -354,8 +354,8 @@ fn find_bundled_subdir_with_resolves_xdg_data_home_xdg_data_dirs_and_dev_fallbac
     let data_home_ext = home.join(".local/share/kylver/extensions/kylver.clock");
     let xdg_hi = tmp.path().join("opt/hi/share");
     let xdg_lo = tmp.path().join("opt/lo/share");
-    let hi_deco = xdg_hi.join("kylver/decorations/neon");
-    let lo_deco = xdg_lo.join("kylver/decorations/neon");
+    let hi_deco = xdg_hi.join("kylver/decorations/compact");
+    let lo_deco = xdg_lo.join("kylver/decorations/compact");
     let cwd_repo = tmp.path().join("repo");
     let cwd_layout = cwd_repo.join("layouts/master");
 
@@ -378,7 +378,7 @@ fn find_bundled_subdir_with_resolves_xdg_data_home_xdg_data_dirs_and_dev_fallbac
     );
     // Higher-priority $XDG_DATA_DIRS entry wins over lower entry.
     assert_eq!(
-        LiveSettingsHost::find_bundled_subdir_with(&env, None, "decorations", "neon"),
+        LiveSettingsHost::find_bundled_subdir_with(&env, None, "decorations", "compact"),
         hi_deco
     );
     // Dev checkout fallback resolves when data dirs don't contain the layout.

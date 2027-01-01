@@ -142,6 +142,7 @@ fn discovery_helpers_follow_precedence_rules() {
 #[test]
 fn fs_helpers_enforce_path_safety_and_roundtrip() {
     let (bridge, _hub, _rx) = make_bridge();
+    let bridge = bridge.with_offline_io_sandbox(false);
     let tmp = TempDir::new().expect("tempdir");
     let file_path = tmp.path().join("data.txt");
     let path_str = file_path.to_string_lossy().into_owned();
@@ -162,6 +163,7 @@ fn fs_helpers_enforce_path_safety_and_roundtrip() {
 #[test]
 fn fs_read_bytes_rejects_non_regular_files_and_oversized_files() {
     let (bridge, _hub, _rx) = make_bridge();
+    let bridge = bridge.with_offline_io_sandbox(false);
     let tmp = TempDir::new().expect("tempdir");
 
     // Directory is not a regular file -> must be rejected.
@@ -177,4 +179,39 @@ fn fs_read_bytes_rejects_non_regular_files_and_oversized_files() {
     drop(file);
     let big_err = bridge.fs_read_bytes("test", &big_path.to_string_lossy());
     assert!(matches!(big_err, Err(HostError::InvalidArgument(_))));
+}
+
+#[test]
+fn offline_io_sandbox_rejects_fs_and_network_stats() {
+    let (bridge, _hub, _rx) = make_bridge();
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("secret.txt");
+    std::fs::write(&path, "top-secret").expect("write secret");
+    let path_str = path.to_string_lossy().into_owned();
+
+    assert!(matches!(
+        bridge.fs_read("ext", &path_str),
+        Err(HostError::Unsupported(_))
+    ));
+    assert!(matches!(
+        bridge.fs_read_bytes("ext", &path_str),
+        Err(HostError::Unsupported(_))
+    ));
+    assert!(matches!(
+        bridge.fs_write_atomic("ext", &path_str, b"tamper"),
+        Err(HostError::Unsupported(_))
+    ));
+    assert!(matches!(
+        bridge.fs_exists("ext", &path_str),
+        Err(HostError::Unsupported(_))
+    ));
+    assert!(matches!(
+        bridge.service_call(
+            "ext",
+            kylver_luau::ServiceDomain::Network,
+            "stats",
+            serde_json::json!({ "iface": "lo" }),
+        ),
+        Err(HostError::Unsupported(_))
+    ));
 }

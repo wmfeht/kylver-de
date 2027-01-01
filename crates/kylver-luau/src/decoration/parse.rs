@@ -11,10 +11,9 @@ pub(super) fn parse_compiled_set(
     if let Some(base_tbl) = module.get::<Option<Table>>("base")? {
         let patch = parse_chrome_patch(plugin_id, &base_tbl)?;
         base.apply_patch(&patch);
-    } else {
-        let root_patch = parse_chrome_patch(plugin_id, module)?;
-        base.apply_patch(&root_patch);
     }
+    let root_patch = parse_chrome_patch(plugin_id, module)?;
+    base.apply_patch(&root_patch);
 
     let mut rules = Vec::new();
     if let Some(rules_tbl) = module.get::<Option<Table>>("rules")? {

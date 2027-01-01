@@ -280,6 +280,12 @@ fn place_titlebar_buttons(
             }
         }
     }
+    if slots.len() == 1
+        && slots[0].kind != TitlebarButton::Close
+        && order.contains(&TitlebarButton::Close)
+    {
+        slots[0].kind = TitlebarButton::Close;
+    }
     slots
 }
 
@@ -592,6 +598,17 @@ fn detect_resize_edge(
     let bw = metrics.border_width(geom.state);
     if !geom.is_floating && bw <= 0.0 {
         return None;
+    }
+    if geom.chrome_mode == ChromeMode::Titlebar && metrics.titlebar_height > 0.0 {
+        let insets = metrics.insets(geom.chrome_mode, geom.state);
+        if point.y < insets.top {
+            let layout = compute_titlebar_layout(geom.width, geom.state, metrics);
+            if layout.buttons.iter().any(|slot| {
+                slot.kind != TitlebarButton::Icon && slot.rect.contains(point.x, point.y)
+            }) {
+                return None;
+            }
+        }
     }
 
     let width = geom.width;
@@ -967,5 +984,65 @@ mod tests {
                 Some(SsdHitZone::TabClose(0))
             );
         }
+    }
+
+    #[test]
+    fn compact_titlebar_buttons_beat_top_resize_band_when_borderless() {
+        let tokens = SemanticTokens::dark_default();
+        let mut chrome = ChromeSpec::default();
+        chrome.titlebar.height = Some(30.0);
+        chrome.titlebar.padding_x = Some(6.0);
+        chrome.titlebar.button_size = Some(24.0);
+        chrome.titlebar.button_gap = Some(4.0);
+        chrome.titlebar.buttons = vec![TitlebarButton::Maximize, TitlebarButton::Close];
+        let metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &chrome).without_border();
+        let layout = compute_titlebar_layout(480.0, SsdWindowState::Focused, &metrics);
+        let close = layout
+            .buttons
+            .iter()
+            .find(|s| s.kind == TitlebarButton::Close)
+            .expect("close slot");
+        assert!(close.rect.y < 4.0);
+        let mut spec = sample_spec(
+            ChromeMode::Titlebar,
+            WindowPose {
+                rect: Rect::new(0.0, 0.0, 480.0, 320.0),
+                ..WindowPose::default()
+            },
+        );
+        spec.chrome = chrome;
+        assert_eq!(
+            hit_test_window_local(&spec, &metrics, close.rect.x + close.rect.width * 0.5, 3.0),
+            Some(SsdHitZone::ButtonClose)
+        );
+    }
+
+    #[test]
+    fn narrow_titlebar_retains_close_button_over_outermost_slot() {
+        let tokens = SemanticTokens::dark_default();
+        let mut right_chrome = ChromeSpec::default();
+        right_chrome.titlebar.button_side = ButtonSide::Right;
+        right_chrome.titlebar.button_size = Some(24.0);
+        right_chrome.titlebar.button_gap = Some(4.0);
+        right_chrome.titlebar.padding_x = Some(4.0);
+        right_chrome.titlebar.buttons = vec![
+            TitlebarButton::Close,
+            TitlebarButton::Minimize,
+            TitlebarButton::Maximize,
+        ];
+        let right_metrics =
+            SsdMetrics::from_tokens_and_chrome(&tokens, &right_chrome).without_border();
+        let right_layout = compute_titlebar_layout(36.0, SsdWindowState::Focused, &right_metrics);
+        assert_eq!(right_layout.buttons.len(), 1);
+        assert_eq!(right_layout.buttons[0].kind, TitlebarButton::Close);
+
+        let mut left_chrome = right_chrome;
+        left_chrome.titlebar.button_side = ButtonSide::Left;
+        left_chrome.titlebar.buttons = vec![TitlebarButton::Minimize, TitlebarButton::Close];
+        let left_metrics =
+            SsdMetrics::from_tokens_and_chrome(&tokens, &left_chrome).without_border();
+        let left_layout = compute_titlebar_layout(36.0, SsdWindowState::Focused, &left_metrics);
+        assert_eq!(left_layout.buttons.len(), 1);
+        assert_eq!(left_layout.buttons[0].kind, TitlebarButton::Close);
     }
 }

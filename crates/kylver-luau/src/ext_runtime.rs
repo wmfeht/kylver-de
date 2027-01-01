@@ -520,6 +520,16 @@ impl ExtensionManager {
         }
     }
 
+    pub fn unload_extension(&mut self, ext_id: &str) -> bool {
+        if !self.extensions.contains_key(ext_id) {
+            return false;
+        }
+        self.destroy_extension(ext_id);
+        self.extensions.remove(ext_id);
+        self.bump_state_revision();
+        true
+    }
+
     pub fn reload_extension(&mut self, ext_id: &str) -> Result<(), LuauError> {
         let was_disabled = matches!(
             self.extensions.get(ext_id).map(|e| &e.status),

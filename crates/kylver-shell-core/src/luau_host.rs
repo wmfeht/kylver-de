@@ -445,6 +445,11 @@ impl HostBridge for RealHostBridge {
     }
 
     fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "fs.exists disabled in offline sandbox".to_owned(),
+            ));
+        }
         let target = self.validate_fs_path(path)?;
         self.try_block_on_timeout(
             FAST_BRIDGE_OP_TIMEOUT,

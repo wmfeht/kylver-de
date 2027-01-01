@@ -492,6 +492,46 @@ impl MonitorBrightnessService {
         }
     }
 
+    pub fn replace_connectors(&self, entries: BTreeMap<String, DisplayBrightnessInfo>) {
+        let changed = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same = guard.entries.len() == entries.len()
+                && entries
+                    .iter()
+                    .all(|(k, v)| guard.entries.get(k).map(|e| &e.info) == Some(v));
+            if same {
+                false
+            } else {
+                let now = Instant::now();
+                guard.entries = entries
+                    .into_iter()
+                    .map(|(key, mut info)| {
+                        if info.connector.is_empty() {
+                            info.connector = key.clone();
+                        }
+                        (
+                            key,
+                            ConnectorEntry {
+                                info,
+                                last_refreshed: Some(now),
+                                last_write_at: None,
+                                last_enqueued_gen: 0,
+                            },
+                        )
+                    })
+                    .collect();
+                true
+            }
+        };
+        if changed {
+            self.inner.notify_subscribers();
+        }
+    }
+
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,

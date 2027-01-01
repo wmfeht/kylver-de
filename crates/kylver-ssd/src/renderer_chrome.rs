@@ -112,13 +112,7 @@ pub(super) fn build_titlebar_view(state: &SsdViewState) -> El {
     let layout = compute_titlebar_layout(state.width, state.state, &metrics);
     let header_bg = resolve_background(&tb.background, state.state.is_active(), look);
     let header_row_h = (metrics.titlebar_height - metrics.titlebar_divider_px).max(1.0);
-    let eff_pad_x = match metrics.button_side {
-        ButtonSide::Right => (layout.title_rect.x - bw).max(0.0),
-        ButtonSide::Left => layout
-            .buttons
-            .first()
-            .map_or(0.0, |slot| (slot.rect.x - bw).max(0.0)),
-    };
+    let eff_pad_x = titlebar_row_pad_x(&layout, metrics.button_side, bw);
 
     let buttons_el = titlebar_buttons(state, &layout);
     let has_icon_button = tb.buttons.contains(&TitlebarButton::Icon);
@@ -174,6 +168,18 @@ pub(super) fn build_titlebar_view(state: &SsdViewState) -> El {
         look,
     );
     chrome_root_container(state, &metrics, header_block)
+}
+
+fn titlebar_row_pad_x(layout: &TitlebarLayout, button_side: ButtonSide, bw: f32) -> f32 {
+    match button_side {
+        ButtonSide::Right => (layout.title_rect.x - bw).max(0.0),
+        ButtonSide::Left => layout
+            .buttons
+            .first()
+            .map_or((layout.title_rect.x - bw).max(0.0), |slot| {
+                (slot.rect.x - bw).max(0.0)
+            }),
+    }
 }
 
 pub(super) struct TitleCaption<'a> {
@@ -603,7 +609,11 @@ fn tab_fill_and_label(state: &SsdViewState, tab: &SsdTabItem, hovered_tab: bool)
     match ts.style {
         TabStyle::Underline => {
             if tab.active {
-                (Color::TRANSPARENT, look.text_strong)
+                let bg = ts
+                    .active_background
+                    .as_ref()
+                    .map_or(Color::TRANSPARENT, |c| resolve_color(c, look));
+                (bg, look.text_strong)
             } else if hovered_tab {
                 (hover_bg, look.text_strong)
             } else {
@@ -612,7 +622,11 @@ fn tab_fill_and_label(state: &SsdViewState, tab: &SsdTabItem, hovered_tab: bool)
         }
         TabStyle::Folders => {
             if tab.active {
-                (look.bg_elevated, look.text_strong)
+                let bg = ts
+                    .active_background
+                    .as_ref()
+                    .map_or(look.bg_elevated, |c| resolve_color(c, look));
+                (bg, look.text_strong)
             } else if hovered_tab {
                 (hover_bg, look.text_strong)
             } else {
@@ -770,4 +784,78 @@ pub(super) fn resolve_window_title<'a>(title: &'a str, app_id: &'a str) -> &'a s
         return readable_app;
     }
     "Window"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::{ChromeMode, ColorRef};
+    use kylver_tokens::{Rgba, SemanticTokens};
+
+    fn view_state(chrome: ChromeSpec) -> SsdViewState {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &chrome).without_border();
+        SsdViewState {
+            title: "Alpha".to_owned(),
+            app_id: "foot".to_owned(),
+            chrome_mode: ChromeMode::Titlebar,
+            chrome,
+            state: SsdWindowState::Focused,
+            is_floating: true,
+            is_maximized: false,
+            width: 480.0,
+            height: 300.0,
+            tabs: vec![SsdTabItem {
+                window_id: WindowId(1),
+                title: "Tab".to_owned(),
+                app_id: "foot".to_owned(),
+                active: true,
+                focused: true,
+                urgent: false,
+            }],
+            hovered_zone: None,
+            draw_border: false,
+            metrics,
+            look,
+        }
+    }
+
+    #[test]
+    fn underline_and_folders_honor_explicit_active_background() {
+        let mut chrome = ChromeSpec::default();
+        chrome.tab_strip.active_background =
+            Some(ColorRef::rgba(Rgba::from_rgb8(0x11, 0x22, 0x33)));
+        for style in [TabStyle::Underline, TabStyle::Folders] {
+            chrome.tab_strip.style = style;
+            let state = view_state(chrome.clone());
+            let (bg, _) = tab_fill_and_label(&state, &state.tabs[0], false);
+            assert_eq!(bg, Color::srgb_u8(0x11, 0x22, 0x33), "{style:?}");
+        }
+    }
+
+    #[test]
+    fn left_side_titlebar_without_buttons_preserves_header_padding_x() {
+        let mut chrome = ChromeSpec::default();
+        chrome.titlebar.button_side = ButtonSide::Left;
+        chrome.titlebar.buttons = Vec::new();
+        chrome.titlebar.padding_x = Some(14.0);
+        let state = view_state(chrome);
+        let layout = compute_titlebar_layout(state.width, state.state, &state.metrics);
+        assert_eq!(layout.title_rect.x, 14.0);
+        assert_eq!(
+            titlebar_row_pad_x(
+                &layout,
+                state.metrics.button_side,
+                state.metrics.border_width(state.state),
+            ),
+            14.0
+        );
+        fn view(state: &SsdViewState, _cx: &mut rune::Cx<SsdViewState>) -> El {
+            build_titlebar_view(state)
+        }
+        let size = (state.width, state.height);
+        let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+        let _ = runtime.frame(0.016);
+    }
 }

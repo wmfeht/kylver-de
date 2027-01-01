@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -14,10 +15,14 @@ pub enum WatchEvent {
 }
 
 pub struct PreviewWatcher {
-    _watcher: Option<RecommendedWatcher>,
+    watcher: Option<RecommendedWatcher>,
+    plugin_dir: PathBuf,
+    watched_extra_dirs: BTreeSet<PathBuf>,
+    extras_shared: Arc<RwLock<Vec<PathBuf>>>,
     rx: Receiver<PathBuf>,
     tracked_files: Vec<PathBuf>,
     last_mtimes: BTreeMap<PathBuf, Option<SystemTime>>,
+    pending_paths: Vec<PathBuf>,
     last_emit: Option<Instant>,
     debounce: Duration,
 }
@@ -27,9 +32,11 @@ impl PreviewWatcher {
         let (tx, rx) = mpsc::channel();
         let tracked_files = collect_tracked_files(plugin_dir, extra_files);
         let last_mtimes = snapshot_mtimes(&tracked_files);
+        let extras_shared = Arc::new(RwLock::new(tracked_files.clone()));
 
         let watch_dir = plugin_dir.to_path_buf();
-        let extras_for_cb: Vec<PathBuf> = tracked_files.clone();
+        let extras_for_cb = Arc::clone(&extras_shared);
+        let mut watched_extra_dirs = BTreeSet::new();
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -37,8 +44,11 @@ impl PreviewWatcher {
             if !is_relevant_kind(&event.kind) {
                 return;
             }
+            let extras = extras_for_cb
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for path in event.paths {
-                let matches_extra = extras_for_cb.iter().any(|p| p == &path);
+                let matches_extra = extras.iter().any(|p| p == &path);
                 let inside_plugin = path.starts_with(&watch_dir) && is_plugin_source(&path);
                 if matches_extra || inside_plugin {
                     let _ = tx.send(path);
@@ -48,32 +58,28 @@ impl PreviewWatcher {
         .ok()
         .and_then(|mut w| {
             w.watch(plugin_dir, RecursiveMode::Recursive).ok()?;
-            for file in &tracked_files {
-                if let Some(parent) = file.parent()
-                    && parent != plugin_dir
-                    && parent.is_dir()
-                {
-                    let _ = w.watch(parent, RecursiveMode::NonRecursive);
-                }
-            }
+            sync_extra_dir_watches(&mut w, plugin_dir, &tracked_files, &mut watched_extra_dirs);
             Some(w)
         });
 
         Ok(Self {
-            _watcher: watcher,
+            watcher,
+            plugin_dir: plugin_dir.to_path_buf(),
+            watched_extra_dirs,
+            extras_shared,
             rx,
             tracked_files,
             last_mtimes,
+            pending_paths: Vec::new(),
             last_emit: None,
             debounce: Duration::from_millis(80),
         })
     }
 
     pub fn poll(&mut self) -> Option<WatchEvent> {
-        let mut changed_paths = Vec::new();
         while let Ok(path) = self.rx.try_recv() {
-            if !changed_paths.contains(&path) {
-                changed_paths.push(path);
+            if !self.pending_paths.contains(&path) {
+                self.pending_paths.push(path);
             }
         }
 
@@ -81,12 +87,12 @@ impl PreviewWatcher {
         // always trigger hot-reload cleanly.
         let current = snapshot_mtimes(&self.tracked_files);
         for (path, mtime) in &current {
-            if self.last_mtimes.get(path) != Some(mtime) && !changed_paths.contains(path) {
-                changed_paths.push(path.clone());
+            if self.last_mtimes.get(path) != Some(mtime) && !self.pending_paths.contains(path) {
+                self.pending_paths.push(path.clone());
             }
         }
 
-        if changed_paths.is_empty() {
+        if self.pending_paths.is_empty() {
             return None;
         }
         let now = Instant::now();
@@ -97,12 +103,25 @@ impl PreviewWatcher {
         }
         self.last_mtimes = current;
         self.last_emit = Some(now);
-        Some(WatchEvent::Reload(changed_paths))
+        Some(WatchEvent::Reload(std::mem::take(&mut self.pending_paths)))
     }
 
     pub fn update_extra_file(&mut self, plugin_dir: &Path, extra_file: Option<PathBuf>) {
+        self.plugin_dir = plugin_dir.to_path_buf();
         self.tracked_files = collect_tracked_files(plugin_dir, extra_file);
         self.last_mtimes = snapshot_mtimes(&self.tracked_files);
+        *self
+            .extras_shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.tracked_files.clone();
+        if let Some(watcher) = self.watcher.as_mut() {
+            sync_extra_dir_watches(
+                watcher,
+                plugin_dir,
+                &self.tracked_files,
+                &mut self.watched_extra_dirs,
+            );
+        }
     }
 
     pub fn verify_accessible(&self) -> Result<()> {
@@ -114,6 +133,28 @@ impl PreviewWatcher {
         }
         Ok(())
     }
+}
+
+fn sync_extra_dir_watches(
+    watcher: &mut RecommendedWatcher,
+    plugin_dir: &Path,
+    tracked_files: &[PathBuf],
+    watched_extra_dirs: &mut BTreeSet<PathBuf>,
+) {
+    let desired: BTreeSet<PathBuf> = tracked_files
+        .iter()
+        .filter_map(|file| {
+            let parent = file.parent()?;
+            (parent != plugin_dir && parent.is_dir()).then(|| parent.to_path_buf())
+        })
+        .collect();
+    for stale in watched_extra_dirs.difference(&desired) {
+        let _ = watcher.unwatch(stale);
+    }
+    for added in desired.difference(watched_extra_dirs) {
+        let _ = watcher.watch(added, RecursiveMode::NonRecursive);
+    }
+    *watched_extra_dirs = desired;
 }
 
 fn collect_tracked_files(

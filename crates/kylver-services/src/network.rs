@@ -284,7 +284,7 @@ pub struct NetworkService {
 impl NetworkService {
     #[must_use]
     pub fn offline() -> Self {
-        Self::with_sys_net_root(PathBuf::from("/sys/class/net"))
+        Self::with_sys_net_root(PathBuf::from("/nonexistent/kylver-offline-sys-class-net"))
     }
 
     #[must_use]

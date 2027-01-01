@@ -20,7 +20,7 @@ use rune::{Cx, El, KeyEvent, Tx, el};
 use serde_json::{Value, json};
 
 use crate::chrome::classify_luau_error;
-use crate::overlay::{PreviewOverlay, apply_non_setter_slices, apply_overlay_to_hub};
+use crate::overlay::{PreviewOverlay, apply_overlay_to_hub};
 use crate::state::{DiagnosticReport, PreviewUiState};
 
 const PREVIEW_OUTPUT_NAME: &str = "DP-1";
@@ -71,6 +71,8 @@ pub struct ExtensionPreviewHost {
     pending_panel_open: bool,
     pending_panel_delay_frames: u8,
     last_diagnostic: Option<DiagnosticReport>,
+    overlay_diagnostic: Option<DiagnosticReport>,
+    load_diagnostic: Option<DiagnosticReport>,
     last_seen_revision: u64,
     overlay: Option<PreviewOverlay>,
     reloads: u64,
@@ -87,13 +89,13 @@ impl ExtensionPreviewHost {
     ) -> Self {
         let hub = ServiceHub::offline();
         apply_fixture(&hub, ui.fixture, viewport_size, ui.scale);
-        if let Some(ov) = overlay.as_ref()
-            && let Err(err) = apply_overlay_to_hub(&hub, ov)
-        {
-            tracing::warn!(error = %err, "initial overlay application failed");
-        }
         apply_bar_config(&hub, ui.edge, ui.floating, ui.bar_background, ui.bar_scale);
         apply_theme(&hub, ui.active_preset(), ui.tone);
+        let initial_overlay_diag = overlay.as_ref().and_then(|ov| {
+            apply_overlay_to_hub(&hub, ov)
+                .err()
+                .map(|err| overlay_error_report(err.to_string(), 0))
+        });
 
         let initial_comp = build_compositor_snapshot(ui.fixture, viewport_size, ui.scale);
         let (action_tx, action_rx) = mpsc::channel::<ShellAction>();
@@ -107,7 +109,8 @@ impl ExtensionPreviewHost {
                 .with_active_modal(active_modal.clone())
                 .with_bar_anchors(Arc::clone(&bar_anchors))
                 .with_offline_io_sandbox(true)
-                .with_virtual_timers(true),
+                .with_virtual_timers(true)
+                .with_xdg_paths(sandbox_xdg_paths()),
         );
         let extensions = Arc::new(Mutex::new(ExtensionManager::with_dirs(
             Arc::clone(&bridge) as Arc<dyn HostBridge>,
@@ -182,7 +185,9 @@ impl ExtensionPreviewHost {
             scale: ui.scale,
             pending_panel_open: false,
             pending_panel_delay_frames: 0,
-            last_diagnostic: None,
+            last_diagnostic: initial_overlay_diag.clone(),
+            overlay_diagnostic: initial_overlay_diag,
+            load_diagnostic: None,
             last_seen_revision,
             overlay,
             reloads: 0,
@@ -201,20 +206,6 @@ impl ExtensionPreviewHost {
         ui: &PreviewUiState,
     ) -> Option<DiagnosticReport> {
         apply_fixture(&self.hub, profile, self.viewport_size, self.scale);
-        let mut diag = None;
-        if let Some(ov) = self.overlay.as_ref()
-            && let Err(err) = apply_overlay_to_hub(&self.hub, ov)
-        {
-            diag = Some(DiagnosticReport {
-                kind: "Overlay error",
-                message: err.to_string(),
-                detail: None,
-                last_render_us: None,
-                reloads: self.reloads,
-                timeouts: 0,
-                stale: false,
-            });
-        }
         apply_bar_config(
             &self.hub,
             ui.edge,
@@ -223,10 +214,18 @@ impl ExtensionPreviewHost {
             ui.bar_scale,
         );
         apply_theme(&self.hub, ui.active_preset(), ui.tone);
+        let diag = self.overlay.as_ref().and_then(|ov| {
+            apply_overlay_to_hub(&self.hub, ov)
+                .err()
+                .map(|err| overlay_error_report(err.to_string(), self.reloads))
+        });
+        self.overlay_diagnostic = diag.clone();
         let comp = build_compositor_snapshot(profile, self.viewport_size, self.scale);
         self.action_loop.set_compositor_state(comp);
         self.sync_context();
-        diag
+        let effective = self.effective_diagnostic();
+        self.last_diagnostic = effective.clone();
+        effective
     }
 
     pub fn apply_theme(&mut self, preset: &str, tone: kylver_tokens::ThemeTone) {
@@ -255,6 +254,7 @@ impl ExtensionPreviewHost {
         if is_reload {
             self.reloads = self.reloads.saturating_add(1);
         }
+        let prev_ext_id = self.ext_id.clone();
         let load_res = {
             let mut mgr = self
                 .extensions
@@ -262,6 +262,9 @@ impl ExtensionPreviewHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let res = mgr.load_extension_dir(&self.plugin_dir, ManifestSource::User);
             if let Ok(ref loaded_id) = res {
+                if loaded_id != &prev_ext_id {
+                    let _ = mgr.unload_extension(&prev_ext_id);
+                }
                 self.ext_id = loaded_id.clone();
             }
             self.bridge.refresh_modal_cache_from(&mgr);
@@ -270,7 +273,8 @@ impl ExtensionPreviewHost {
 
         match load_res {
             Ok(id) => {
-                let diag = self.read_runtime_diagnostic();
+                self.load_diagnostic = None;
+                let diag = self.effective_diagnostic();
                 self.last_diagnostic = diag.clone();
                 let status = if let Some(ref d) = diag {
                     format!("Loaded {id} with warning: {}", d.kind)
@@ -292,6 +296,7 @@ impl ExtensionPreviewHost {
                     timeouts: u64::from(err.to_string().to_ascii_lowercase().contains("budget")),
                     stale: false,
                 };
+                self.load_diagnostic = Some(diag.clone());
                 self.last_diagnostic = Some(diag.clone());
                 let status = format!("Reload error: {}", diag.kind);
                 (Some(diag), status)
@@ -401,31 +406,27 @@ impl ExtensionPreviewHost {
         }
 
         self.hub.sync_service_snapshots();
-        if let Some(ov) = self.overlay.as_ref()
-            && ov.has_non_setter_slices()
-        {
-            let _ = apply_non_setter_slices(&self.hub, ov);
-        }
-        apply_bar_config(
-            &self.hub,
-            ui.edge,
-            ui.floating,
-            ui.bar_background,
-            ui.bar_scale,
-        );
+        let _ = ui;
         let latest_rev = self.hub.snapshot().revision;
         if latest_rev != self.last_seen_revision {
             self.last_seen_revision = latest_rev;
             changed = true;
         }
         self.sync_context();
-        let next_diag = self.read_runtime_diagnostic();
+        let next_diag = self.effective_diagnostic();
         let diag_changed = next_diag != self.last_diagnostic;
         if diag_changed {
             self.last_diagnostic = next_diag.clone();
             changed = true;
         }
         (changed, next_diag)
+    }
+
+    fn effective_diagnostic(&self) -> Option<DiagnosticReport> {
+        self.load_diagnostic
+            .clone()
+            .or_else(|| self.read_runtime_diagnostic())
+            .or_else(|| self.overlay_diagnostic.clone())
     }
 
     pub fn on_key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
@@ -577,13 +578,39 @@ fn apply_bar_config(
     background: BarBackgroundMode,
     bar_scale: f32,
 ) {
-    let mut cfg: ShellConfig = hub.snapshot().config;
+    let current = hub.snapshot().config;
+    let mut cfg: ShellConfig = current.clone();
     cfg.bar.position = edge;
     cfg.bar.floating = floating;
     cfg.bar.background = background;
     cfg.bar.bar_height_scale = bar_scale;
     cfg.bar = cfg.bar.normalized();
-    hub.set_config(cfg);
+    if cfg != current {
+        hub.set_config(cfg);
+    }
+}
+
+fn sandbox_xdg_paths() -> kylver_luau::XdgPaths {
+    kylver_luau::XdgPaths {
+        home: "/nonexistent/kylver-preview".to_owned(),
+        config_home: "/nonexistent/kylver-preview/.config".to_owned(),
+        state_home: "/nonexistent/kylver-preview/.local/state".to_owned(),
+        cache_home: "/nonexistent/kylver-preview/.cache".to_owned(),
+        data_home: "/nonexistent/kylver-preview/.local/share".to_owned(),
+        runtime_dir: None,
+    }
+}
+
+fn overlay_error_report(message: String, reloads: u64) -> DiagnosticReport {
+    DiagnosticReport {
+        kind: "Overlay error",
+        message,
+        detail: None,
+        last_render_us: None,
+        reloads,
+        timeouts: 0,
+        stale: false,
+    }
 }
 
 fn apply_theme(hub: &ServiceHub, preset: &str, tone: kylver_tokens::ThemeTone) {

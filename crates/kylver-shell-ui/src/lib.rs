@@ -47,7 +47,7 @@ pub(crate) fn look_from_snapshot_with_transparency(
     let look =
         kylver_kit::look::KylverLook::from_tokens(tokens).with_scrollbar_hover_width(hover_width);
     if tokens.effects.bar_decoration_effects || tokens.effects.shell_inherit_decorations {
-        let chrome = decoration_bridge::resolve_shell_decoration_chrome(tokens, &look);
+        let chrome = decoration_bridge::resolve_shell_decoration_chrome(tokens);
         look.with_decoration(chrome)
     } else {
         look

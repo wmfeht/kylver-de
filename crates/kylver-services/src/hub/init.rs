@@ -164,7 +164,11 @@ impl Startup {
                 paths.cache_path("tray-icons"),
             ),
             media: MediaService::offline_with_cache_dir(paths.cache_path("mpris-art")),
-            network: NetworkService::offline(),
+            network: if paths.xdg_env.is_some() {
+                NetworkService::with_sys_net_root(PathBuf::from("/sys/class/net"))
+            } else {
+                NetworkService::offline()
+            },
             power: paths
                 .state_dir
                 .as_ref()

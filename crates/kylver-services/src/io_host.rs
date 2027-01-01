@@ -29,6 +29,42 @@ pub const MAX_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
+pub fn read_regular_file_utf8(path: &Path, max_bytes: u64) -> Result<String, ServiceError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(ServiceError::Io)?;
+    let meta = file.metadata().map_err(ServiceError::Io)?;
+    if !meta.is_file() {
+        return Err(ServiceError::InvalidArgs(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(ServiceError::InvalidArgs(format!(
+            "file exceeds {max_bytes} byte limit: {}",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(ServiceError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ServiceError::InvalidArgs(format!(
+            "file exceeds {max_bytes} byte limit: {}",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        ServiceError::InvalidArgs(format!("invalid UTF-8 in {}: {err}", path.display()))
+    })
+}
+
 #[must_use]
 fn clamped_http_timeout(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(

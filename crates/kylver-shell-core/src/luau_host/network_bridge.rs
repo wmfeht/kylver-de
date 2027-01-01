@@ -21,6 +21,11 @@ impl RealHostBridge {
             "vpn_connect" => self.vpn_connect(&snap, &params),
             "vpn_disconnect" => self.vpn_disconnect(&snap, &params),
             "stats" => {
+                if self.offline_io_sandbox {
+                    return Err(HostError::Unsupported(
+                        "network.stats disabled in offline sandbox".to_owned(),
+                    ));
+                }
                 let iface = extract_str(&params, &["iface", "interface"]);
                 let stats = self
                     .hub
