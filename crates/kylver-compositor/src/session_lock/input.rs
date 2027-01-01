@@ -8,23 +8,7 @@ impl KylverState {
         let time_ms = self.elapsed_ms();
 
         // 1. Cancel any active drag-and-drop session without re-entering desktop surfaces.
-        if self.dnd_active {
-            self.last_pointer_surface_local = None;
-            let pointer = self.pointer.clone();
-            pointer.motion(
-                self,
-                None,
-                &MotionEvent {
-                    location: self.pointer_location,
-                    serial,
-                    time: time_ms,
-                },
-            );
-            pointer.unset_grab(self, serial, time_ms);
-            pointer.frame(self);
-            self.dnd_active = false;
-        }
-        self.dnd_icon = None;
+        self.cancel_dnd_without_refocus(serial, time_ms);
 
         // 2. Dismiss all active toplevel and layer-shell `xdg_popup`s and unset seat grabs.
         let toplevel_surfaces: Vec<WlSurface> = self

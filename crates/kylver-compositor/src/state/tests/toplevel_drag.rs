@@ -62,12 +62,14 @@ struct DragProtoClient {
     globals: ShmGlobals,
     outputs: HashMap<u32, WlOutput>,
     pointer: Option<WlPointer>,
+    touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
     ddm: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     drag_mgr: Option<XdgToplevelDragManagerV1>,
     drag_mgr_version: Option<u32>,
     tag_mgr: Option<XdgToplevelTagManagerV1>,
     last_press_serial: Option<u32>,
+    last_touch_serial: Option<u32>,
     last_enter_serial: Option<u32>,
     offers: Vec<WlDataOffer>,
     entered_surfaces: HashMap<wayland_client::backend::ObjectId, HashSet<u32>>,
@@ -96,6 +98,15 @@ dispatch_event!(DragProtoClient, WlSeat, |client, seat, event, qh| {
 dispatch_event!(DragProtoClient, WlPointer, |client, _, event, _| {
     client.pointer_event(event)
 });
+dispatch_event!(
+    DragProtoClient,
+    wayland_client::protocol::wl_touch::WlTouch,
+    |client, _, event, _| {
+        if let wayland_client::protocol::wl_touch::Event::Down { serial, .. } = event {
+            client.last_touch_serial = Some(serial);
+        }
+    }
+);
 dispatch_event!(DragProtoClient, WlDataSource, |client, _, event, _| {
     match event {
         wl_data_source::Event::DndDropPerformed => client.drop_performed_count += 1,
@@ -173,10 +184,13 @@ impl DragProtoClient {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(caps),
         } = ev
-            && caps.contains(wl_seat::Capability::Pointer)
-            && self.pointer.is_none()
         {
-            self.pointer = Some(seat.get_pointer(qh, ()));
+            if caps.contains(wl_seat::Capability::Pointer) && self.pointer.is_none() {
+                self.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Touch) && self.touch.is_none() {
+                self.touch = Some(seat.get_touch(qh, ()));
+            }
         }
     }
 
@@ -1323,6 +1337,8 @@ fn destroy_toplevel_or_source_mid_drag_and_redrag_cleanly() {
     src2.destroy();
     client.pump(&mut display, &mut state);
     assert!(!state.toplevel_drag.has_active_drag());
+    assert!(!state.dnd_active);
+    assert!(!state.pointer.is_grabbed());
     assert_ne!(
         state
             .core
@@ -1366,6 +1382,128 @@ fn destroy_toplevel_or_source_mid_drag_and_redrag_cleanly() {
     client.pump(&mut display, &mut state);
     assert!(!state.dnd_active);
     assert!(!state.toplevel_drag.has_active_drag());
+}
+
+#[test]
+fn touch_cancel_and_lock_entry_flush_and_restore_toplevel_drag() {
+    use smithay::backend::input::TouchSlot;
+
+    let (mut display, mut state) = test_state("kylver-drag-touch-lock", Size::new(1280, 720));
+    let mut client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+    let (origin, origin_id, _b1) = client.map_window(&mut display, &mut state, (300, 200));
+    let (tiled, tiled_id, _b2) = client.map_window(&mut display, &mut state, (260, 180));
+    state.dispatch(Action::FocusWindow { id: origin_id });
+    settle(&mut state);
+    assert!(!state.core.window(tiled_id).expect("tiled").floating);
+    let origin_rect = state
+        .core
+        .window(origin_id)
+        .expect("origin")
+        .desired_pose
+        .rect;
+
+    // Touch-initiated drag cancelled via handle_touch_cancel must flush pending_finalize and restore tiled state.
+    let slot = TouchSlot::from(Some(1_u32));
+    client.data.last_touch_serial = None;
+    state.handle_touch_down(
+        slot,
+        (
+            f64::from(origin_rect.x + 60.0),
+            f64::from(origin_rect.y + 60.0),
+        )
+            .into(),
+        880,
+    );
+    state.handle_touch_frame();
+    client.pump(&mut display, &mut state);
+    let touch_serial = client.data.last_touch_serial.expect("wl_touch.down serial");
+    let qh = client.handle();
+    let src_touch = client
+        .data
+        .ddm
+        .as_ref()
+        .expect("ddm")
+        .create_data_source(&qh, ());
+    let d_touch = client
+        .data
+        .drag_mgr
+        .as_ref()
+        .expect("mgr")
+        .get_xdg_toplevel_drag(&src_touch, &qh, ());
+    d_touch.attach(&tiled.top, 20, 20);
+    client.data.data_device.as_ref().expect("dd").start_drag(
+        Some(&src_touch),
+        &origin.surface,
+        None,
+        touch_serial,
+    );
+    client.pump(&mut display, &mut state);
+    assert!(state.toplevel_drag.is_dragged_window(tiled_id));
+    assert!(
+        state
+            .core
+            .window(tiled_id)
+            .expect("floating during drag")
+            .floating
+    );
+
+    state.handle_touch_cancel(slot);
+    client.pump(&mut display, &mut state);
+    assert!(!state.dnd_active);
+    assert!(!state.toplevel_drag.has_active_drag());
+    assert!(!state.toplevel_drag.has_pending_finalize());
+    assert!(!state.touch.is_grabbed());
+    assert!(
+        !state
+            .core
+            .window(tiled_id)
+            .expect("restored tiled")
+            .floating
+    );
+    d_touch.destroy();
+    src_touch.destroy();
+    client.pump(&mut display, &mut state);
+
+    // Lock entry without reset_input_state_for_session_pause must flush pending_finalize and clear DRAG_ACTIVE_Z.
+    let (src_lock, d_lock) = press_and_start_drag(
+        &mut display,
+        &mut state,
+        &mut client,
+        &origin.surface,
+        (100.0, 100.0),
+        900,
+    );
+    d_lock.attach(&tiled.top, 20, 20);
+    client.pump(&mut display, &mut state);
+    assert!(state.toplevel_drag.is_dragged_window(tiled_id));
+    assert_eq!(
+        state
+            .core
+            .window(tiled_id)
+            .expect("dragged")
+            .desired_pose
+            .z_index,
+        1000
+    );
+
+    state.dispatch(Action::LockSession);
+    assert!(!state.dnd_active);
+    assert!(!state.toplevel_drag.has_active_drag());
+    assert!(!state.toplevel_drag.has_pending_finalize());
+    assert!(!state.pointer.is_grabbed());
+    assert_ne!(
+        state
+            .core
+            .window(tiled_id)
+            .expect("settled")
+            .desired_pose
+            .z_index,
+        1000
+    );
+    d_lock.destroy();
+    src_lock.destroy();
+    state.apply_pointer_button(0x110, ButtonState::Released, 910);
+    client.pump(&mut display, &mut state);
 }
 
 #[test]

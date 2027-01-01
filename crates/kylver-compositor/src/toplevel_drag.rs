@@ -514,7 +514,7 @@ impl KylverState {
         else {
             return;
         };
-        self.finish_drag_teardown(outcome, forget_source);
+        self.finish_drag_teardown(outcome, true);
     }
 
     pub(crate) fn activate_attached_drag_toplevel(&mut self, drag_id: DragId) {
