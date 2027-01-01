@@ -176,24 +176,28 @@ impl BackupStore {
         abs_target: &Path,
         entry: &BackupEntry,
     ) -> Result<(u32, Option<(u32, u32)>)> {
-        if let BackupKind::Modified {
-            owner: Some(owner),
-            mode: Some(mode),
-            ..
-        } = entry.kind
-        {
+        let (manifest_owner, manifest_mode) = match entry.kind {
+            BackupKind::Modified { owner, mode, .. } => (owner, mode),
+            BackupKind::Created => (None, None),
+        };
+        if let (Some(owner), Some(mode)) = (manifest_owner, manifest_mode) {
             return Ok((mode, Some(owner)));
         }
-        match open_regular_nofollow(abs_target) {
-            Ok((_, meta)) => Ok((
+        let (live_mode, live_owner) = match open_regular_nofollow(abs_target) {
+            Ok((_, meta)) => (
                 meta.permissions().mode() & 0o777,
                 Some((meta.uid(), meta.gid())),
-            )),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok((DEFAULT_CONFIG_MODE, None)),
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => (DEFAULT_CONFIG_MODE, None),
             Err(err) => {
-                Err(err).with_context(|| format!("failed to inspect {}", abs_target.display()))
+                return Err(err)
+                    .with_context(|| format!("failed to inspect {}", abs_target.display()));
             }
-        }
+        };
+        Ok((
+            manifest_mode.unwrap_or(live_mode),
+            manifest_owner.or(live_owner),
+        ))
     }
 
     pub(crate) fn original_or_current_text(
@@ -295,11 +299,27 @@ fn restore_modified_entry(
     };
     if !dry_run {
         let bytes = read_file_bounded(file, MAX_CONFIG_BYTES, backup_file)?;
-        let restore_mode = mode.unwrap_or_else(|| meta.permissions().mode() & 0o777);
-        atomic_write_with_owner(abs_target, &bytes, restore_mode, owner)?;
+        let (restore_mode, restore_owner) = resolve_restore_attrs(
+            owner,
+            mode,
+            (meta.uid(), meta.gid()),
+            meta.permissions().mode() & 0o777,
+        );
+        atomic_write_with_owner(abs_target, &bytes, restore_mode, restore_owner)?;
     }
     report.restored.push(abs_target.to_path_buf());
     Ok(true)
+}
+
+pub(super) fn resolve_restore_attrs(
+    owner: Option<(u32, u32)>,
+    mode: Option<u32>,
+    backup_owner: (u32, u32),
+    backup_mode: u32,
+) -> (u32, Option<(u32, u32)>) {
+    let restore_mode = mode.unwrap_or(backup_mode);
+    let restore_owner = owner.or(Some(backup_owner));
+    (restore_mode, restore_owner)
 }
 
 fn restore_created_entry(
@@ -398,19 +418,20 @@ pub(crate) fn atomic_write_with_owner(
     let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
+        // Create temp files private until content is flushed and final owner/mode are applied.
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o600)
             .open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
         if let Some((uid, gid)) = owner {
             fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
                 .map_err(std::io::Error::from)?;
         }
         // Apply mode after fchown because ownership changes can clear special permission bits.
         file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.write_all(content)?;
-        file.sync_all()?;
         Ok(())
     })();
 

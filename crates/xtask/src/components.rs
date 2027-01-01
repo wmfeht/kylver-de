@@ -808,12 +808,13 @@ fn parse_exec_start_binary(unit_content: &str) -> Option<PathBuf> {
         }
     }
     let raw = exec_line?.trim_start_matches(['-', '@', ':', '+', '!']);
-    let first_token = raw.split_whitespace().next()?;
-    let unquoted = first_token
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(first_token);
-    (!unquoted.is_empty()).then(|| PathBuf::from(unquoted))
+    let token = if let Some(after_quote) = raw.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        &after_quote[..end]
+    } else {
+        raw.split_whitespace().next()?
+    };
+    (!token.is_empty()).then(|| PathBuf::from(token))
 }
 
 fn reload_assets(ctx: &mut TaskContext<'_>) -> Result<()> {
@@ -972,5 +973,53 @@ fn format_path_presence(path: &Path) -> String {
         path.display().to_string()
     } else {
         "-".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_exec_start_binary;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parse_exec_start_binary_handles_quoted_paths_with_spaces_and_fallbacks() {
+        assert_eq!(
+            parse_exec_start_binary("[Service]\nExecStart=/usr/bin/kylver --session\n"),
+            Some(PathBuf::from("/usr/bin/kylver"))
+        );
+        assert_eq!(
+            parse_exec_start_binary(
+                "[Service]\nExecStart=\"/opt/my apps/kylver\" --external-shell\n"
+            ),
+            Some(PathBuf::from("/opt/my apps/kylver"))
+        );
+        assert_eq!(
+            parse_exec_start_binary(
+                "[Service]\nExecStart=-\"/home/test user/.local/bin/kylver\" --session\n"
+            ),
+            Some(PathBuf::from("/home/test user/.local/bin/kylver"))
+        );
+        assert_eq!(
+            parse_exec_start_binary("[Service]\nExecStart=/usr/bin/kylver --msg \"a b\"\n"),
+            Some(PathBuf::from("/usr/bin/kylver"))
+        );
+        assert_eq!(
+            parse_exec_start_binary("[Service]\nExecStart=\"\" --session\n"),
+            None
+        );
+        assert_eq!(
+            parse_exec_start_binary("[Service]\nExecStart=\"/opt/my apps/kylver\n"),
+            None
+        );
+        assert_eq!(
+            parse_exec_start_binary(
+                "[Service]\nExecStart=/usr/bin/old\nExecStart=\nExecStart=/usr/bin/new --flag\n"
+            ),
+            Some(PathBuf::from("/usr/bin/new"))
+        );
+        assert_eq!(
+            parse_exec_start_binary("[Service]\nExecStart=/usr/bin/old\nExecStart=\n"),
+            None
+        );
     }
 }

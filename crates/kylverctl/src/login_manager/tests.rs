@@ -811,3 +811,87 @@ fn detect_enabled_dm_skips_dev_null_masked_links() {
         Some("sddm")
     );
 }
+
+#[test]
+fn write_attrs_and_restore_preserve_owner_and_mode_for_3_and_5_column_manifests() {
+    use std::os::unix::fs::MetadataExt;
+
+    let sb = Sandbox::new();
+    let target = sb.write("/etc/greetd/config.toml", "live\n", 0o640);
+    let live_meta = fs::metadata(&target).expect("stat live target");
+    let store = BackupStore::greetd(sb.root.clone(), sb.state_dir.clone());
+    let backup_file = store.backup_file_for("/etc/greetd/config.toml");
+    fs::create_dir_all(backup_file.parent().expect("backup parent")).expect("mkdir backup");
+    fs::write(&backup_file, "orig\n").expect("write backup");
+    fs::set_permissions(&backup_file, fs::Permissions::from_mode(0o600)).expect("chmod backup");
+
+    // 5-column manifest: keep manifest owner even when live target exists with different owner,
+    // while taking mode from the live file.
+    fs::write(
+        store.manifest_path(),
+        "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\t1234\t5678\n",
+    )
+    .expect("write 5-column manifest");
+    let five_col = store.load_entries().expect("load 5-column manifest");
+    assert_eq!(
+        store
+            .write_attrs_for(&target, &five_col[0])
+            .expect("5-col attrs with live file"),
+        (0o640, Some((1234, 5678)))
+    );
+    let missing_target = sb.root.join("etc/greetd/missing.toml");
+    assert_eq!(
+        store
+            .write_attrs_for(&missing_target, &five_col[0])
+            .expect("5-col attrs without live file"),
+        (0o644, Some((1234, 5678)))
+    );
+
+    // Restore attribute resolution preserves backup owner on legacy 3-column manifests
+    // and manifest owner on 5-column manifests.
+    assert_eq!(
+        super::backup::resolve_restore_attrs(None, None, (42, 43), 0o600),
+        (0o600, Some((42, 43)))
+    );
+    assert_eq!(
+        super::backup::resolve_restore_attrs(Some((1234, 5678)), None, (42, 43), 0o600),
+        (0o600, Some((1234, 5678)))
+    );
+    assert_eq!(
+        super::backup::resolve_restore_attrs(Some((1234, 5678)), Some(0o640), (42, 43), 0o600),
+        (0o640, Some((1234, 5678)))
+    );
+
+    // End-to-end 3-column manifest keeps live mode and owner in write_attrs_for.
+    fs::write(
+        store.manifest_path(),
+        "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\n",
+    )
+    .expect("write 3-column manifest");
+    let three_col = store.load_entries().expect("load 3-column manifest");
+    assert_eq!(
+        store
+            .write_attrs_for(&target, &three_col[0])
+            .expect("3-col attrs"),
+        (0o640, Some((live_meta.uid(), live_meta.gid())))
+    );
+
+    // End-to-end 5-column restore (using current uid/gid so unprivileged fchown succeeds)
+    // restores backup content and backup mode.
+    fs::write(
+        store.manifest_path(),
+        format!(
+            "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\t{}\t{}\n",
+            live_meta.uid(),
+            live_meta.gid()
+        ),
+    )
+    .expect("write 5-column live-owner manifest");
+    let report = store.restore(false).expect("restore 5-column manifest");
+    assert!(report.warnings.is_empty());
+    assert_eq!(
+        fs::read_to_string(&target).expect("read restored"),
+        "orig\n"
+    );
+    assert_eq!(file_mode(&target), 0o600);
+}

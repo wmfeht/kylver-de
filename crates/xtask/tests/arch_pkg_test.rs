@@ -391,11 +391,16 @@ fn assert_install_notices(install_path: &Path) {
     let usr_user = stub_dir.path().join("usr-lib-systemd-user");
     let removable_wants = etc_user.join("kylver-session.target.wants");
     let preserved_wants = etc_user.join("graphical-session.target.wants");
+    let unrelated_empty_wants = etc_user.join("unrelated.target.wants");
+    let wrong_target_wants = etc_user.join("wrong-target.target.wants");
     fs::create_dir_all(&removable_wants).expect("mkdir removable wants");
     fs::create_dir_all(&preserved_wants).expect("mkdir preserved wants");
+    fs::create_dir_all(&unrelated_empty_wants).expect("mkdir unrelated empty wants");
+    fs::create_dir_all(&wrong_target_wants).expect("mkdir wrong target wants");
     fs::create_dir_all(&usr_user).expect("mkdir usr user units");
     fs::write(usr_user.join("kylver.service"), "[Unit]\n").expect("write unit");
     fs::write(usr_user.join("kylver-shell.service"), "[Unit]\n").expect("write shell unit");
+    fs::write(usr_user.join("other.service"), "[Unit]\n").expect("write other unit");
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -421,6 +426,11 @@ fn assert_install_notices(install_path: &Path) {
             preserved_wants.join("kylver.service"),
         )
         .expect("link local override");
+        symlink(
+            usr_user.join("other.service"),
+            wrong_target_wants.join("kylver.service"),
+        )
+        .expect("link mismatched unit under usr_user");
         symlink("/dev/null", etc_user.join("masked.service")).expect("mask link");
     }
 
@@ -468,6 +478,18 @@ fn assert_install_notices(install_path: &Path) {
     assert!(
         preserved_wants.exists(),
         "non-empty .wants dir must be preserved"
+    );
+    assert!(
+        unrelated_empty_wants.exists(),
+        "unrelated empty .wants dir must be preserved"
+    );
+    assert!(
+        fs::symlink_metadata(wrong_target_wants.join("kylver.service")).is_ok(),
+        "symlink pointing to a different unit under unit_prefix must be preserved"
+    );
+    assert!(
+        wrong_target_wants.exists(),
+        ".wants dir with no removed Kylver symlinks must be preserved"
     );
     assert!(
         fs::symlink_metadata(etc_user.join("masked.service")).is_ok(),

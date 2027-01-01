@@ -132,8 +132,9 @@ impl ExtensionWatcher {
     }
 
     pub fn refresh_watches(&mut self) -> Result<bool, LuauError> {
-        let mut changed = self.reconcile_root_watches()?;
-        changed |= self.reconcile_parent_watches();
+        // Watch ancestors before roots so a root created or swapped mid-refresh cannot be missed.
+        let mut changed = self.reconcile_parent_watches();
+        changed |= self.reconcile_root_watches()?;
         Ok(changed)
     }
 

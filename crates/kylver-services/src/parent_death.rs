@@ -15,14 +15,13 @@ fn apply_parent_death_signal(parent_pid: i32) -> std::io::Result<()> {
     let current_ppid = unsafe { libc::getppid() };
     // Guard against the parent exiting in the race window between fork and prctl.
     if parent_pid > 0 && current_ppid != parent_pid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "parent process exited before helper exec",
-        ));
+        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
     }
     Ok(())
 }
 
+// PR_SET_PDEATHSIG fires on parent-thread exit (avoid spawn_blocking/short-lived threads)
+// and is cleared across setuid/setgid execve (e.g., polkit-agent-helper-1).
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
@@ -48,7 +47,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::configure_parent_death_signal;
+    use super::{apply_parent_death_signal, configure_parent_death_signal};
 
     #[test]
     fn helper_receives_sigterm_when_parent_process_exits() {
@@ -89,5 +88,28 @@ mod tests {
             fs::read_to_string(&marker).expect("marker written on SIGTERM"),
             "terminated"
         );
+    }
+
+    #[test]
+    fn mismatched_parent_pid_returns_epipe() {
+        if std::env::var_os("KYLVER_PDEATHSIG_MISMATCH_CHILD").is_some() {
+            let own_pid = i32::try_from(std::process::id()).expect("pid fits in i32");
+            let err = apply_parent_death_signal(own_pid).expect_err("expected EPIPE");
+            assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "parent_death::tests::mismatched_parent_pid_returns_epipe",
+                "--nocapture",
+            ])
+            .env("KYLVER_PDEATHSIG_MISMATCH_CHILD", "1")
+            .status()
+            .expect("spawn mismatch child");
+        assert!(status.success(), "mismatch child failed: {status}");
     }
 }
