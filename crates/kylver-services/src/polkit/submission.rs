@@ -16,7 +16,7 @@ use super::{
 const SESSION_RESPONSE_CAPACITY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionPhase {
+pub(super) enum SessionPhase {
     Starting,
     AwaitingPrompt,
     WaitingReply,
@@ -25,7 +25,7 @@ enum SessionPhase {
 pub(super) struct ActiveSession {
     pub(super) attempt_id: u64,
     pub(super) username: String,
-    phase: SessionPhase,
+    pub(super) phase: SessionPhase,
     pub(super) cancel_tx: Option<oneshot::Sender<()>>,
     pub(super) response_tx: Option<mpsc::Sender<SessionResponse>>,
 }
@@ -134,7 +134,7 @@ impl PolkitAgentInner {
         cancel_session(self.take_active_session_locked(cookie));
     }
 
-    fn abort_attempt(&self, cookie: &str, attempt_id: u64) {
+    pub(super) fn abort_attempt(&self, cookie: &str, attempt_id: u64) {
         let (removed, updated) = {
             let mut st = self
                 .state
@@ -155,6 +155,8 @@ impl PolkitAgentInner {
                     .iter_mut()
                     .find(|e| e.prompt.cookie == cookie && e.attempt_id == attempt_id)
             {
+                entry.attempt_id = 0;
+                entry.had_prompt = false;
                 entry.prompt.session_active = false;
                 if matches!(entry.prompt.status, PolkitPromptStatus::Authenticating) {
                     entry.prompt.status = PolkitPromptStatus::AwaitingInput;
@@ -296,6 +298,7 @@ impl PolkitAgentInner {
                         entry.prompt.error_message = Some(msg);
                     }
                     SessionUpdate::Submitting => {
+                        entry.had_prompt = true;
                         entry.prompt.status = PolkitPromptStatus::Authenticating;
                         entry.prompt.error_message = None;
                     }
