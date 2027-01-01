@@ -47,10 +47,20 @@ impl<T: HostTransport> HostRuntime<T> {
             #[cfg(test)]
             let result = match launch_override {
                 Some(ref f) => f("app", &program, terminal),
-                None => spawn_detached_app_with_env(app, &displays, &env_overrides),
+                None => spawn_desktop_app_scoped_with_env(
+                    desktop_id.as_deref().unwrap_or(&program),
+                    app,
+                    &displays,
+                    &env_overrides,
+                ),
             };
             #[cfg(not(test))]
-            let result = spawn_detached_app_with_env(app, &displays, &env_overrides);
+            let result = spawn_desktop_app_scoped_with_env(
+                desktop_id.as_deref().unwrap_or(&program),
+                app,
+                &displays,
+                &env_overrides,
+            );
             let error = match result {
                 Ok(()) => {
                     if let Some(id) = desktop_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -507,18 +517,21 @@ pub(super) fn spawn_desktop_app_scoped_with_env(
     spawn_detached_app_with_env(app, displays, env_overrides)
 }
 
-pub(super) fn spawn_detached_app(
+pub(super) fn spawn_scoped_command(
+    scope_label: &str,
     program: &str,
     args: &[String],
     terminal: bool,
+    configured_terminal: Option<&str>,
     displays: &Displays,
 ) -> Result<(), String> {
-    spawn_detached_app_with_env(
+    spawn_desktop_app_scoped_with_env(
+        scope_label,
         AppCommand {
             program,
             args,
             terminal,
-            configured_terminal: None,
+            configured_terminal,
         },
         displays,
         &[],
@@ -547,25 +560,15 @@ pub(super) fn spawn_annotator(
     args: &[String],
     displays: &Displays,
 ) -> Result<(), String> {
-    let mut cmd = build_detached_app_command(
-        AppCommand {
-            program,
-            args,
-            terminal: false,
-            configured_terminal: None,
-        },
-        displays,
-    )?;
-    match cmd.spawn() {
-        Ok(child) => {
-            track_child(child);
-            Ok(())
+    if let Err(err) = kylver_protocol::exec::validate_executable(program) {
+        if err.contains("was not found") || err.contains("No such file") {
+            return Err(format!(
+                "Screenshot annotator `{program}` is not installed (configure [capture].annotate_command in shell.toml)"
+            ));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(format!(
-            "Screenshot annotator `{program}` is not installed (configure [capture].annotate_command in shell.toml)"
-        )),
-        Err(err) => Err(format!("Failed to launch annotator `{program}`: {err}")),
+        return Err(format!("Failed to launch annotator `{program}`: {err}"));
     }
+    spawn_scoped_command("annotator", program, args, false, None, displays)
 }
 
 fn track_child(child: Child) {

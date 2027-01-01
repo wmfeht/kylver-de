@@ -30,6 +30,7 @@ impl Drop for SearchProvidersWatchGuard {
 }
 
 struct WatcherLoopState {
+    include_user: bool,
     dirs: Vec<(PathBuf, ManifestSource)>,
     hub: ServiceHub,
     pending_registry: SharedPendingRegistry,
@@ -37,6 +38,7 @@ struct WatcherLoopState {
     watcher: ExtensionWatcher,
     stop: Arc<AtomicBool>,
     config_dirty: Arc<AtomicBool>,
+    rewatch_requested: Arc<AtomicBool>,
     last_policy: SearchProviderPolicy,
 }
 
@@ -53,8 +55,19 @@ impl WatcherLoopState {
             if fs_changed {
                 let _ = self.watcher.drain_events();
             }
+            let rewatch_fs = self.watcher.take_needs_rewatch();
+            let rewatch_cmd = self.rewatch_requested.swap(false, Ordering::AcqRel);
+            if rewatch_fs || rewatch_cmd {
+                self.dirs = filter_search_provider_dirs(self.include_user);
+                if let Err(err) = self
+                    .watcher
+                    .refresh_roots(self.dirs.iter().map(|(dir, _)| dir.clone()))
+                {
+                    warn!(error = %err, "failed to refresh search provider watches");
+                }
+            }
             let policy_changed = self.refresh_policy();
-            if fs_changed || policy_changed {
+            if fs_changed || rewatch_fs || policy_changed {
                 rebuild_and_publish_providers(
                     &self.dirs,
                     &self.last_policy,
@@ -79,16 +92,14 @@ impl WatcherLoopState {
 }
 
 pub(crate) fn spawn_search_providers_watcher(
+    include_user: bool,
     dirs: Vec<(PathBuf, ManifestSource)>,
     hub: ServiceHub,
     pending_registry: SharedPendingRegistry,
     dispatcher: ShellDispatcher,
+    rewatch_requested: Arc<AtomicBool>,
 ) -> Option<SearchProvidersWatchGuard> {
-    let roots: Vec<PathBuf> = dirs
-        .iter()
-        .map(|(dir, _)| dir.clone())
-        .filter(|dir| dir.is_dir())
-        .collect();
+    let roots: Vec<PathBuf> = dirs.iter().map(|(dir, _)| dir.clone()).collect();
     if roots.is_empty() {
         return None;
     }
@@ -103,6 +114,7 @@ pub(crate) fn spawn_search_providers_watcher(
     let config_dirty = subscribe_config_dirty(&hub, &stop);
     let last_policy = search_provider_policy(&hub.snapshot().config);
     let loop_state = WatcherLoopState {
+        include_user,
         dirs,
         hub,
         pending_registry,
@@ -110,6 +122,7 @@ pub(crate) fn spawn_search_providers_watcher(
         watcher,
         stop: Arc::clone(&stop),
         config_dirty,
+        rewatch_requested,
         last_policy,
     };
     let thread = thread::Builder::new()
@@ -132,6 +145,19 @@ fn subscribe_config_dirty(hub: &ServiceHub, stop: &Arc<AtomicBool>) -> Arc<Atomi
         }
     });
     config_dirty
+}
+
+pub(crate) fn reload_search_providers_now(
+    include_user: bool,
+    hub: &ServiceHub,
+    pending_registry: &SharedPendingRegistry,
+    dispatcher: &ShellDispatcher,
+    rewatch_requested: &AtomicBool,
+) {
+    let dirs = filter_search_provider_dirs(include_user);
+    let policy = search_provider_policy(&hub.snapshot().config);
+    rebuild_and_publish_providers(&dirs, &policy, pending_registry, dispatcher);
+    rewatch_requested.store(true, Ordering::Release);
 }
 
 pub(crate) fn rebuild_and_publish_providers(

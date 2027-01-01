@@ -277,14 +277,14 @@ pub(super) async fn run_monitor_session(
     running: &Arc<AtomicBool>,
     on_change: &ChangeCallback,
 ) -> MonitorExit {
-    let mut child = match Command::new(&service.inner.pw_dump_program)
-        .args(["--monitor", "--no-colors"])
+    let mut cmd = Command::new(&service.inner.pw_dump_program);
+    cmd.args(["--monitor", "--no-colors"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             tracing::debug!(error = %err, "pw-dump --monitor unavailable; falling back to polling");

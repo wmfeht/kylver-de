@@ -19,7 +19,7 @@ post_install() {
   * Default user units (kylver.service, kylver-shell.service) are enabled via preset;
     to disable the built-in shell per user, run: kylverctl shell disable
   * Ensure your user belongs to the required hardware access groups:
-      usermod -aG seat,video,input <user>
+      usermod -aG seat,video,input,render <user>
     (Add the optional `i2c` group if using `ddcutil` for external monitor brightness.)
   * Enable seat management if not relying solely on systemd-logind:
       systemctl enable --now seatd.service
@@ -43,9 +43,24 @@ EOF
 }
 
 pre_remove() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --global disable kylver.service kylver-shell.service >/dev/null 2>&1 || true
-  fi
+  local etc_user="${KYLVER_ETC_SYSTEMD_USER_DIR:-/etc/systemd/user}"
+  local unit_prefix="${KYLVER_USR_SYSTEMD_USER_DIR:-/usr/lib/systemd/user}"
+  local had_nullglob=0 wants_dir unit link resolved
+  shopt -q nullglob && had_nullglob=1
+  shopt -s nullglob
+  for wants_dir in "${etc_user}"/*.wants; do
+    [[ -d "${wants_dir}" ]] || continue
+    for unit in kylver.service kylver-shell.service; do
+      link="${wants_dir}/${unit}"
+      [[ -L "${link}" ]] || continue
+      resolved="$(readlink -m -- "${link}" 2>/dev/null || readlink -- "${link}" 2>/dev/null || true)"
+      if [[ "${resolved}" == "${unit_prefix}/"* ]]; then
+        rm -f -- "${link}" || true
+      fi
+    done
+    rmdir --ignore-fail-on-non-empty -- "${wants_dir}" 2>/dev/null || true
+  done
+  (( had_nullglob )) || shopt -u nullglob
 }
 
 post_remove() {

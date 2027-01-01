@@ -170,6 +170,7 @@ pub struct ShellHost {
     active_modal: ActiveModalState,
     ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    on_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     launcher_panel_id: String,
     action_tx: Sender<ShellAction>,
     action_rx: Option<Channel<ShellAction>>,
@@ -191,6 +192,7 @@ impl ShellHost {
             active_modal: ActiveModalState::new(),
             ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             extensions: None,
+            on_reload: None,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             action_tx,
             action_rx: Some(action_rx),
@@ -297,6 +299,12 @@ impl ShellHost {
     pub fn set_extensions(&mut self, extensions: Arc<Mutex<ExtensionManager>>) {
         self.extensions = Some(extensions);
     }
+
+    #[must_use]
+    pub fn with_reload_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_reload = Some(Arc::new(hook));
+        self
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +370,7 @@ struct HostRuntime<T: HostTransport> {
     active_modal: ActiveModalState,
     ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    on_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,
     launcher_panel_id: String,

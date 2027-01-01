@@ -4,6 +4,7 @@ pub mod ansi;
 pub mod app_shortcuts;
 pub mod audio;
 pub mod color;
+pub mod companion;
 pub mod error;
 pub mod gpu;
 pub mod hdr;
@@ -28,6 +29,7 @@ pub use app_shortcuts::{
 };
 pub use audio::SystemBellMode;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
+pub use companion::resolve_companion_binary_with;
 pub use error::TokenError;
 pub use gpu::{
     DEFAULT_DORMANT_TEARDOWN_DELAY_MS, DEFAULT_PRIMARY_GPU, GpuConfig, SecondaryCopyMode,

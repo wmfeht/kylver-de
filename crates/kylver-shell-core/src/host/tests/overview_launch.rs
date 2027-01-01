@@ -184,3 +184,40 @@ fn scoped_desktop_app_launch_rejects_missing_or_non_executable_targets() {
         );
     }
 }
+
+#[test]
+fn scoped_command_builds_systemd_scope_and_annotator_reports_missing_binary() {
+    let displays = Displays {
+        wayland_display: Some("wayland-test".to_owned()),
+        xwayland_display: None,
+    };
+    for label in ["kylver-settings", "annotator", "command"] {
+        let cmd = launch::build_scoped_desktop_app_command(
+            label,
+            AppCommand {
+                program: "/usr/bin/true",
+                args: &["--flag".to_owned()],
+                terminal: false,
+                configured_terminal: None,
+            },
+            &displays,
+            true,
+        )
+        .expect("build scoped command");
+        assert_eq!(cmd.get_program(), "systemd-run");
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&argv[..4], ["--user", "--scope", "--quiet", "--collect"]);
+        assert!(argv[4].starts_with(&format!("--unit=app-kylver-{label}-")));
+        assert_eq!(&argv[5..], ["--", "/usr/bin/true", "--flag"]);
+    }
+
+    let err = launch::spawn_annotator("kylver_nonexistent_annotator_bin", &[], &displays)
+        .expect_err("missing annotator must fail");
+    assert!(
+        err.contains("is not installed"),
+        "expected annotator missing message, got: {err}"
+    );
+}

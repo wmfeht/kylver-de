@@ -452,6 +452,9 @@ fn init_search_providers(
 ) -> SearchProviderSetup {
     let pending_registry = search_providers_watch::new_pending_registry_slot();
     let dirs = if !cli.no_extensions {
+        start_menu
+            .state_mut()
+            .set_pending_registry(Arc::clone(&pending_registry));
         search_providers_watch::filter_search_provider_dirs(!cli.no_watchers)
     } else {
         Vec::new()
@@ -461,9 +464,6 @@ fn init_search_providers(
         let registry =
             kylver_services::build_provider_registry_from_dirs_with_policy(&dirs, &policy);
         let diag = registry.diagnostics().clone();
-        start_menu
-            .state_mut()
-            .set_pending_registry(Arc::clone(&pending_registry));
         start_menu.state_mut().set_provider_registry(registry);
         Some(diag)
     } else {
@@ -479,10 +479,11 @@ fn init_search_providers(
 fn finish_search_provider_setup(
     cli: &Cli,
     hub: &ServiceHub,
-    setup: SearchProviderSetup,
+    setup: &SearchProviderSetup,
     dispatcher: &ShellDispatcher,
+    rewatch_requested: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<search_providers_watch::SearchProvidersWatchGuard> {
-    if let Some(diag) = setup.initial_diagnostics {
+    if let Some(diag) = setup.initial_diagnostics.clone() {
         dispatcher.dispatch(kylver_shell_core::ShellAction::ReportLauncherDiagnostics(
             diag,
         ));
@@ -492,10 +493,12 @@ fn finish_search_provider_setup(
     }
     if !cli.no_watchers && !cli.no_extensions {
         search_providers_watch::spawn_search_providers_watcher(
-            setup.dirs,
+            !cli.no_watchers,
+            setup.dirs.clone(),
             hub.clone(),
-            setup.pending_registry,
+            Arc::clone(&setup.pending_registry),
             dispatcher.clone(),
+            rewatch_requested,
         )
     } else {
         None
@@ -515,13 +518,30 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     #[cfg(test)]
     let mut mounted_panel_ids = vec![launcher.spec().panel_id.clone()];
 
+    let rewatch_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut host = ShellHost::new(hub.clone())
         .with_cutouts(cutouts.clone())
         .with_panel(launcher);
 
     let dispatcher = host.dispatcher();
+    if !cli.no_extensions {
+        let reload_hub = hub.clone();
+        let reload_registry = Arc::clone(&search_setup.pending_registry);
+        let reload_dispatcher = dispatcher.clone();
+        let reload_rewatch = Arc::clone(&rewatch_requested);
+        let include_user = !cli.no_watchers;
+        host = host.with_reload_hook(move || {
+            search_providers_watch::reload_search_providers_now(
+                include_user,
+                &reload_hub,
+                &reload_registry,
+                &reload_dispatcher,
+                &reload_rewatch,
+            );
+        });
+    }
     let search_providers_watch_guard =
-        finish_search_provider_setup(cli, &hub, search_setup, &dispatcher);
+        finish_search_provider_setup(cli, &hub, &search_setup, &dispatcher, rewatch_requested);
 
     let mut mounts = PanelMounts {
         host: &mut host,

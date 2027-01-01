@@ -66,7 +66,8 @@ fn dry_run_install_and_uninstall_make_zero_fs_changes_and_zero_systemctl_calls()
         .run_uninstall_captured(&uninstall_args, &mut systemctl)
         .expect("uninstall --dry-run");
     local::uninstall_preview(&stdout);
-    check_dry_run(&stderr, &systemctl);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(systemctl.calls, vec![vec!["is-active", "kylver.service"]]);
 }
 
 #[test]
@@ -610,6 +611,14 @@ fn uninstall_local_refuses_in_live_kylver_session_unless_forced_or_component_sco
         )],
         ..RecordingSystemctl::default()
     };
+    let mut dry_args = sb.local_uninstall_args();
+    dry_args.dry_run = true;
+    let (_dry_stdout, dry_stderr) = sb
+        .run_uninstall_captured(&dry_args, &mut active_systemctl)
+        .expect("dry-run succeeds with warning");
+    assert_contains(&dry_stderr, &["kylver.service", "--stop-live-session"]);
+    active_systemctl.calls.clear();
+
     let err = sb
         .run_uninstall_captured(&sb.local_uninstall_args(), &mut active_systemctl)
         .expect_err("active kylver.service must refuse full uninstall");

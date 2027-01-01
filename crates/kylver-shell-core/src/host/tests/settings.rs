@@ -156,6 +156,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         active_modal: ActiveModalState::new(),
         ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: Some(Arc::clone(ext_mgr)),
+        on_reload: None,
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),

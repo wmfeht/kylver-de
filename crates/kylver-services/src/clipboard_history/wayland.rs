@@ -58,13 +58,14 @@ pub(super) fn run_watcher_loop(
 }
 
 fn spawn_paste(program: &str, args: &[&str]) -> std::io::Result<Child> {
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET")
-        .spawn()
+        .env_remove("WAYLAND_SOCKET");
+    crate::parent_death::configure_parent_death_signal(&mut cmd);
+    cmd.spawn()
 }
 
 fn watch_child(

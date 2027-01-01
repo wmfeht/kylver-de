@@ -580,6 +580,7 @@ fn new_test_host_with_hub(
         active_modal: ActiveModalState::new(),
         ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: None,
+        on_reload: None,
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,
         launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),

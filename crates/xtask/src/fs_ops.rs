@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::fs::{self, OpenOptions, Permissions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use rustix::fs::{Mode, OFlags, open};
 
 pub const MANAGED_MARKER: &str = "# managed-by: kylver";
 
@@ -70,20 +71,34 @@ pub fn path_exists_or_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+fn open_regular_nofollow(path: &Path) -> std::io::Result<Option<(fs::File, fs::Metadata)>> {
+    let fd = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
+        Err(err) => return Err(std::io::Error::from(err)),
+    };
+    let file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    Ok(Some((file, meta)))
+}
+
 pub fn is_managed_file(path: &Path) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(err).with_context(|| format!("inspect metadata of {}", path.display()));
-        }
+    let Some((mut file, _)) = open_regular_nofollow(path)
+        .with_context(|| format!("inspect and open {}", path.display()))?
+    else {
+        return Ok(false);
     };
 
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
-    }
-
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(text
         .lines()
@@ -133,17 +148,19 @@ fn create_staging<T>(
     );
 }
 
-fn regular_file_with_mode(target: &Path, mode: u32) -> bool {
-    let Ok(meta) = fs::symlink_metadata(target) else {
+fn regular_file_matches(target: &Path, bytes: &[u8], mode: u32) -> bool {
+    let Ok(Some((mut file, meta))) = open_regular_nofollow(target) else {
         return false;
     };
-    meta.is_file()
-        && !meta.file_type().is_symlink()
-        && (meta.permissions().mode() & 0o777) == (mode & 0o777)
+    if (meta.permissions().mode() & 0o777) != (mode & 0o777) {
+        return false;
+    }
+    let mut existing = Vec::new();
+    file.read_to_end(&mut existing).is_ok() && existing == bytes
 }
 
 pub fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
-    if regular_file_with_mode(target, mode) && fs::read(target).ok().as_deref() == Some(bytes) {
+    if regular_file_matches(target, bytes, mode) {
         return Ok(false);
     }
 
@@ -196,6 +213,14 @@ pub fn install_managed_file(target: &Path, content: &str) -> Result<ManagedWrite
     }
 }
 
+pub fn remove_file_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("remove file {}", path.display())),
+    }
+}
+
 pub fn remove_managed_file(target: &Path) -> Result<ManagedRemoveOutcome> {
     if !path_exists_or_symlink(target) {
         return Ok(ManagedRemoveOutcome::Missing);
@@ -205,8 +230,11 @@ pub fn remove_managed_file(target: &Path) -> Result<ManagedRemoveOutcome> {
         return Ok(ManagedRemoveOutcome::PreservedUnmanaged);
     }
 
-    fs::remove_file(target).with_context(|| format!("remove managed file {}", target.display()))?;
-    Ok(ManagedRemoveOutcome::Removed)
+    match fs::remove_file(target) {
+        Ok(()) => Ok(ManagedRemoveOutcome::Removed),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ManagedRemoveOutcome::Missing),
+        Err(err) => Err(err).with_context(|| format!("remove managed file {}", target.display())),
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -286,6 +314,25 @@ where
         bail!("source directory does not exist: {}", src.display());
     }
 
+    let existing_meta = match fs::symlink_metadata(dst) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspect destination {}", dst.display()));
+        }
+    };
+    if let Some(meta) = &existing_meta
+        && meta.file_type().is_symlink()
+    {
+        let target = fs::read_link(dst)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unreadable>".to_owned());
+        bail!(
+            "refusing to replace symlinked directory {} -> {target}; remove or unlink it manually first",
+            dst.display()
+        );
+    }
+
     let parent = dst
         .parent()
         .ok_or_else(|| anyhow::anyhow!("destination path has no parent: {}", dst.display()))?;
@@ -298,7 +345,7 @@ where
     fs::set_permissions(&staging, Permissions::from_mode(MODE_DIR))
         .with_context(|| format!("set mode on staging dir {}", staging.display()))?;
 
-    if path_exists_or_symlink(dst) {
+    if existing_meta.is_some() {
         let backup_parent = create_unique_temp_dir(parent, stem, "bak")?;
         let backup_prev = backup_directory(dst, &backup_parent, &mut rename)?;
 
@@ -483,5 +530,36 @@ mod tests {
             names.iter().any(|name| name.contains(".bak.")),
             "backup dir must be preserved on rollback failure, got: {names:?}"
         );
+    }
+
+    #[test]
+    fn atomic_sync_dir_refuses_symlink_destination_and_is_managed_ignores_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        let real_dst = temp.path().join("real-dst");
+        let link_dst = temp.path().join("link-dst");
+        fs::create_dir_all(&src).expect("create src");
+        fs::create_dir_all(&real_dst).expect("create real dst");
+        fs::write(src.join("a.luau"), "-- a\n").expect("write src file");
+        let managed = real_dst.join("unit.service");
+        fs::write(&managed, format!("{MANAGED_MARKER}\n")).expect("write managed");
+        symlink(&real_dst, &link_dst).expect("symlink dst");
+
+        let err = atomic_sync_dir(&src, &link_dst).expect_err("symlink dst must be rejected");
+        assert!(err.to_string().contains("symlinked directory"));
+        assert!(
+            fs::symlink_metadata(&link_dst)
+                .expect("stat link")
+                .file_type()
+                .is_symlink()
+        );
+
+        let managed_link = temp.path().join("unit-link.service");
+        symlink(&managed, &managed_link).expect("symlink managed file");
+        assert!(!is_managed_file(&managed_link).expect("is_managed_file on symlink"));
+
+        assert!(!remove_file_if_present(&temp.path().join("missing")).expect("remove missing"));
+        assert!(remove_file_if_present(&managed_link).expect("remove symlink"));
+        assert!(managed.exists(), "target file must remain untouched");
     }
 }

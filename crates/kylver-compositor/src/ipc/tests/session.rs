@@ -19,6 +19,11 @@ fn settings_ipc_spawns_when_closed_and_focuses_with_socket_ping_when_open() {
     let fake_exe = tmp.path().join("kylver");
     let sibling_settings = tmp.path().join("kylver-settings");
     fs::write(&sibling_settings, b"").expect("create sibling marker");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sibling_settings, fs::Permissions::from_mode(0o755))
+            .expect("chmod +x sibling marker");
+    }
     assert_eq!(
         resolve_settings_binary_with(Some("/opt/custom/kylver-settings"), Some(&fake_exe)),
         "/opt/custom/kylver-settings"

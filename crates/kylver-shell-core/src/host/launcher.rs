@@ -3,14 +3,12 @@
 use std::path::Path;
 
 use kylver_protocol::ipc::CaptureEventPayload;
-use kylver_services::launcher::actions::{
-    CommandLaunchEnv, open_recent_file_with_env, spawn_command_line,
-};
+use kylver_services::launcher::actions::{open_recent_file_with_env, parse_exec_argv};
 use kylver_services::{annotated_output_path, build_annotate_command};
 
 use crate::surface::PanelRole;
 
-use super::launch::spawn_annotator;
+use super::launch::{spawn_annotator, spawn_scoped_command};
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 use super::{
@@ -359,21 +357,27 @@ impl<T: HostTransport> HostRuntime<T> {
         let displays = self.displays();
         let configured_terminal = self.latest_snapshot.config.general.terminal.clone();
         drop(self.hub.spawn_blocking(move || {
-            let launch_env = CommandLaunchEnv {
-                activation_token: None,
-                wayland_display: displays.wayland_display.as_deref(),
-                xwayland_display: displays.xwayland_display.as_deref(),
-                configured_terminal: configured_terminal.as_deref(),
+            let spawn_cmd = || {
+                let argv = parse_exec_argv(&trimmed);
+                let Some((program, args)) = argv.split_first() else {
+                    return Err("command is empty".to_owned());
+                };
+                spawn_scoped_command(
+                    "command",
+                    program,
+                    args,
+                    terminal,
+                    configured_terminal.as_deref(),
+                    &displays,
+                )
             };
             #[cfg(test)]
             let result = match launch_override {
                 Some(ref f) => f("command", &trimmed, terminal),
-                None => spawn_command_line(&trimmed, terminal, launch_env)
-                    .map_err(|err| err.to_string()),
+                None => spawn_cmd(),
             };
             #[cfg(not(test))]
-            let result =
-                spawn_command_line(&trimmed, terminal, launch_env).map_err(|err| err.to_string());
+            let result = spawn_cmd();
             let error = match result {
                 Ok(()) => {
                     if let Err(err) = hub.record_command_history(&trimmed, terminal) {

@@ -404,7 +404,13 @@ impl<'a> Archive<'a> {
                     .map_or_else(
                         || SyncManifestAssets::default_entry(default_entry),
                         |content| {
-                            parse_plugin_manifest_assets(&manifest, &content, default_entry, errors)
+                            parse_plugin_manifest_assets(
+                                kind.label(),
+                                &manifest,
+                                &content,
+                                default_entry,
+                                errors,
+                            )
                         },
                     );
                 self.plugin_assets(&dir, kind, assets, errors);

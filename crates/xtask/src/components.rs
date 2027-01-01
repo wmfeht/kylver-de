@@ -2,29 +2,22 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
-use crate::fs_ops::{atomic_install_binary, is_managed_file, path_exists_or_symlink};
+use crate::fs_ops::{
+    atomic_install_binary, is_managed_file, path_exists_or_symlink, remove_file_if_present,
+};
 use crate::render::{UnitRenderParams, render_dbus_service, render_systemd_unit};
+use crate::runner::{RECORDER_REQUIRE_LIBAV_ENV, resolve_recorder_require_libav};
 use crate::{
     BUNDLED_ASSET_DIRS, EnvPaths, InstallLayout, TaskContext, describe_bundled_assets,
     install_bundled_assets, install_managed_with_warning, reload_units, remove_managed_with_log,
     remove_path_if_present, unit_state_if_disabled_or_masked, validate_bundled_assets,
+    warn_if_shadowing_system_install,
 };
-
-pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
-    ("extensions", "extensions"),
-    ("decorations", "decorations"),
-    ("layouts", "layouts"),
-    ("data/themes", "themes"),
-    ("workflows", "workflows"),
-    ("sync", "sync"),
-    ("search_providers", "search_providers"),
-    ("rules", "rules"),
-];
 
 pub const ASSET_RELOAD_COMMANDS: &[&[&str]] = &[
     &["shell", "reload"],
@@ -162,7 +155,12 @@ impl Component {
                 is_assets: false,
             },
             Self::Ctl => ComponentSpec::binary_only("kylverctl"),
-            Self::Compositor => ComponentSpec::binary_only("kylver"),
+            Self::Compositor => ComponentSpec {
+                binary: Some("kylver"),
+                unit: Some(("systemd/kylver.service", "kylver.service", true)),
+                dbus: None,
+                is_assets: false,
+            },
             Self::Assets => ComponentSpec {
                 binary: None,
                 unit: None,
@@ -288,12 +286,19 @@ fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
 pub(crate) fn install_selected_dry_run(
     plan: &ComponentInstallPlan<'_>,
     out: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> Result<()> {
     let packages = packages_for_components(plan.components);
     if !plan.skip_build && !packages.is_empty() {
+        let explicit_libav = std::env::var(RECORDER_REQUIRE_LIBAV_ENV).ok();
+        let env_prefix = match resolve_recorder_require_libav(&packages, explicit_libav.as_deref())?
+        {
+            Some(val) => format!("{RECORDER_REQUIRE_LIBAV_ENV}={val} "),
+            None => String::new(),
+        };
         writeln!(
             out,
-            "[dry-run] Would run: {} -p {} (in {})",
+            "[dry-run] Would run: {env_prefix}{} -p {} (in {})",
             plan.profile.cargo_command_label(),
             packages.join(" -p "),
             plan.repo_root.display()
@@ -305,6 +310,9 @@ pub(crate) fn install_selected_dry_run(
         needs_daemon_reload |= describe_component_install(*component, plan, out)?;
     }
 
+    if plan.layout.is_local {
+        warn_if_shadowing_system_install(plan.layout, plan.env_paths, stderr)?;
+    }
     finish_dry_run(plan.components, needs_daemon_reload, plan.env_paths, out)
 }
 
@@ -408,11 +416,15 @@ pub(crate) fn install_selected(
         &PostChangeBatch {
             components: plan.components,
             bin_dir: &plan.layout.install_bin_dir,
+            systemd_user_dir: &plan.layout.systemd_user_dir,
             needs_daemon_reload,
             is_uninstall: false,
         },
         ctx,
     )?;
+    if plan.layout.is_local {
+        warn_if_shadowing_system_install(plan.layout, ctx.env_paths, ctx.stderr)?;
+    }
     writeln!(ctx.stdout, "Kylver component installation complete.")?;
     Ok(())
 }
@@ -592,6 +604,7 @@ pub(crate) fn uninstall_selected(
         &PostChangeBatch {
             components,
             bin_dir: paths.bin_dir,
+            systemd_user_dir: paths.systemd_user_dir,
             needs_daemon_reload,
             is_uninstall: true,
         },
@@ -626,11 +639,10 @@ fn uninstall_component(
 }
 
 fn remove_binary_if_present(path: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
-    if !path_exists_or_symlink(path) {
-        return Ok(());
+    if remove_file_if_present(path)? {
+        writeln!(ctx.stdout, "Removed binary {}", path.display())?;
     }
-    writeln!(ctx.stdout, "Removing binary {}", path.display())?;
-    std::fs::remove_file(path).with_context(|| format!("remove binary {}", path.display()))
+    Ok(())
 }
 
 fn remove_asset_dirs(kylver_data_dir: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
@@ -649,6 +661,7 @@ fn remove_asset_dirs(kylver_data_dir: &Path, ctx: &mut TaskContext<'_>) -> Resul
 struct PostChangeBatch<'a> {
     components: &'a [Component],
     bin_dir: &'a Path,
+    systemd_user_dir: &'a Path,
     needs_daemon_reload: bool,
     is_uninstall: bool,
 }
@@ -740,19 +753,67 @@ fn report_broker_next_login(batch: &PostChangeBatch<'_>, ctx: &mut TaskContext<'
         ctx.stdout,
         "Note: broker change takes effect on next login (kylver pins peer authentication to its sibling kylver-broker path and inode at startup); the live broker was left running."
     )?;
-    let sys_kylver = ctx.env_paths.system_prefix().join("bin/kylver");
-    let sys_broker = ctx.env_paths.system_prefix().join("bin/kylver-broker");
-    let has_local_compositor = batch.components.contains(&Component::Compositor)
-        || path_exists_or_symlink(&batch.bin_dir.join("kylver"));
-    if path_exists_or_symlink(&sys_kylver) && !has_local_compositor {
+    let local_kylver = batch.bin_dir.join("kylver");
+    let sys_prefixes = ctx.env_paths.system_prefixes();
+    let active_exec = active_kylver_service_exec_target(batch.systemd_user_dir, &sys_prefixes);
+    let matches_local_compositor = batch.components.contains(&Component::Compositor)
+        || active_exec.as_deref() == Some(local_kylver.as_path());
+    if let Some(sys_prefix) = sys_prefixes
+        .iter()
+        .find(|prefix| path_exists_or_symlink(&prefix.join("bin/kylver")))
+        && !matches_local_compositor
+    {
+        let sys_kylver = sys_prefix.join("bin/kylver");
+        let sys_broker = sys_prefix.join("bin/kylver-broker");
+        let active_note = active_exec.as_ref().map_or_else(
+            || "no local kylver.service override found".to_owned(),
+            |exec| format!("active kylver.service ExecStart targets {}", exec.display()),
+        );
         writeln!(
             ctx.stderr,
-            "warning: {} pins broker authentication to {}; to run a local kylver-broker override, also install the compositor override (`--only compositor,broker`) and log in again.",
+            "warning: {} pins broker authentication to {} ({active_note}); to run a local kylver-broker override, also install the compositor override (`--only compositor,broker`) and log in again.",
             sys_kylver.display(),
             sys_broker.display(),
         )?;
     }
     Ok(())
+}
+
+fn active_kylver_service_exec_target(
+    systemd_user_dir: &Path,
+    system_prefixes: &[&Path],
+) -> Option<PathBuf> {
+    let mut candidates = vec![systemd_user_dir.join("kylver.service")];
+    for prefix in system_prefixes {
+        candidates.push(prefix.join("lib/systemd/user/kylver.service"));
+    }
+    for unit_path in candidates {
+        let Ok(content) = std::fs::read_to_string(&unit_path) else {
+            continue;
+        };
+        if let Some(exec) = parse_exec_start_binary(&content) {
+            return Some(exec);
+        }
+    }
+    None
+}
+
+fn parse_exec_start_binary(unit_content: &str) -> Option<PathBuf> {
+    let mut exec_line = None;
+    for line in unit_content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ExecStart=") {
+            let value = rest.trim();
+            exec_line = if value.is_empty() { None } else { Some(value) };
+        }
+    }
+    let raw = exec_line?.trim_start_matches(['-', '@', ':', '+', '!']);
+    let first_token = raw.split_whitespace().next()?;
+    let unquoted = first_token
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(first_token);
+    (!unquoted.is_empty()).then(|| PathBuf::from(unquoted))
 }
 
 fn reload_assets(ctx: &mut TaskContext<'_>) -> Result<()> {
@@ -837,7 +898,7 @@ fn trigger_control(args: &[&str], ctx: &mut TaskContext<'_>) -> Result<()> {
 }
 
 pub fn render_status(paths: &StatusPaths<'_>, out: &mut dyn Write) -> Result<()> {
-    writeln!(out, "{:<12} {:<46} System", "Component", "Local Override")?;
+    writeln!(out, "{:<16} {:<46} System", "Component", "Local Override")?;
     for component in Component::ALL {
         render_component_status(*component, paths, out)?;
     }
@@ -854,7 +915,7 @@ fn render_component_status(
         let sys_bin_dir = paths.system_prefix.join("bin");
         writeln!(
             out,
-            "{:<12} {:<46} {}",
+            "{:<16} {:<46} {}",
             component.as_str(),
             format_path_presence(&paths.bin_dir.join(bin)),
             format_path_presence(&sys_bin_dir.join(bin))
@@ -884,7 +945,7 @@ fn render_unit_status(
     } else {
         "unmanaged"
     };
-    writeln!(out, "  {:<10} {} ({managed})", "unit", unit_path.display())?;
+    writeln!(out, "  {:<14} {} ({managed})", "unit", unit_path.display())?;
     Ok(())
 }
 

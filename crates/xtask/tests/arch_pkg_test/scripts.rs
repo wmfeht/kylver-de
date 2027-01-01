@@ -376,10 +376,21 @@ pub(super) fn assert_builder_image(root: &Path) {
             "Dockerfile.arch-builder missing `{required}`"
         );
     }
-    for dep in xtask::arch::ARCH_DEPENDS {
+    let pacman_pkgs = extract_pacman_install_tokens(&dockerfile);
+    for dep in xtask::arch::ARCH_DEPENDS
+        .iter()
+        .chain(xtask::arch::ARCH_MAKEDEPENDS.iter())
+    {
+        if *dep == "rust" || *dep == "cargo" {
+            assert!(
+                dockerfile.contains("rust_pkgs=(rust)"),
+                "Dockerfile.arch-builder missing default `rust` package providing `{dep}`"
+            );
+            continue;
+        }
         assert!(
-            dockerfile.contains(dep),
-            "Dockerfile.arch-builder missing runtime dependency `{dep}` from ARCH_DEPENDS"
+            pacman_pkgs.contains(dep),
+            "Dockerfile.arch-builder pacman -Syu list missing exact dependency token `{dep}`: {pacman_pkgs:?}"
         );
     }
     assert!(
@@ -453,14 +464,14 @@ pub(super) fn assert_launcher(root: &Path) {
     let launcher = root.join("packaging/arch/qemu/launch-arch-vm.py");
     assert!(launcher.is_file(), "missing {}", launcher.display());
     let launcher_src = fs::read_to_string(&launcher).expect("read launch-arch-vm.py");
+    let makepkg_deps = extract_native_makepkg_deps(&launcher_src);
     for dep in xtask::arch::ARCH_DEPENDS
         .iter()
         .chain(xtask::arch::ARCH_MAKEDEPENDS.iter())
     {
-        let quoted = format!("\"{dep}\"");
         assert!(
-            launcher_src.contains(&quoted),
-            "launch-arch-vm.py NATIVE_MAKEPKG_DEPS missing `{dep}`"
+            makepkg_deps.contains(dep),
+            "launch-arch-vm.py NATIVE_MAKEPKG_DEPS missing exact token `{dep}`: {makepkg_deps:?}"
         );
     }
     #[cfg(unix)]
@@ -494,4 +505,50 @@ pub(super) fn assert_launcher(root: &Path) {
             String::from_utf8_lossy(&py_test.stderr)
         );
     }
+}
+
+fn extract_pacman_install_tokens(dockerfile: &str) -> std::collections::BTreeSet<&str> {
+    let mut tokens = std::collections::BTreeSet::new();
+    let Some(start) = dockerfile.find("pacman -Syu --noconfirm --needed") else {
+        panic!("Dockerfile.arch-builder missing `pacman -Syu --noconfirm --needed`");
+    };
+    let tail = &dockerfile[start + "pacman -Syu --noconfirm --needed".len()..];
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("&&") || trimmed.starts_with(';') || trimmed.is_empty() {
+            break;
+        }
+        let cleaned = trimmed.trim_end_matches('\\').trim();
+        if cleaned.is_empty() || cleaned.starts_with('#') {
+            continue;
+        }
+        for tok in cleaned.split_whitespace() {
+            if !tok.starts_with('"') {
+                tokens.insert(tok);
+            }
+        }
+        if !trimmed.ends_with('\\') {
+            break;
+        }
+    }
+    tokens
+}
+
+fn extract_native_makepkg_deps(launcher_src: &str) -> std::collections::BTreeSet<&str> {
+    let mut deps = std::collections::BTreeSet::new();
+    let Some(start) = launcher_src.find("NATIVE_MAKEPKG_DEPS = (") else {
+        panic!("launch-arch-vm.py missing `NATIVE_MAKEPKG_DEPS = (`");
+    };
+    let body = &launcher_src[start + "NATIVE_MAKEPKG_DEPS = (".len()..];
+    let Some(end) = body.find("\n)") else {
+        panic!("unterminated NATIVE_MAKEPKG_DEPS tuple in launch-arch-vm.py");
+    };
+    for line in body[..end].lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        let trimmed = code.trim_end_matches(',').trim();
+        if let Some(pkg) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            deps.insert(pkg);
+        }
+    }
+    deps
 }

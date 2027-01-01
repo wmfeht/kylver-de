@@ -159,6 +159,7 @@ fn build_piped_command(spec: &ProcessRunSpec) -> Command {
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
 
     if let Some(cwd) = &spec.cwd
         && !cwd.trim().is_empty()

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::backup::BackupStore;
+use super::backup::{BackupStore, MAX_CONFIG_BYTES, read_bounded_string};
 use super::render::has_sddm_autologin_section;
 use super::{LoginManagerEnv, ManagerArg, SystemProbe, TargetArg};
 
@@ -153,7 +153,8 @@ pub(crate) fn detect_target(
     }
 
     let os_release =
-        fs::read_to_string(join_root(&env.root, "/etc/os-release")).unwrap_or_default();
+        read_bounded_string(&join_root(&env.root, "/etc/os-release"), MAX_CONFIG_BYTES)
+            .unwrap_or_default();
     let id = read_os_release_field(&os_release, "ID");
     let id_like = read_os_release_field(&os_release, "ID_LIKE");
     let arch_compatible = id.as_deref() == Some("omarchy")
@@ -221,6 +222,7 @@ fn detect_omarchy_reason(
 pub(crate) fn detect_enabled_dm(env: &LoginManagerEnv, probe: &dyn SystemProbe) -> Option<String> {
     let dm_link = join_root(&env.root, "/etc/systemd/system/display-manager.service");
     if let Ok(target) = fs::read_link(&dm_link)
+        && target != Path::new("/dev/null")
         && let Some(name) = target.file_name().and_then(|n| n.to_str())
     {
         return Some(name.strip_suffix(".service").unwrap_or(name).to_owned());
@@ -230,10 +232,16 @@ pub(crate) fn detect_enabled_dm(env: &LoginManagerEnv, probe: &dyn SystemProbe) 
     let wants_dirs = collect_wants_dirs(&systemd_dir);
     for dm in KNOWN_DMS {
         let unit = format!("{dm}.service");
-        if wants_dirs
-            .iter()
-            .any(|dir| fs::symlink_metadata(dir.join(&unit)).is_ok())
-        {
+        if wants_dirs.iter().any(|dir| {
+            let link = dir.join(&unit);
+            let Ok(meta) = fs::symlink_metadata(&link) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() {
+                return fs::read_link(&link).is_ok_and(|target| target != Path::new("/dev/null"));
+            }
+            true
+        }) {
             return Some((*dm).to_owned());
         }
     }
@@ -312,13 +320,20 @@ pub(crate) fn find_sddm_autologin_files(
         let mut dropins = Vec::new();
         for entry in fs::read_dir(&conf_dir)? {
             let entry = entry?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if name.ends_with(".conf") && path.is_file() {
-                dropins.push((format!("{SDDM_DIR_REL}/{name}"), path));
+            if !file_type.is_file() {
+                continue;
             }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.chars().any(char::is_control) || !name.ends_with(".conf") {
+                continue;
+            }
+            dropins.push((format!("{SDDM_DIR_REL}/{name}"), entry.path()));
         }
         dropins.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel_path, abs_path) in dropins {
@@ -350,7 +365,7 @@ pub(crate) fn detect_tuigreet(env: &LoginManagerEnv, probe: &dyn SystemProbe) ->
 }
 
 fn file_has_autologin(path: &Path) -> bool {
-    fs::read_to_string(path)
+    read_bounded_string(path, MAX_CONFIG_BYTES)
         .ok()
         .is_some_and(|content| has_sddm_autologin_section(&content))
 }
