@@ -788,3 +788,76 @@ fn chrome_hover_client_area_preserves_toolbar_state_and_default_active_tab_focus
     assert!(snap.spec.tabs[0].active);
     assert!(snap.spec.tabs[0].focused);
 }
+
+#[test]
+fn overlay_parse_errors_survive_poll_tick_and_override_stale_semantic_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("parse-err-ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.parse\"\nname = \"Parse\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        "local M = {}\nfunction M.render_bar(_ctx)\n  return ui.text(\"ok\")\nend\nreturn M\n",
+    )
+    .expect("write init.luau");
+
+    let overlay_path = ext_dir.join("preview.json");
+    std::fs::write(&overlay_path, "{broken").expect("write malformed overlay");
+
+    let cli = CliConfig {
+        plugin_path: ext_dir.clone(),
+        embedded_fonts: true,
+        ..CliConfig::default()
+    };
+    let mut app = PreviewApp::from_cli(&cli).expect("init app with malformed auto overlay");
+    let startup_diag = app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("startup overlay parse error expected");
+    assert_eq!(startup_diag.kind, "Overlay error");
+
+    let _ = app.poll_tick(0.05);
+    let _ = app.poll_tick(0.10);
+    assert_eq!(app.ui.diagnostic.as_ref(), Some(&startup_diag));
+
+    std::fs::write(&overlay_path, "{}").expect("fix overlay");
+    app.reload_all();
+    let _ = app.poll_tick(0.15);
+    assert!(app.ui.diagnostic.is_none());
+
+    std::fs::write(
+        &overlay_path,
+        r#"{ "theme": { "preset": "does-not-exist" } }"#,
+    )
+    .expect("write semantic overlay error");
+    let mut semantic_app = PreviewApp::from_cli(&cli).expect("init app with semantic error");
+    let semantic_diag = semantic_app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("semantic overlay error expected");
+    assert!(semantic_diag.message.contains("does-not-exist"));
+
+    std::fs::write(&overlay_path, "{broken").expect("break overlay syntax");
+    semantic_app.reload_all();
+    let reload_diag = semantic_app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("reload parse error expected");
+    assert_eq!(reload_diag.kind, "Overlay error");
+    assert!(reload_diag.stale);
+    assert!(!reload_diag.message.contains("does-not-exist"));
+
+    let _ = semantic_app.poll_tick(0.05);
+    assert_eq!(semantic_app.ui.diagnostic.as_ref(), Some(&reload_diag));
+
+    std::fs::write(&overlay_path, "{}").expect("fix overlay again");
+    semantic_app.reload_all();
+    assert!(semantic_app.ui.diagnostic.is_none());
+}

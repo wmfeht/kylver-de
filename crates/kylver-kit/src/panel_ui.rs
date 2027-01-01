@@ -1248,7 +1248,7 @@ mod tests {
         assert!(ratio.is_finite() && ratio >= 1.0);
     }
 
-    fn neon_chrome() -> ShellDecorationChrome {
+    fn glow_chrome() -> ShellDecorationChrome {
         use crate::look::{ShellBorderPaint, ShellBorderSpec, ShellShadowSpec};
 
         ShellDecorationChrome {
@@ -1297,7 +1297,7 @@ mod tests {
         use kylver_tokens::SemanticTokens;
         use rune::render::{KIND_INSET, KIND_SHADOW};
 
-        let chrome = neon_chrome();
+        let chrome = glow_chrome();
 
         fn card_view(look: &KylverLook, _cx: &mut Cx<KylverLook>) -> El {
             col().w_full().h_full().center().child(panel_card_frame(

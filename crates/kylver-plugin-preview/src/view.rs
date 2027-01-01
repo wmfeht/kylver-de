@@ -545,12 +545,13 @@ fn truncate_diagnostic_text(raw: &str, max_lines: usize, max_chars: usize) -> St
     let line_truncated = raw.lines().count() > max_lines;
     let joined = lines.join("\n");
     lines.clear();
-    let mut out = if joined.chars().count() > max_chars {
+    let char_truncated = joined.chars().count() > max_chars;
+    let mut out = if char_truncated {
         joined.chars().take(max_chars).collect::<String>()
     } else {
         joined
     };
-    if line_truncated || raw.chars().count() > out.chars().count() {
+    if line_truncated || char_truncated {
         out.push('…');
     }
     out
@@ -988,6 +989,18 @@ mod tests {
         assert_eq!(
             truncated_detail.lines().count(),
             DIAGNOSTICS_MAX_DETAIL_LINES
+        );
+    }
+
+    #[test]
+    fn diagnostics_text_does_not_truncate_trailing_newlines() {
+        assert_eq!(
+            truncate_diagnostic_text("single line\n", 2, DIAGNOSTICS_MAX_MESSAGE_CHARS),
+            "single line"
+        );
+        assert_eq!(
+            truncate_diagnostic_text("first\r\nsecond\r\n", 2, DIAGNOSTICS_MAX_MESSAGE_CHARS),
+            "first\nsecond"
         );
     }
 }

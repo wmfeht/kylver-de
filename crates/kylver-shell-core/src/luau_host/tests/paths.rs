@@ -205,13 +205,20 @@ fn offline_io_sandbox_rejects_fs_and_network_stats() {
         bridge.fs_exists("ext", &path_str),
         Err(HostError::Unsupported(_))
     ));
-    assert!(matches!(
-        bridge.service_call(
-            "ext",
-            kylver_luau::ServiceDomain::Network,
-            "stats",
-            serde_json::json!({ "iface": "lo" }),
-        ),
-        Err(HostError::Unsupported(_))
-    ));
+    for (method, params) in [
+        ("stats", serde_json::json!({ "iface": "lo" })),
+        ("scan", serde_json::json!({})),
+        ("set_radio", serde_json::json!({ "enabled": false })),
+        ("connect", serde_json::json!({ "ssid": "TestNet" })),
+        ("disconnect", serde_json::json!({ "iface": "wlan0" })),
+        ("forget", serde_json::json!({ "ssid": "TestNet" })),
+    ] {
+        assert!(
+            matches!(
+                bridge.service_call("ext", kylver_luau::ServiceDomain::Network, method, params),
+                Err(HostError::Unsupported(_))
+            ),
+            "expected Unsupported for network.{method} in offline sandbox"
+        );
+    }
 }

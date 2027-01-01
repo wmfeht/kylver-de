@@ -351,7 +351,7 @@ fn transparency_honors_disabled_and_low_medium_high_opacity_without_high_floors(
     assert!((raised_look.transparency.overlay_opacity - 0.35).abs() < 1e-4);
 }
 
-fn neon_chrome() -> ShellDecorationChrome {
+fn glow_chrome() -> ShellDecorationChrome {
     ShellDecorationChrome {
         pack_id: "window_styles".to_owned(),
         corner_radius: Some(10.0),
@@ -410,7 +410,7 @@ fn assert_bar_bleed(look: &KylverLook, docked: f32, floating: f32) {
 
 #[test]
 fn shell_decoration_chrome_gating_separates_docked_bar_floating_bar_and_panels() {
-    let chrome = neon_chrome();
+    let chrome = glow_chrome();
     assert_eq!(chrome.max_bleed_px(), 46.0);
     assert!(chrome.has_visible_effects());
 

@@ -72,6 +72,7 @@ pub struct ExtensionPreviewHost {
     pending_panel_delay_frames: u8,
     last_diagnostic: Option<DiagnosticReport>,
     overlay_diagnostic: Option<DiagnosticReport>,
+    overlay_parse_diagnostic: Option<DiagnosticReport>,
     load_diagnostic: Option<DiagnosticReport>,
     last_seen_revision: u64,
     overlay: Option<PreviewOverlay>,
@@ -187,6 +188,7 @@ impl ExtensionPreviewHost {
             pending_panel_delay_frames: 0,
             last_diagnostic: initial_overlay_diag.clone(),
             overlay_diagnostic: initial_overlay_diag,
+            overlay_parse_diagnostic: None,
             load_diagnostic: None,
             last_seen_revision,
             overlay,
@@ -198,6 +200,11 @@ impl ExtensionPreviewHost {
 
     pub fn set_overlay(&mut self, overlay: Option<PreviewOverlay>) {
         self.overlay = overlay;
+    }
+
+    pub fn set_overlay_parse_diagnostic(&mut self, diagnostic: Option<DiagnosticReport>) {
+        self.overlay_parse_diagnostic = diagnostic;
+        self.last_diagnostic = self.effective_diagnostic();
     }
 
     pub fn apply_fixture_and_overlay(
@@ -356,7 +363,7 @@ impl ExtensionPreviewHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let notified = mgr.deliver_event(topic, payload);
         drop(mgr);
-        self.last_diagnostic = self.read_runtime_diagnostic();
+        self.last_diagnostic = self.effective_diagnostic();
         notified
     }
 
@@ -426,6 +433,7 @@ impl ExtensionPreviewHost {
         self.load_diagnostic
             .clone()
             .or_else(|| self.read_runtime_diagnostic())
+            .or_else(|| self.overlay_parse_diagnostic.clone())
             .or_else(|| self.overlay_diagnostic.clone())
     }
 

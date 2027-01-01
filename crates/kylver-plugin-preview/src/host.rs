@@ -121,9 +121,10 @@ impl PreviewApp {
                     canvas_size,
                     overlay,
                 );
-                if initial_diag.is_none() {
-                    initial_diag = ext_host.diagnostic().cloned();
+                if let Some(ref parse_diag) = initial_diag {
+                    ext_host.set_overlay_parse_diagnostic(Some(parse_diag.clone()));
                 }
+                initial_diag = ext_host.diagnostic().cloned();
                 if cli.open_modal {
                     ui.modal_open = true;
                     ui.panel_open = false;
@@ -274,6 +275,7 @@ impl PreviewApp {
 
         let (plugin_diag, status) = match &mut self.backend {
             PreviewBackend::Extension(ext) => {
+                ext.set_overlay_parse_diagnostic(overlay_err.clone());
                 if let Some(ov) = updated_overlay {
                     ext.set_overlay(ov);
                     let _ = ext.apply_fixture_and_overlay(self.ui.fixture, &self.ui);

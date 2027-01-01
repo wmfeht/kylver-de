@@ -157,6 +157,10 @@ fn sync_extra_dir_watches(
     *watched_extra_dirs = desired;
 }
 
+fn canonicalize_or_raw(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 fn collect_tracked_files(
     plugin_dir: &Path,
     extra_files: impl IntoIterator<Item = PathBuf>,
@@ -169,8 +173,9 @@ fn collect_tracked_files(
         plugin_dir.join("preview.toml"),
     ];
     for extra in extra_files {
-        if !files.contains(&extra) {
-            files.push(extra);
+        let normalized = canonicalize_or_raw(extra);
+        if !files.contains(&normalized) {
+            files.push(normalized);
         }
     }
     files
@@ -200,4 +205,27 @@ fn is_plugin_source(path: &Path) -> bool {
         path.extension().and_then(|s| s.to_str()),
         Some("luau" | "lua" | "toml" | "json")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_tracked_files_canonicalizes_existing_extra_and_keeps_missing_raw() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let plugin_dir = tmp.path().join("plugin");
+        let sub_dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir sub");
+        let real_extra = tmp.path().join("data.json");
+        std::fs::write(&real_extra, "{}").expect("write extra");
+        let non_canonical = sub_dir.join("..").join("data.json");
+        let missing = tmp.path().join("does-not-exist.json");
+
+        let tracked = collect_tracked_files(&plugin_dir, vec![non_canonical, missing.clone()]);
+        let expected = std::fs::canonicalize(&real_extra).expect("canonical extra");
+        assert!(tracked.contains(&expected));
+        assert!(tracked.contains(&missing));
+    }
 }

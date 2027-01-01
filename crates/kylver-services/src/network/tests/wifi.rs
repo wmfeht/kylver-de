@@ -384,3 +384,28 @@ async fn connection_forget_uuid_rejects_invalid_uuid_before_spawning_nmcli() {
         );
     }
 }
+
+#[tokio::test]
+async fn offline_forget_methods_fail_without_invoking_nmcli() {
+    let svc = NetworkService::offline();
+    assert!(matches!(
+        svc.wifi_forget("   ").await,
+        Err(ServiceError::InvalidArgs(_))
+    ));
+    let wifi_err = svc
+        .wifi_forget("Studio-5G")
+        .await
+        .expect_err("offline wifi_forget must fail");
+    assert!(
+        matches!(wifi_err, ServiceError::Dbus(ref msg) if msg.contains("not connected")),
+        "unexpected error for wifi_forget: {wifi_err}"
+    );
+    let uuid_err = svc
+        .connection_forget_uuid("550e8400-e29b-41d4-a716-446655440000")
+        .await
+        .expect_err("offline connection_forget_uuid must fail");
+    assert!(
+        matches!(uuid_err, ServiceError::Dbus(ref msg) if msg.contains("not connected")),
+        "unexpected error for connection_forget_uuid: {uuid_err}"
+    );
+}

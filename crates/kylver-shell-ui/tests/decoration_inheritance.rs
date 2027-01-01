@@ -360,7 +360,7 @@ fn check_floating_neon(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &Shel
 }
 
 fn check_floating_minimal(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDispatcher) {
-    // 6. Live switch to `kylver.minimal` updates the mounted bar without restart:
+    // 6. Live switch to `flat` updates the mounted bar without restart:
     //    bleed drops to 0, geometry shrinks to exact pill rect (10, 8, 1900, 30), shadows vanish,
     //    input_region returns to None, and border drops to crisp 1px hairline.
     let snap_min = apply_pack_and_flags(hub, "flat", true, true);
@@ -412,7 +412,7 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
     let (_, inner_off) = count_shadow_instances(panel.cpu_runtime().instances());
     assert_eq!(inner_off, 0, "default Start Menu has no inner rim glow");
 
-    // 2. Enable #92 with `kylver.neon`: Start Menu inherits 2.5px neon border + outer & inner glow.
+    // 2. Enable #92 with `glow`: Start Menu inherits 2.5px glow border + outer & inner glow.
     let snap_neon = apply_pack_and_flags(&hub, "glow", false, true);
     let ctx_neon = context(START_MENU_ID, snap_neon, (1280.0, 900.0));
     panel.on_context(&ctx_neon);
@@ -440,7 +440,7 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
         "Start Menu must inherit neon 2.5px border width"
     );
 
-    // 3. Live switch to `kylver.minimal`: shadows and glows vanish, border drops to 1px hairline.
+    // 3. Live switch to `flat`: shadows and glows vanish, border drops to 1px hairline.
     let snap_min = apply_pack_and_flags(&hub, "flat", false, true);
     let ctx_min = context(START_MENU_ID, snap_min, (1280.0, 900.0));
     panel.on_context(&ctx_min);
@@ -637,7 +637,7 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
         0
     );
 
-    // Enable #92 with `kylver.neon`: toast inherits shadows + outer/inner glows, while input
+    // Enable #92 with `glow`: toast inherits shadows + outer/inner glows, while input
     // region stays strictly scoped to the toast card rect (not the shadow bleed).
     let snap_neon = apply_pack_and_flags(&hub, "glow", false, true);
     driver.on_context(&context(
@@ -659,7 +659,7 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
     assert_eq!(toast_input.len(), 1);
     assert!(toast_input[0].width >= 300.0 && toast_input[0].width <= 440.0);
 
-    // Live switch to `kylver.minimal`: shadows and glows clear cleanly.
+    // Live switch to `flat`: shadows and glows clear cleanly.
     let snap_min = apply_pack_and_flags(&hub, "flat", false, true);
     driver.on_context(&context(
         NOTIFICATION_TOAST_SURFACE_ID,
