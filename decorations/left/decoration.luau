@@ -1,19 +1,23 @@
 --!strict
 -- SPDX-License-Identifier: MIT
 
+-- The 12 px discs are centered in square targets. Touching targets keep the gaps clickable.
+local height = 28
+local pitch = 20
+
 return {
 	base = {
 		titlebar = {
 			enabled = true,
-			height = 38,
-			padding_x = 10,
+			height = height,
+			padding_x = (height - pitch) / 2,
 			title_align = "center",
 			button_side = "left",
 			buttons = { "close", "minimize", "maximize" },
 			button_style = "dots",
-			button_size = 24,
-			button_gap = 6,
-			background = "bar",
+			button_size = pitch,
+			button_gap = 0,
+			background = "surface.elevated",
 			divider = "subtle",
 			show_icon = false,
 			show_focus_dot = false,
@@ -39,7 +43,13 @@ return {
 	},
 	rules = {
 		{
-			when = { focused = false },
+			when = { focused = false, is_light = false },
+			titlebar = {
+				background = { token = "surface.elevated", lighten = -0.045 },
+			},
+		},
+		{
+			when = { focused = false, is_light = true },
 			titlebar = {
 				background = "raised",
 			},
