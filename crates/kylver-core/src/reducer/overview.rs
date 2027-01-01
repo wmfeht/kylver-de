@@ -176,11 +176,11 @@ pub(super) fn restore_overview_saved_decorations(state: &mut CompositorState) {
             .and_modify(|win| win.desired_pose = saved_pose);
     }
     let saved_decos = std::mem::take(&mut state.overview_saved_decorations);
-    for (id, decorations) in saved_decos {
+    for (id, chrome) in saved_decos {
         state
             .windows
             .entry(id)
-            .and_modify(|win| win.desired_pose.decorations = decorations);
+            .and_modify(|win| win.desired_pose.chrome = chrome);
     }
 }
 

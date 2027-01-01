@@ -894,8 +894,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 .get(&item.id)
                 .and_then(|(spec, pending)| {
                     pending.as_ref().map(|draw| {
-                        resolve_window_ssd_metrics(self.ssd_metrics, draw)
-                            .insets(spec.style, spec.state)
+                        resolve_window_ssd_metrics(self.ssd_metrics, spec, draw)
+                            .insets(spec.chrome_mode, spec.state)
                     })
                 })
                 .unwrap_or(SsdInsets::ZERO);
@@ -1027,11 +1027,36 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     }
 }
 
-pub(super) fn resolve_window_ssd_metrics(base: SsdMetrics, pending: &PendingSsdDraw) -> SsdMetrics {
+pub(super) fn resolve_window_ssd_metrics(
+    base: SsdMetrics,
+    spec: &SsdWindowSpec,
+    pending: &PendingSsdDraw,
+) -> SsdMetrics {
+    let resolved = metrics_with_chrome(base, &spec.chrome);
     if pending.draw_border {
-        base
+        resolved
     } else {
-        base.without_border()
+        resolved.without_border()
+    }
+}
+
+fn metrics_with_chrome(base: SsdMetrics, chrome: &kylver_core::ChromeSpec) -> SsdMetrics {
+    let tb = &chrome.titlebar;
+    let ts = &chrome.tab_strip;
+    let titlebar_height = if tb.enabled {
+        tb.height.unwrap_or(base.titlebar_height).clamp(24.0, 64.0)
+    } else {
+        0.0
+    };
+    let tab_strip_height = if ts.enabled {
+        ts.height.unwrap_or(base.tab_strip_height).clamp(24.0, 64.0)
+    } else {
+        0.0
+    };
+    SsdMetrics {
+        titlebar_height,
+        tab_strip_height,
+        ..base
     }
 }
 
@@ -1042,26 +1067,26 @@ pub(super) fn resolve_window_ssd_geometry(
     has_deco_plan: bool,
 ) -> (SsdInsets, [f32; 4], SsdInsets) {
     let (spec, pending) = entry;
-    let metrics = pending.map_or(base_metrics, |draw| {
-        resolve_window_ssd_metrics(base_metrics, draw)
-    });
+    let metrics = pending.map_or_else(
+        || metrics_with_chrome(base_metrics, &spec.chrome),
+        |draw| resolve_window_ssd_metrics(base_metrics, spec, draw),
+    );
     let insets = if pending.is_some() {
-        metrics.insets(spec.style, spec.state)
+        metrics.insets(spec.chrome_mode, spec.state)
     } else {
         SsdInsets::ZERO
     };
     let chrome_insets = if pending.is_some() && !is_fullscreen {
-        metrics.chrome_insets(spec.style)
+        metrics.chrome_insets(spec.chrome_mode)
     } else {
         SsdInsets::ZERO
     };
-    let deco_owns_tiling_radius = spec.style == kylver_core::DecorationStyle::TilingBorder
-        && has_deco_plan
-        && pending.is_none();
-    let radius = if is_fullscreen || deco_owns_tiling_radius {
+    let deco_owns_radius =
+        spec.chrome_mode == kylver_core::ChromeMode::None && has_deco_plan && pending.is_none();
+    let radius = if is_fullscreen || deco_owns_radius {
         0.0
     } else {
-        metrics.content_radius(spec.style, spec.state)
+        metrics.content_radius(spec.chrome_mode, spec.state)
     };
     (insets, [radius; 4], chrome_insets)
 }

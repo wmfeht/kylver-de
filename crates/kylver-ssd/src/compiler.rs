@@ -2,10 +2,6 @@
 
 use std::f32::consts::TAU;
 
-use kylver_core::{
-    BorderPlacement, GlowPlacement, GradientKind, MAX_DECORATION_GRADIENT_STOPS,
-    PLASMA_EFFECT_MARK_BASE,
-};
 use rune::Color;
 use rune::render::{
     Instance, KIND_DASHED, KIND_EFFECT, KIND_GRADIENT, KIND_INSET, KIND_RECT, KIND_SHADOW, NO_CLIP,
@@ -13,8 +9,9 @@ use rune::render::{
 };
 
 use crate::resolve::{
-    BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
-    ResolvedShadowLayer,
+    BleedInsets, BorderPlacement, GlowPlacement, GradientKind, MAX_DECORATION_GRADIENT_STOPS,
+    PLASMA_EFFECT_MARK_BASE, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration,
+    ResolvedGlowLayer, ResolvedShadowLayer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -533,7 +530,7 @@ struct BorderRing<'a> {
 }
 
 impl BorderRing<'_> {
-    fn dashed(&self, dash: kylver_core::BorderDashSpec, time: f32) -> Instance {
+    fn dashed(&self, dash: crate::resolve::BorderDashSpec, time: f32) -> Instance {
         let border = self.border;
         let (top_c, bot_c) = match &border.paint {
             ResolvedBorderPaint::Solid(c) => {

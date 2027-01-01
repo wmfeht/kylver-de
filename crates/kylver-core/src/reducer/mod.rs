@@ -21,7 +21,7 @@ mod workspace_move;
 
 use crate::action::Action;
 use crate::effect::Effect;
-use crate::geometry::{DecorationStyle, Rect, Size, WindowId};
+use crate::geometry::{ChromeMode, Rect, Size, WindowId};
 use crate::layout_contract::LayoutEvent;
 use crate::overview::OverviewItemId;
 use crate::state::{ActiveGrab, CompositorState, StashSuspendState, WindowState};
@@ -738,7 +738,7 @@ fn emit_configure_for_window(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DesiredConfigure {
     size: Size,
-    decoration: DecorationStyle,
+    chrome: ChromeMode,
     activated: bool,
     tiled: bool,
     fullscreen: bool,
@@ -757,7 +757,7 @@ impl DesiredConfigure {
     fn placement(win: &WindowState, floating_layout: bool, size: Size) -> Self {
         Self {
             size,
-            decoration: win.desired_pose.decorations,
+            chrome: win.desired_pose.chrome_mode(),
             activated: win.activated,
             tiled: !win.floating && !win.fullscreen && !floating_layout,
             fullscreen: win.fullscreen,
@@ -773,22 +773,22 @@ impl CompositorState {
         let floating_layout = self.is_workspace_key_floating_layout(win.workspace_key());
         let size = self.placement_frame_size(win, floating_layout);
         let mut next = DesiredConfigure::placement(win, floating_layout, size);
-        next.decoration = self.placement_decoration(win, &next);
+        next.chrome = self.placement_chrome(win, &next);
         let win = self.windows.get_mut(&id)?;
         let chrome = self.window_decorations.entry(id).or_default();
         apply_window_configure(win, &mut chrome.configured, next);
         Some(win)
     }
 
-    fn placement_decoration(&self, win: &WindowState, next: &DesiredConfigure) -> DecorationStyle {
+    fn placement_chrome(&self, win: &WindowState, next: &DesiredConfigure) -> ChromeMode {
         if next.fullscreen {
-            return DecorationStyle::None;
+            return ChromeMode::None;
         }
         if !next.tiled {
-            return self.floating_decoration_style_for_key(win.workspace_key());
+            return self.floating_chrome_mode_for_key(win.workspace_key());
         }
         if next.maximized {
-            return DecorationStyle::TilingBorder;
+            return ChromeMode::None;
         }
         // Use the same slot as placement_frame_size, even under a fullscreen overlay or
         // drag preview. Before the first layout, prefer the desktop pose over a thumbnail.
@@ -798,7 +798,7 @@ impl CompositorState {
             .unwrap_or_else(|| {
                 self.pre_overview_pose(win.id)
                     .unwrap_or(&win.desired_pose)
-                    .decorations
+                    .chrome_mode()
             })
     }
 
@@ -825,12 +825,12 @@ impl CompositorState {
 
 fn apply_window_configure(
     win: &mut WindowState,
-    decoration: &mut DecorationStyle,
+    configured_chrome: &mut ChromeMode,
     next: DesiredConfigure,
 ) -> bool {
     let current = DesiredConfigure {
         size: win.configured_size,
-        decoration: *decoration,
+        chrome: *configured_chrome,
         activated: win.activated,
         tiled: win.configured_tiled,
         fullscreen: win.configured_fullscreen,
@@ -841,7 +841,7 @@ fn apply_window_configure(
         return false;
     }
     win.configured_size = next.size;
-    *decoration = next.decoration;
+    *configured_chrome = next.chrome;
     win.activated = next.activated;
     win.configured_tiled = next.tiled;
     win.configured_fullscreen = next.fullscreen;

@@ -7,7 +7,6 @@ use rune::{Cursor, El, Tx, row, text};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, mix_srgb, option_row, small_medium_font,
 };
-use crate::host::format_theme_display_name;
 use crate::state::{SettingRowLink, SettingsState};
 
 pub(super) struct LinkTarget {
@@ -92,16 +91,6 @@ fn open_target(
     }
 }
 
-pub(super) fn active_decoration_pack_name(state: &SettingsState) -> String {
-    let active_id = state.theme_snapshot.tokens.decoration.as_str();
-    state
-        .decorations
-        .iter()
-        .find(|d| d.id == active_id)
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| format_theme_display_name(active_id))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BarShadowGlowSummary {
     pub source: String,
@@ -132,11 +121,10 @@ fn decoration_layer_active(layers: &[kylver_kit::ShellShadowSpec]) -> bool {
 }
 
 fn decoration_bar_summary(state: &SettingsState) -> BarShadowGlowSummary {
-    let pack = active_decoration_pack_name(state);
     let source = if bar_inherits_shell_decorations(state) {
-        format!("Inherited from {pack} \u{00B7} Floating")
+        "Inherited from Window styles \u{00B7} Floating".to_owned()
     } else {
-        format!("Inherited from {pack}")
+        "Inherited from Window styles".to_owned()
     };
     let fx = &state.look.effects;
     let (shadow_on, glow_on) = match state.look.decoration.as_ref() {

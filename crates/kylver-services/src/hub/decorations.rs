@@ -8,14 +8,14 @@ use crate::{SemanticTokens, ThemeSnapshot};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellDecorationSnapshot {
     pub pack_id: String,
-    pub spec: kylver_core::DecorationSpec,
+    pub spec: kylver_core::ChromeSpec,
     pub revision: u64,
 }
 
 impl Default for ShellDecorationSnapshot {
     fn default() -> Self {
         let ctx = shell_decoration_context(false, true);
-        let spec = kylver_core::CompiledDecorationSet::builtin_default().evaluate(&ctx);
+        let spec = kylver_core::CompiledChromeSet::builtin_default().evaluate(&ctx);
         Self {
             pack_id: kylver_tokens::DEFAULT_DECORATION_ID.to_owned(),
             spec,
@@ -31,7 +31,7 @@ fn shell_decoration_context(
     kylver_core::WindowDecorationContext {
         focused,
         is_light,
-        decoration_style: kylver_core::DecorationStyle::TilingBorder,
+        chrome_mode: kylver_core::ChromeMode::None,
         app_id: "kylver-shell",
         title: "Kylver Shell",
         ..kylver_core::WindowDecorationContext::default()
@@ -41,9 +41,8 @@ fn shell_decoration_context(
 pub(super) fn evaluate_shell_decoration(
     registry: &mut kylver_luau::DecorationPluginRegistry,
     tokens: &SemanticTokens,
-    theme_revision: u64,
 ) -> ShellDecorationSnapshot {
-    use kylver_core::DecorationProvider as _;
+    use kylver_core::ChromeProvider as _;
 
     let requested_id = tokens.decoration.as_str();
     let missing =
@@ -56,7 +55,7 @@ pub(super) fn evaluate_shell_decoration(
         .window_styles
         .is_using_at_rest(kylver_tokens::WindowStyleState::Focused);
     let ctx = shell_decoration_context(tokens.is_light, focused);
-    let spec = registry.resolve(&ctx, theme_revision);
+    let spec = registry.resolve(&ctx);
     ShellDecorationSnapshot {
         pack_id: registry.active_id().to_owned(),
         spec,
@@ -78,7 +77,7 @@ pub fn resolve_shell_decoration_from_roots(
 ) -> ShellDecorationSnapshot {
     let mut registry =
         kylver_luau::DecorationPluginRegistry::discover(roots, Some(tokens.decoration.as_str()));
-    evaluate_shell_decoration(&mut registry, tokens, 1)
+    evaluate_shell_decoration(&mut registry, tokens)
 }
 
 impl ServiceHubInner {
@@ -90,7 +89,7 @@ impl ServiceHubInner {
             .decorations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evaluate_shell_decoration(&mut reg, &theme.tokens, theme.revision)
+        evaluate_shell_decoration(&mut reg, &theme.tokens)
     }
 
     pub(super) fn reload_decorations(&self) -> ShellDecorationSnapshot {
@@ -101,7 +100,7 @@ impl ServiceHubInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.rescan_and_reload();
-            evaluate_shell_decoration(&mut reg, &theme.tokens, theme.revision)
+            evaluate_shell_decoration(&mut reg, &theme.tokens)
         };
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             if decoration_content_changed(&snap.decoration, &next_dec) {

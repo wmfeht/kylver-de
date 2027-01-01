@@ -47,12 +47,7 @@ pub(crate) fn look_from_snapshot_with_transparency(
     let look =
         kylver_kit::look::KylverLook::from_tokens(tokens).with_scrollbar_hover_width(hover_width);
     if tokens.effects.bar_decoration_effects || tokens.effects.shell_inherit_decorations {
-        let chrome = decoration_bridge::resolve_shell_decoration_chrome(
-            &snapshot.decoration.pack_id,
-            &snapshot.decoration.spec,
-            tokens,
-            &look,
-        );
+        let chrome = decoration_bridge::resolve_shell_decoration_chrome(tokens, &look);
         look.with_decoration(chrome)
     } else {
         look
@@ -146,7 +141,7 @@ pub use clipboard_modal::{
     ClipboardModalEffect, ClipboardModalOverlay, ClipboardModalState, clipboard_bar_widget,
     is_clipboard_modal_id,
 };
-pub use decoration_bridge::{resolve_color_ref, resolve_shell_decoration_chrome};
+pub use decoration_bridge::resolve_shell_decoration_chrome;
 pub use emoji_picker::{
     EMOJI_PICKER_COMMANDS, EMOJI_PICKER_MODAL_ID, EmojiEntry, EmojiPickerAction, EmojiPickerEffect,
     EmojiPickerOverlay, EmojiPickerState, emoji_bar_widget, is_emoji_picker_id,

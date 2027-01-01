@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::geometry::{DecorationStyle, Rect, WindowId};
+use crate::geometry::{Rect, WindowChrome, WindowId};
 use crate::output::{OutputId, WorkspaceKey};
 use crate::state::{
     CompositorState, DRAG_ACTIVE_Z, MIN_FLOATING_VISIBLE_X, MIN_FLOATING_VISIBLE_Y, WindowState,
@@ -235,6 +235,10 @@ fn resolve_drag_target_key(
 }
 
 pub(crate) fn apply_dragged_floating_pose(state: &mut CompositorState, id: WindowId, rect: Rect) {
+    let is_floating_ws = state
+        .windows
+        .get(&id)
+        .is_some_and(|w| state.is_workspace_key_floating_layout(w.workspace_key()));
     let Some(win) = state.windows.get_mut(&id) else {
         return;
     };
@@ -246,9 +250,11 @@ pub(crate) fn apply_dragged_floating_pose(state: &mut CompositorState, id: Windo
     win.desired_pose.z_index = DRAG_ACTIVE_Z;
     win.desired_pose.hidden = false;
     win.desired_pose.tab_strip = None;
-    if win.desired_pose.decorations == DecorationStyle::None {
-        win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
-    }
+    win.desired_pose.chrome = if is_floating_ws {
+        WindowChrome::Titlebar
+    } else {
+        WindowChrome::None
+    };
 }
 
 pub(crate) fn handle_update_dragged_floating_window(

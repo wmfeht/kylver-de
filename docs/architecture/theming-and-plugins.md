@@ -26,7 +26,7 @@ All scripting runs inside a vendored `mlua` Luau VM (`sandbox.rs`) enforcing str
 | Family | Bundled Dir | Host Defs | Runtime Contract |
 | --- | --- | --- | --- |
 | **Layouts** | `layouts/` (`dwindle`, `floating`, `master`, `scroll`) | `types/kylver-layout.d.luau` | Pure layout calculation returning transform-rich `WindowPose` tables; falls back to Rust layouts on error. |
-| **Decorations** | `decorations/` (`default`, `minimal`, `neon`) | `types/kylver-decoration.d.luau` | Declarative border, gradient, glow, shadow, and titlebar style recipes consumed by `kylver-ssd`. |
+| **Decorations** | `decorations/` (`default`, `compact`, `left`) | `types/kylver-decoration.d.luau` | Pure declarative titlebar and tab-strip chrome recipes consumed by `kylver-ssd` and aligned with `hit_test.rs`. Window frame borders, shadows, glows, corner radii, overview cards, and drop-target highlights come exclusively from `kylver-tokens` (`window_styles` + `SemanticTokens`). |
 | **Workflows & Keybinds** | `workflows/` (`keybinds`) | `types/kylver-workflow.d.luau` | Registers `kylver.chord(id, default_keys)` bindings merged with declarative `~/.config/kylver/keybinds.toml` overrides and `[lockscreen]` policy, allowing GUI chord rebinding while preserving scripted workflow logic. |
 | **Shell Extensions** | `extensions/` (18 bundled) | `types/kylver-shell.d.luau` | Emit declarative `ViewNode` UI trees (bar widgets, popups, carousels, modals) rendered by `kylver-shell-ui` against `ShellSnapshot` and `HostBridge`. Includes system modals (`kylver.polkit`, `kylver.portal-picker`, `kylver.menu-dialog`) and daily-driver widgets (`audio`, `bluetooth`, `capture`, `clock`, `indicators`, `keyboard-layout`, `media`, `monitor`, `network`, `notifications`, `perf`, `power`, `stay-awake`, `tray`, `workspaces`). Theme Picker, Wallpaper Picker, On-Screen Display (OSD), Clipboard History, and Emoji Picker are native Rust/Rune overlays in `kylver-shell-ui` (`kylver.theme-picker`, `kylver.wallpaper-picker`, `osd-hud`, `kylver.clipboard`, `kylver.emojis`). |
 | **External Theme Sync** | `sync/` (17 bundled) | `types/kylver-sync.d.luau` | Pure reducers emitting declarative `SyncPlan` IR executed by Rust (`kylver-services::sync`). |
@@ -68,6 +68,10 @@ flowchart LR
   - **Editors:** `kylver.neovim`, `kylver.zed`, `kylver.vscode`.
   - **Desktop apps:** `kylver.obsidian`, `kylver.opencode-desktop`, `kylver.strata`.
 
-## 5. Known Gaps to Revisit
+## 5. Theme & Window Chrome Separation
 
-- **Theme & window decoration coupling:** Theme definitions and window decoration assignment are currently disjointed and slated for a dedicated cleanup pass. Built-in theme presets are compiled in Rust (`crates/kylver-tokens/src/presets.rs`, all defaulting to `kylver.default`) alongside TOML overrides (`data/themes/`, `~/.config/kylver/theme.toml`), while decoration packs live separately as Luau plugins (`decorations/`) referenced by a single `decoration` ID string. Per-theme decoration defaults, global user overrides, and shell-surface inheritance (`effects.shell_inherit_decorations`, `effects.bar_decoration_effects`, and `kylver-shell-ui::decoration_bridge`) lack a unified model for how themes declare, bundle, or override window and shell decorations when switching themes.
+Window frame styling and chrome geometry are strictly separated (#825):
+
+- **Frame styling (`kylver-tokens`):** `window_styles` and `SemanticTokens` are the single source of truth for window frame borders, shadows, glows, corner radii, motion springs, overview card highlights, drag `drop_target` highlights, floating elevation lift, and shell-surface inheritance (`kylver-shell-ui::decoration_bridge`).
+- **Chrome recipes (`decorations/`):** Luau decoration packs (`kylver.default`, `kylver.compact`, `kylver.left`) are pure declarative recipes governing only floating titlebar and tab-strip chrome (`height`, `padding`, `title_align`, `button_side`, ordered `buttons`, `button_style`, `divider`, `background`, tab `style`, `close_visibility`, active/urgent/hover colors, icon/title truncation, and conditional `when` rules).
+- **Layout contract (`layouts/`):** `WindowPose` exposes only structural `chrome: ("none" | "titlebar")?` alongside `tab_strip: TabStripPose?`, with no style names leaking from layouts.

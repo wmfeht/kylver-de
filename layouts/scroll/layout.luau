@@ -15,7 +15,7 @@ type Anchor = {
 	y: number,
 }
 
-type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+type WindowChrome = "none" | "titlebar"
 type Direction = "left" | "right" | "up" | "down"
 type GesturePhase = "begin" | "update" | "end" | "cancel"
 type TabPosition = "left" | "right" | "top" | "bottom"
@@ -42,7 +42,7 @@ type WindowPose = {
 	rotation: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: DecorationStyle?,
+	chrome: WindowChrome?,
 	hidden: boolean?,
 	hover_focusable: boolean?,
 	tab_strip: TabStripPose?,
@@ -3800,7 +3800,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 					and sw.id == active_drag.window
 
 				if is_dragged_move then
-					-- Keep the actively dragged window visible with tiling border decorations even
+					-- Keep the actively dragged window visible without tab-strip chrome even
 					-- when previewing a drop into a tabbed column as an inactive background tab.
 					poses[sw.id] = {
 						rect = {
@@ -3814,7 +3814,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = if is_focused then 10 else 0,
 						opacity = 1.0,
-						decorations = "tiling_border",
+						chrome = "none",
 						hidden = false,
 						hover_focusable = false,
 					}
@@ -3831,7 +3831,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = 40,
 						opacity = 1.0,
-						decorations = "none",
+						chrome = "none",
 						hidden = false,
 						hover_focusable = true,
 					}
@@ -3848,7 +3848,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = if is_focused then 10 else 0,
 						opacity = 1.0,
-						decorations = if tab_strip ~= nil then "tab_strip" else "tiling_border",
+						chrome = "none",
 						hidden = false,
 						hover_focusable = col_hover_focusable,
 						tab_strip = tab_strip,
@@ -3867,7 +3867,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = -100,
 						opacity = 0.0,
-						decorations = "none",
+						chrome = "none",
 						hidden = true,
 						hover_focusable = false,
 					}
@@ -3894,7 +3894,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = 40,
 						opacity = 1.0,
-						decorations = "none",
+						chrome = "none",
 						hidden = false,
 						hover_focusable = true,
 					}
@@ -3911,7 +3911,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 						rotation = 0.0,
 						z_index = if is_focused then 10 else 0,
 						opacity = 1.0,
-						decorations = "tiling_border",
+						chrome = "none",
 						hidden = false,
 						hover_focusable = col_hover_focusable,
 					}
@@ -3962,7 +3962,7 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 				rotation = 0.0,
 				z_index = if is_focused then float_base_z + float_count + 10 else float_base_z + idx - 1,
 				opacity = 1.0,
-				decorations = "tiling_border",
+				chrome = "none",
 				hidden = false,
 				hover_focusable = true,
 			}

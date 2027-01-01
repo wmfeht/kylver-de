@@ -52,8 +52,9 @@ fn hot_reload_preserves_columns_widths_tabs_and_camera_per_workspace() {
             "window {id} hidden tab flag must survive hot-reload"
         );
         assert_eq!(
-            after.decorations, before.decorations,
-            "window {id} decoration style must survive hot-reload"
+            after.chrome_mode(),
+            before.chrome_mode(),
+            "window {id} chrome mode must survive hot-reload"
         );
     }
     let ws1_order_after = layout

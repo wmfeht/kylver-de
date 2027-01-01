@@ -747,9 +747,10 @@ fn blend_fx_paint(
 mod tests {
     use std::collections::HashSet;
 
-    use kylver_core::{
-        BorderDashSpec, BorderPlacement, GlowPlacement, GlowPulseSpec, GradientKind, WindowId,
+    use crate::resolve::{
+        BorderDashSpec, BorderPlacement, GlowPlacement, GlowPulseSpec, GradientKind,
     };
+    use kylver_core::WindowId;
     use rune::Color;
 
     use super::*;
@@ -1105,9 +1106,9 @@ mod tests {
     #[test]
     fn border_placement_mismatch_crossfades_then_settles_to_target() {
         let mut from = static_decoration(true);
-        from.borders[0].placement = kylver_core::BorderPlacement::Outside;
+        from.borders[0].placement = BorderPlacement::Outside;
         let mut to = static_decoration(true);
-        to.borders[0].placement = kylver_core::BorderPlacement::Inside;
+        to.borders[0].placement = BorderPlacement::Inside;
 
         let mut animator = DecorationAnimator::new();
         let w = WindowId(42);
@@ -1129,10 +1130,7 @@ mod tests {
         }
         let settled = animator.current(w).expect("settled decoration");
         assert_eq!(settled.borders.len(), 1);
-        assert_eq!(
-            settled.borders[0].placement,
-            kylver_core::BorderPlacement::Inside
-        );
+        assert_eq!(settled.borders[0].placement, BorderPlacement::Inside);
     }
 
     #[test]

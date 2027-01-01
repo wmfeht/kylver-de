@@ -198,7 +198,7 @@ impl AnimatedWindow {
             perspective: self.resolve_perspective(target),
             z_index: target.z_index,
             opacity: self.opacity.value.clamp(0.0, 1.0),
-            decorations: target.decorations,
+            chrome: target.chrome,
             hidden: target.hidden,
             hover_focusable: target.hover_focusable,
             tab_strip: target.tab_strip.clone(),

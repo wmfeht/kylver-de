@@ -39,12 +39,51 @@ fn hub_with_bundled_decorations() -> (TempDir, ServiceHub) {
 
 fn apply_pack_and_flags(
     hub: &ServiceHub,
-    pack_id: &str,
+    profile_id: &str,
     bar_decoration_effects: bool,
     shell_inherit_decorations: bool,
 ) -> ShellSnapshot {
+    let style_override = if profile_id == "kylver.neon" {
+        r##"
+[window_styles.focused.border]
+enabled = true
+thickness = 2.5
+color = "#73bade"
+
+[window_styles.focused.glow]
+enabled = true
+
+[window_styles.focused.glow.outer]
+blur = 26.0
+spread = 7.0
+opacity = 0.45
+color = "#73bade"
+
+[window_styles.focused.glow.inner]
+blur = 6.0
+spread = 0.0
+opacity = 0.30
+color = "#c5a3ff"
+
+[window_styles.focused.shadow]
+enabled = true
+"##
+    } else {
+        r##"
+[window_styles.focused.border]
+enabled = true
+thickness = 1.0
+color = "#485966"
+
+[window_styles.focused.glow]
+enabled = false
+
+[window_styles.focused.shadow]
+enabled = false
+"##
+    };
     let payload = format!(
-        "decoration = \"{pack_id}\"\n\n[effects]\nbar_border = true\nbar_decoration_effects = {bar_decoration_effects}\nshell_inherit_decorations = {shell_inherit_decorations}\n"
+        "decoration = \"kylver.default\"\n\n[effects]\nbar_border = true\nbar_decoration_effects = {bar_decoration_effects}\nshell_inherit_decorations = {shell_inherit_decorations}\n{style_override}"
     );
     hub.apply_theme_toml(&payload).expect("apply theme toml");
     hub.snapshot()
@@ -877,24 +916,72 @@ fn render_lock_card(cfg: &LockRuntimeConfig) -> rune::Runtime<LockSurfaceState> 
     rt
 }
 
+fn apply_window_style_profile(tokens: &mut kylver_tokens::SemanticTokens, vivid: bool) {
+    use kylver_tokens::{
+        BorderStyleOverride, GlowLayerOverride, GlowStyleOverride, ShadowStyleOverride,
+        StyleColorRef, WindowStyleState,
+    };
+    let ov = tokens
+        .window_styles
+        .overrides
+        .for_state_mut(WindowStyleState::Focused);
+    if vivid {
+        ov.border = Some(BorderStyleOverride {
+            enabled: Some(true),
+            thickness: Some(2.5),
+            color: Some(StyleColorRef::hex_rgb(0x73, 0xba, 0xde)),
+            ..BorderStyleOverride::default()
+        });
+        ov.glow = Some(GlowStyleOverride {
+            enabled: Some(true),
+            outer: Some(GlowLayerOverride {
+                blur: Some(14.0),
+                spread: Some(2.0),
+                opacity: Some(0.45),
+                color: Some(StyleColorRef::hex_rgb(0x73, 0xba, 0xde)),
+                ..GlowLayerOverride::default()
+            }),
+            inner: Some(GlowLayerOverride {
+                blur: Some(6.0),
+                spread: Some(0.0),
+                opacity: Some(0.30),
+                color: Some(StyleColorRef::hex_rgb(0xc5, 0xa3, 0xff)),
+                ..GlowLayerOverride::default()
+            }),
+            ..GlowStyleOverride::default()
+        });
+        ov.shadow = Some(ShadowStyleOverride {
+            enabled: Some(true),
+            ..ShadowStyleOverride::default()
+        });
+    } else {
+        ov.border = Some(BorderStyleOverride {
+            enabled: Some(true),
+            thickness: Some(1.0),
+            color: Some(StyleColorRef::hex_rgb(0x48, 0x59, 0x66)),
+            ..BorderStyleOverride::default()
+        });
+        ov.glow = Some(GlowStyleOverride {
+            enabled: Some(false),
+            ..GlowStyleOverride::default()
+        });
+        ov.shadow = Some(ShadowStyleOverride {
+            enabled: Some(false),
+            ..ShadowStyleOverride::default()
+        });
+    }
+}
+
 #[test]
 fn lock_screen_view_inherits_window_decoration_chrome_when_enabled() {
-    use kylver_services::resolve_shell_decoration_from_roots;
-
-    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../decorations");
-
-    // 1. Disabled (`shell_inherit_decorations = false`): no inner rim glow on auth card.
     let mut tokens_off = kylver_tokens::SemanticTokens::dark_default();
-    tokens_off.decoration = "kylver.neon".to_owned();
+    apply_window_style_profile(&mut tokens_off, true);
     tokens_off.effects.shell_inherit_decorations = false;
-    let neon_dec = resolve_shell_decoration_from_roots(vec![bundled.clone()], &tokens_off);
-    assert_eq!(neon_dec.pack_id, "kylver.neon");
 
     let cfg_off = LockRuntimeConfig {
         tokens: tokens_off,
         ..LockRuntimeConfig::default()
-    }
-    .with_decoration(Some(neon_dec.clone()));
+    };
     let rt_off = render_lock_card(&cfg_off);
     assert_eq!(
         count_shadow_instances(&rt_off.instances).1,
@@ -902,21 +989,18 @@ fn lock_screen_view_inherits_window_decoration_chrome_when_enabled() {
         "LockScreenView must not emit inner rim glow when shell_inherit_decorations is false"
     );
 
-    // 2. Enabled with `kylver.neon`: auth card inherits neon drop shadow + outer & inner glow +
-    //    2.5px gradient border!
     let mut tokens_on = kylver_tokens::SemanticTokens::dark_default();
-    tokens_on.decoration = "kylver.neon".to_owned();
+    apply_window_style_profile(&mut tokens_on, true);
     tokens_on.effects.shell_inherit_decorations = true;
     let cfg_on = LockRuntimeConfig {
         tokens: tokens_on,
         ..LockRuntimeConfig::default()
-    }
-    .with_decoration(Some(neon_dec));
+    };
     let rt_on = render_lock_card(&cfg_on);
     let (out_on, in_on) = count_shadow_instances(&rt_on.instances);
     assert!(
         out_on >= 2 && in_on >= 1,
-        "LockScreenView auth card must inherit neon shadows + outer/inner glows, got ({out_on}, {in_on})"
+        "LockScreenView auth card must inherit focused shadows + outer/inner glows, got ({out_on}, {in_on})"
     );
     let auth_rect = rt_on
         .presented("lock-auth-card")
@@ -924,24 +1008,20 @@ fn lock_screen_view_inherits_window_decoration_chrome_when_enabled() {
         .0;
     assert!(
         max_border_width_near(&rt_on.instances, auth_rect) >= 2.0,
-        "LockScreenView auth card must inherit neon 2.5px border width"
+        "LockScreenView auth card must inherit focused 2.5px border width"
     );
 
-    // 3. Enabled with `kylver.minimal`: zero drop shadows & glows on auth card.
-    let mut tokens_min = kylver_tokens::SemanticTokens::dark_default();
-    tokens_min.decoration = "kylver.minimal".to_owned();
-    tokens_min.effects.shell_inherit_decorations = true;
-    let min_dec = resolve_shell_decoration_from_roots(vec![bundled], &tokens_min);
-    assert_eq!(min_dec.pack_id, "kylver.minimal");
-    let cfg_min = LockRuntimeConfig {
-        tokens: tokens_min,
+    let mut tokens_flat = kylver_tokens::SemanticTokens::dark_default();
+    apply_window_style_profile(&mut tokens_flat, false);
+    tokens_flat.effects.shell_inherit_decorations = true;
+    let cfg_flat = LockRuntimeConfig {
+        tokens: tokens_flat,
         ..LockRuntimeConfig::default()
-    }
-    .with_decoration(Some(min_dec));
-    let rt_min = render_lock_card(&cfg_min);
+    };
+    let rt_flat = render_lock_card(&cfg_flat);
     assert_eq!(
-        count_shadow_instances(&rt_min.instances),
+        count_shadow_instances(&rt_flat.instances),
         (0, 0),
-        "LockScreenView auth card with kylver.minimal must emit zero shadows and glows"
+        "LockScreenView auth card with shadows and glows disabled must emit zero shadows and glows"
     );
 }

@@ -119,7 +119,7 @@ fn appearance_live_theme_switch_updates_look_colors_polarity_roundness_and_fonts
         state.set_wallpaper_fit(WallpaperFit::Contain);
         state.open_wallpaper_picker();
         state.clear_wallpaper();
-        state.set_decoration("kylver.neon");
+        state.set_decoration("kylver.left");
         true
     });
     assert_eq!(host.wallpaper_picker_opened(), 1);
@@ -129,7 +129,7 @@ fn appearance_live_theme_switch_updates_look_colors_polarity_roundness_and_fonts
     );
     assert_eq!(
         rt.inspect_state(|s| s.theme_snapshot.tokens.decoration.clone()),
-        "kylver.neon"
+        "kylver.left"
     );
 
     // Reset theme overrides restores preset defaults while keeping active preset.

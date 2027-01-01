@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_core::{DEFAULT_MASTER_RATIO, DecorationStyle, OutputCoreState, OutputId, OutputInsets};
+use kylver_core::{DEFAULT_MASTER_RATIO, OutputCoreState, OutputId, OutputInsets, WindowChrome};
 
 fn second_output(workspace: u32) -> OutputCoreState {
     OutputCoreState {
@@ -46,10 +46,7 @@ fn floating_layout_disables_hover_focus_and_unifies_z_order_for_pinned_floating_
             !win.desired_pose.hover_focusable,
             "floating layout must emit hover_focusable = false for {id:?}"
         );
-        assert_eq!(
-            win.desired_pose.decorations,
-            DecorationStyle::FloatingTitlebar
-        );
+        assert_eq!(win.desired_pose.chrome, WindowChrome::Titlebar);
     }
     assert_eq!(desk.rect(w2), pinned_rect);
 
@@ -140,7 +137,7 @@ fn assert_pinned_properties(p2: &kylver_core::WindowPose, pinned_rect: Rect, lay
         p2.rect, pinned_rect,
         "{layout_id} must preserve pinned floating_rect"
     );
-    assert_eq!(p2.decorations, DecorationStyle::TilingBorder);
+    assert_eq!(p2.chrome, WindowChrome::None);
     assert!(
         p2.hover_focusable,
         "{layout_id} pinned floating should be hover_focusable"

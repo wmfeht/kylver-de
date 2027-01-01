@@ -395,7 +395,7 @@ fn window_styles_nav_subtitle_fits_without_truncation() {
 fn theme_ownership_status_banner_clears_on_navigation_and_decoration_marks_modified() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Appearance, (1440.0, 900.0));
     let _ = rt.update_state(|s, tx| {
-        s.set_decoration("kylver.neon");
+        s.set_decoration("kylver.left");
         s.open_clone_theme_modal("everfjord", tx);
         s.update_clone_theme_name("Neon Copy".to_owned());
         s.confirm_clone_theme_modal(tx);

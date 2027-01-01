@@ -79,7 +79,7 @@ fn assert_inherited_shadow_glow_copy(ctx: &CheckCtx<'_>) {
             texts: &[
                 "Apply glow to bar",
                 "Saved override: On",
-                "Inherited from Default:",
+                "Inherited from Window styles:",
                 "Off",
             ],
         },
@@ -91,7 +91,7 @@ fn assert_inherited_shadow_glow_copy(ctx: &CheckCtx<'_>) {
             texts: &[
                 "Apply shadow to bar",
                 "Saved override: Off",
-                "Inherited from Default:",
+                "Inherited from Window styles:",
                 "On",
             ],
         },

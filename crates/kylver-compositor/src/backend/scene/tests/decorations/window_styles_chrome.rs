@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::DecorationStyle;
+use kylver_core::{ChromeMode, ChromeSpec};
 use kylver_gpu::{SceneItem, SceneTextureKey};
 use kylver_tokens::{
     BorderEdges, BorderEffect, BorderPlacement, BorderStyleOverride, StyleColorRef,
@@ -261,11 +261,11 @@ fn floating_layout_window_honors_window_styles_top_border_without_legacy_frame()
     let (prepared, ssd_draws, _, deco_ext_ids) =
         prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
     let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
-    assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+    assert_eq!(spec.chrome_mode, ChromeMode::Titlebar);
     let pending = pending.as_ref().expect("floating titlebar chrome draw");
     assert!(
         !pending.draw_border,
-        "decoration plan must own border for FloatingTitlebar in floating layout"
+        "decoration plan must own border for Titlebar in floating layout"
     );
     assert!(
         !has_full_frame_border_instance(
@@ -286,8 +286,8 @@ fn floating_layout_window_honors_window_styles_top_border_without_legacy_frame()
 
     let metrics = prepared.colors.ssd_metrics;
     let insets =
-        crate::backend::scene::render_windows::resolve_window_ssd_metrics(metrics, pending)
-            .insets(spec.style, spec.state);
+        crate::backend::scene::render_windows::resolve_window_ssd_metrics(metrics, spec, pending)
+            .insets(spec.chrome_mode, spec.state);
     assert_eq!(
         (insets.left, insets.right, insets.bottom, insets.top),
         (0.0, 0.0, 0.0, metrics.titlebar_height)
@@ -319,7 +319,7 @@ fn floating_window_in_master_layout_honors_window_styles_fire_effect() {
         prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
     let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
     // Floating windows inside non-floating layouts use TilingBorder and rely on the decoration plan.
-    assert_eq!(spec.style, DecorationStyle::TilingBorder);
+    assert_eq!(spec.chrome_mode, ChromeMode::None);
     assert!(pending.is_none());
 
     let underlay_ext_id = host
@@ -368,7 +368,7 @@ fn assert_legacy_fallback_without_plan(
         prepared
             .colors
             .ssd_metrics
-            .insets(fb_spec.style, fb_spec.state)
+            .insets(fb_spec.chrome_mode, fb_spec.state)
     );
 }
 
@@ -401,7 +401,7 @@ fn tab_strip_and_legacy_fallback_without_deco_plan_behave_cleanly() {
     let (prepared, ssd_draws, _, deco_ext_ids) =
         prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
     let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
-    assert_eq!(spec.style, DecorationStyle::TabStrip);
+    assert_eq!(spec.chrome_mode, ChromeMode::TabStrip);
     let pending = pending.as_ref().expect("tab strip chrome draw");
     assert!(
         !pending.draw_border,
@@ -442,7 +442,7 @@ fn floating_titlebar_inside_placement_paints_overlay_without_legacy_border() {
         prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
     let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
     let pending = pending.as_ref().expect("floating chrome");
-    assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+    assert_eq!(spec.chrome_mode, ChromeMode::Titlebar);
     assert!(!pending.draw_border);
     assert!(!has_full_frame_border_instance(
         &prepared.ssd_instances[pending.start..pending.end],
@@ -482,7 +482,7 @@ fn floating_titlebar_inside_placement_paints_overlay_without_legacy_border() {
 }
 
 #[test]
-fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
+fn unloaded_decoration_plugin_still_uses_window_styles_and_builtin_chrome() {
     let _gpu = scene_gpu_guard();
     let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
         return;
@@ -490,7 +490,7 @@ fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
     let mut display: Display<KylverState> = Display::new().expect("display");
     let mut state = make_styled_layout_state(
         &display,
-        "kylver-floating-no-plugin-legacy",
+        "kylver-floating-no-plugin-styles",
         "kylver.floating",
         border_override(
             BorderEdges::All,
@@ -504,20 +504,16 @@ fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
 
     let (prepared, ssd_draws, _, deco_ext_ids) =
         prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
-    assert!(crate::ssd_input::legacy_ssd_owns_border(&state));
     let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
-    let pending = pending.as_ref().expect("legacy floating chrome");
-    assert!(pending.draw_border);
-    assert!(has_full_frame_border_instance(
+    let pending = pending.as_ref().expect("builtin fallback floating chrome");
+    assert!(!pending.draw_border);
+    assert!(!has_full_frame_border_instance(
         &prepared.ssd_instances[pending.start..pending.end],
         spec.pose.rect
     ));
     assert!(ssd_draws.iter().any(|&(id, _)| id == w2.0));
-
-    // Even if `builtin_default()` populated `window_decorations`, legacy mode suppresses overlay.
-    if let Some(ext_id) = overlay_ext_id(&host, w2) {
-        assert!(!deco_ext_ids.contains(&ext_id));
-    }
+    let ext_id = overlay_ext_id(&host, w2).expect("window_styles overlay even without plugin");
+    assert!(deco_ext_ids.contains(&ext_id));
 
     let policy = kylver_ssd::SsdNegotiationPolicy::default();
     let input_insets = crate::ssd_input::desired_window_content_insets(&state, w2, policy);
@@ -528,15 +524,14 @@ fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
         host.window_decorations.contains_key(&w2),
     );
     assert_eq!(input_insets, render_insets);
-    let bw = prepared.colors.ssd_metrics.border_width(spec.state);
-    assert_eq!(input_insets.left, bw);
+    assert_eq!(input_insets.left, 0.0);
 
     let layout = kylver_ssd::compute_titlebar_layout(
         spec.pose.rect.width,
         spec.state,
-        &prepared.colors.ssd_metrics,
+        &prepared.colors.ssd_metrics.without_border(),
     );
-    let close = layout.close_button.expect("legacy close button");
+    let close = layout.close_button().expect("builtin close button");
     let hit = crate::ssd_input::hit_test_windows_ssd(
         &state,
         spec.pose.rect.x + close.x + close.width * 0.5,
@@ -553,7 +548,8 @@ fn tiling_border_with_deco_plan_uses_deco_radius_not_ssd_content_radius() {
         window_id: WindowId(77),
         title: "Tiled".to_owned(),
         app_id: "foot".to_owned(),
-        style: DecorationStyle::TilingBorder,
+        chrome_mode: ChromeMode::None,
+        chrome: ChromeSpec::default(),
         state: kylver_ssd::SsdWindowState::Focused,
         is_floating: false,
         is_maximized: false,
@@ -594,44 +590,42 @@ fn chrome_edges_square_only_adjoining_content_corners_across_styles_and_quads() 
         content_revision: 1,
         draw_border: true,
     };
-    let make_spec = |style| kylver_ssd::SsdWindowSpec {
+    let make_spec = |chrome_mode| kylver_ssd::SsdWindowSpec {
         window_id: WindowId(10),
         title: "Win".to_owned(),
         app_id: "app".to_owned(),
-        style,
+        chrome_mode,
+        chrome: ChromeSpec::default(),
         state: kylver_ssd::SsdWindowState::Focused,
-        is_floating: style == DecorationStyle::FloatingTitlebar,
+        is_floating: chrome_mode == ChromeMode::Titlebar,
         is_maximized: false,
         pose: WindowPose::default(),
         tabs: Vec::new(),
         hovered_zone: None,
     };
 
-    for style in [DecorationStyle::FloatingTitlebar, DecorationStyle::TabStrip] {
+    for mode in [ChromeMode::Titlebar, ChromeMode::TabStrip] {
         let (_, ssd_radii, chrome_insets) =
-            resolve_window_ssd_geometry(metrics, (&make_spec(style), Some(&pending)), false, false);
-        let r = metrics.content_radius(style, kylver_ssd::SsdWindowState::Focused);
+            resolve_window_ssd_geometry(metrics, (&make_spec(mode), Some(&pending)), false, false);
+        let r = metrics.content_radius(mode, kylver_ssd::SsdWindowState::Focused);
         assert!(r > 0.0);
         let (frame, content) = resolve_window_radii(ssd_radii, [r; 4], chrome_insets);
-        assert_eq!(frame, [r; 4], "{style:?} frame keeps rounded corners");
+        assert_eq!(frame, [r; 4], "{mode:?} frame keeps rounded corners");
         assert_eq!(
             content,
             [0.0, 0.0, r, r],
-            "{style:?} squares TL and TR while keeping BL and BR rounded"
+            "{mode:?} squares TL and TR while keeping BL and BR rounded"
         );
     }
 
     let (_, tiling_radii, tiling_chrome) = resolve_window_ssd_geometry(
         metrics,
-        (&make_spec(DecorationStyle::TilingBorder), Some(&pending)),
+        (&make_spec(ChromeMode::None), Some(&pending)),
         false,
         false,
     );
     assert_eq!(tiling_chrome, SsdInsets::ZERO);
-    let r = metrics.content_radius(
-        DecorationStyle::TilingBorder,
-        kylver_ssd::SsdWindowState::Focused,
-    );
+    let r = metrics.content_radius(ChromeMode::None, kylver_ssd::SsdWindowState::Focused);
     assert_eq!(
         resolve_window_radii(tiling_radii, [r; 4], tiling_chrome),
         ([r; 4], [r; 4])
@@ -655,7 +649,7 @@ fn chrome_edges_square_only_adjoining_content_corners_across_styles_and_quads() 
         };
         let (_, radii, chrome) = resolve_window_ssd_geometry(
             metrics,
-            (&make_spec(DecorationStyle::TilingBorder), Some(&pending)),
+            (&make_spec(ChromeMode::None), Some(&pending)),
             false,
             false,
         );
@@ -836,13 +830,13 @@ fn floating_titlebar_squares_content_and_blur_while_modal_scrim_keeps_frame_radi
     );
 
     let (ssd_spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
-    assert_eq!(ssd_spec.style, DecorationStyle::FloatingTitlebar);
+    assert_eq!(ssd_spec.chrome_mode, ChromeMode::Titlebar);
     let pending = pending.as_ref().expect("floating titlebar pending draw");
     let expected_r = if pending.draw_border {
         prepared
             .colors
             .ssd_metrics
-            .content_radius(ssd_spec.style, ssd_spec.state)
+            .content_radius(ssd_spec.chrome_mode, ssd_spec.state)
     } else {
         prepared.colors.ssd_metrics.outer_radius
     };
@@ -853,7 +847,7 @@ fn floating_titlebar_squares_content_and_blur_while_modal_scrim_keeps_frame_radi
     } else {
         prepared.colors.ssd_metrics.without_border()
     })
-    .insets(ssd_spec.style, ssd_spec.state)
+    .insets(ssd_spec.chrome_mode, ssd_spec.state)
     .content_rect(ssd_spec.pose.rect);
     let w2_content_clip = items
         .iter()

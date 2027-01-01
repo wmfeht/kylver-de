@@ -6,9 +6,9 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState, DecorationStyle, Direction, DragKind, Effect, GesturePhase,
-    KeyModifiers, LayoutEngine, LayoutEvent, LayoutValue, MovedWindow, Rect, ResizeEdges, Size,
-    TabPosition, TabStripSpec, WindowId, WindowPose, WindowState, reduce_with_layout,
+    Action, ChromeMode, CompositorState, Direction, DragKind, Effect, GesturePhase, KeyModifiers,
+    LayoutEngine, LayoutEvent, LayoutValue, MovedWindow, Rect, ResizeEdges, Size, TabPosition,
+    TabStripSpec, WindowId, WindowPose, WindowState, reduce_with_layout,
 };
 use kylver_luau::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID, DEFAULT_SCROLL_LAYOUT_ID,

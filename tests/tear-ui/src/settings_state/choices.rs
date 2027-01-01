@@ -92,7 +92,7 @@ fn appearance() -> Vec<Choice<SettingsAction>> {
         Choice::exact(SettingsAction::ResetThemeOverrides),
         Choice::exact(SettingsAction::SetWallpaperFit(1)),
         Choice::exact(SettingsAction::ClearWallpaper),
-        Choice::exact(SettingsAction::SetDecoration("kylver.neon".to_owned())),
+        Choice::exact(SettingsAction::SetDecoration("kylver.left".to_owned())),
     ]
 }
 

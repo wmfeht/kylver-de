@@ -26,7 +26,7 @@ pub mod watcher;
 pub mod workflow;
 
 pub use decoration::{
-    DecorationPluginRegistry, LuauDecorationPlugin, MINIMAL_DECORATION_ID, NEON_DECORATION_ID,
+    COMPACT_DECORATION_ID, DecorationPluginRegistry, LEFT_DECORATION_ID, LuauDecorationPlugin,
 };
 pub use error::{HostError, HostResult, LuauError};
 pub use ext_api::{

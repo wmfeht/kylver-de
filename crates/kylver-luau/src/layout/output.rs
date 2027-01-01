@@ -221,14 +221,12 @@ fn parse_window_pose(
         None => Anchor::default(),
     };
 
-    let decorations = match pose_tbl.get::<Option<String>>("decorations")?.as_deref() {
-        Some("none") => DecorationStyle::None,
-        Some("tab_strip") => DecorationStyle::TabStrip,
-        Some("floating_titlebar") => DecorationStyle::FloatingTitlebar,
-        Some("tiling_border") | None => DecorationStyle::TilingBorder,
+    let chrome = match pose_tbl.get::<Option<String>>("chrome")?.as_deref() {
+        Some("none") | None => WindowChrome::None,
+        Some("titlebar") => WindowChrome::Titlebar,
         Some(other) => {
             return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}` returned unknown decoration style `{other}`"
+                "plugin `{plugin_id}` returned unknown chrome `{other}`"
             )));
         }
     };
@@ -250,7 +248,7 @@ fn parse_window_pose(
         perspective,
         z_index,
         opacity,
-        decorations,
+        chrome,
         hidden,
         hover_focusable,
         tab_strip,

@@ -11,27 +11,29 @@ pub mod overview_section;
 pub mod overview_target;
 pub mod policy;
 pub mod renderer;
+mod renderer_chrome;
 pub mod resolve;
 pub mod tab_strip;
 mod window_style_bridge;
 
 pub use hit_test::{
-    ResizeEdge, SsdHitGeometry, SsdHitZone, TabSlotLayout, TitlebarLayout,
-    compute_tab_strip_layout, compute_titlebar_layout, hit_test_window,
-    hit_test_window_geometry_local, hit_test_window_local, inverse_transform_point,
-    inverse_transform_point_with_y_offset, is_local_point_in_client_area,
+    ResizeEdge, SsdHitGeometry, SsdHitZone, TabSlotLayout, TabStripHitState, TitlebarButtonSlot,
+    TitlebarLayout, compute_tab_strip_layout, compute_tab_strip_layout_for_state,
+    compute_titlebar_layout, hit_test_window, hit_test_window_geometry_local,
+    hit_test_window_local, inverse_transform_point, inverse_transform_point_with_y_offset,
+    is_local_point_in_client_area,
 };
 pub use policy::{
     DEFAULT_CONTROL_ICON_PX, DEFAULT_CONTROL_TARGET_PX, DEFAULT_FOCUSED_BORDER_PX,
     DEFAULT_RESIZE_HANDLE_PX, DEFAULT_TAB_CLOSE_PAD_PX, DEFAULT_TAB_INDICATOR_PX,
     DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets, SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy,
-    SsdTabItem, SsdWindowSpec, SsdWindowState, compute_ssd_insets, negotiate_decoration_style,
+    SsdTabItem, SsdWindowSpec, SsdWindowState, compute_ssd_insets, negotiate_chrome_mode,
 };
 pub use renderer::{SsdFrameOutput, SsdSceneBuilder, SsdSyncOptions};
 
 use std::collections::{HashMap, HashSet};
 
-use kylver_core::{DecorationProvider, TabStripSpec, WindowDecorationContext, WindowId};
+use kylver_core::{TabStripSpec, WindowDecorationContext, WindowId};
 use kylver_kit::KylverLook;
 use kylver_tokens::SemanticTokens;
 use rune::text::Atlas;
@@ -85,8 +87,10 @@ pub use overview_target::{
     target_strip_action_label, target_strip_display_title, target_strip_height, target_strip_width,
 };
 pub use resolve::{
-    BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
-    ResolvedGradientStop, ResolvedShadowLayer, resolve_color, resolve_spec,
+    BleedInsets, BorderDashSpec, BorderPlacement, GlowPlacement, GlowPulseSpec, GradientKind,
+    MAX_BLEED_PX, MAX_DECORATION_GRADIENT_STOPS, PLASMA_EFFECT_MARK_BASE, ResolvedBorderLayer,
+    ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer, ResolvedGradientStop,
+    ResolvedShadowLayer, resolve_color,
 };
 pub use tab_strip::{
     CompiledTabIndicator, TAB_BAR_THICKNESS_PX, TAB_EDGE_OFFSET_PX, TAB_SEGMENT_GAP_PX,
@@ -202,7 +206,6 @@ impl SsdEngine {
 
     pub fn update_window(
         &mut self,
-        provider: &mut impl DecorationProvider,
         ctx: &WindowDecorationContext<'_>,
         tokens: &SemanticTokens,
         theme_revision: u64,
@@ -217,7 +220,6 @@ impl SsdEngine {
             return;
         }
         let resolved = window_style_bridge::resolve_window_decoration(
-            provider,
             ctx,
             ThemeRef::new(tokens, theme_revision),
             &self.look,
@@ -375,11 +377,7 @@ impl SsdEngine {
 
 #[cfg(test)]
 mod tests {
-    use kylver_core::{
-        BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderWidths, ColorRef,
-        CompiledDecorationSet, DecorationSpec, GradientKind, GradientStopSpec,
-        WindowDecorationContext, WindowId,
-    };
+    use kylver_core::{WindowDecorationContext, WindowId};
     use rune::render::{
         KIND_DASHED, KIND_EFFECT, KIND_GRADIENT, KIND_INSET, KIND_RECT, KIND_SHADOW,
     };

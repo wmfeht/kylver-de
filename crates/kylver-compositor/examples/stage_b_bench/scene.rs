@@ -185,7 +185,7 @@ fn scene_items<'a>(
             rotation: 0.0,
             z_index: 100,
             opacity: 1.0,
-            decorations: DecorationStyle::None,
+            chrome: WindowChrome::None,
             ..WindowPose::default()
         }),
     });
@@ -198,7 +198,7 @@ fn scene_items<'a>(
             rotation: 0.0,
             z_index: 101,
             opacity: 1.0,
-            decorations: DecorationStyle::None,
+            chrome: WindowChrome::None,
             ..WindowPose::default()
         }),
     });

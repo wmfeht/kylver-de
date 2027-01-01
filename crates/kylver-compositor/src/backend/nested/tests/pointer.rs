@@ -249,7 +249,7 @@ fn ssd_non_grabbing_press_release_and_non_left_click_never_leak_to_clients() {
 
     // 2. Non-grabbing left click on w2's SSD float toggle button toggles floating state on
     //    press and consumes its matching release so zero stray `Released` events leak.
-    let float_btn = layout2.float_button.expect("float button must fit");
+    let float_btn = layout2.float_button().expect("float button must fit");
     let float_x = f64::from(rect2.x + float_btn.x + float_btn.width * 0.5);
     let float_y = f64::from(rect2.y + float_btn.y + float_btn.height * 0.5);
     let toggle = PhysicalPosition::new(float_x, float_y);

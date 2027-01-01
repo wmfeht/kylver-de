@@ -8,7 +8,8 @@ mod workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geometry::{
-    DEFAULT_WORKSPACE_COUNT, DecorationStyle, Rect, Size, WindowId, WindowPose, WindowSizeHints,
+    ChromeMode, DEFAULT_WORKSPACE_COUNT, Rect, Size, WindowChrome, WindowId, WindowPose,
+    WindowSizeHints,
 };
 use crate::output::{OutputCoreState, OutputId, OutputInsets, ReturnHomeBookmark, WorkspaceKey};
 use crate::overview::{
@@ -87,8 +88,8 @@ impl WindowState {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WindowDecorations {
-    pub(crate) tiled: Option<DecorationStyle>,
-    pub(crate) configured: DecorationStyle,
+    pub(crate) tiled: Option<ChromeMode>,
+    pub(crate) configured: ChromeMode,
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +133,7 @@ pub struct CompositorState {
     pub(crate) drop_preview: Option<Rect>,
     pub(crate) overview: OverviewState,
     pub(crate) overview_show_top_chrome: bool,
-    pub(crate) overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
+    pub(crate) overview_saved_decorations: BTreeMap<WindowId, WindowChrome>,
     pub(crate) overview_saved_poses: BTreeMap<WindowId, WindowPose>,
     pub(crate) app_catalog: Vec<AppCatalogEntry>,
     pub(crate) session_lock: SessionLockPhase,
@@ -423,7 +424,7 @@ impl CompositorState {
     }
 
     #[must_use]
-    pub fn configured_decoration(&self, id: WindowId) -> Option<DecorationStyle> {
+    pub fn configured_chrome(&self, id: WindowId) -> Option<ChromeMode> {
         self.window_decorations.get(&id).map(|d| d.configured)
     }
 

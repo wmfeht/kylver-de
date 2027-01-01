@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::action::KeyModifiers;
 use crate::effect::Effect;
-use crate::geometry::{DecorationStyle, Rect, Size, WindowId, WindowPose};
+use crate::geometry::{Rect, Size, WindowChrome, WindowId, WindowPose};
 use crate::layout_contract::{GesturePhase, LayoutEffects, LayoutEvent, LayoutValue};
 use crate::layout_engine::{LayoutEngine, LayoutOutput, LayoutWindow, MasterFallbackLayout};
 use crate::output::{OutputId, OutputInsets, WorkspaceKey};
@@ -433,7 +433,7 @@ fn save_and_apply_overview_poses(
             state
                 .overview_saved_decorations
                 .entry(id)
-                .or_insert(win.desired_pose.decorations);
+                .or_insert(win.desired_pose.chrome);
             win.desired_pose = pose;
         }
     }
@@ -640,7 +640,7 @@ fn apply_computed_poses(
         } else {
             if !preserve_tiled_rect {
                 win.tiled_rect = pose.rect;
-                state.window_decorations.entry(id).or_default().tiled = Some(pose.decorations);
+                state.window_decorations.entry(id).or_default().tiled = Some(pose.chrome_mode());
             }
             let is_top_max = top_maximized_tiled == Some(id);
             apply_tiled_window_pose(win, pose, (usable_rect, is_top_max), &mut max_tiled_z);
@@ -649,12 +649,9 @@ fn apply_computed_poses(
     handled_floating
 }
 
-const fn resolve_floating_pose_decorations(
-    current: DecorationStyle,
-    is_floating_ws: bool,
-) -> DecorationStyle {
-    if !is_floating_ws && matches!(current, DecorationStyle::FloatingTitlebar) {
-        DecorationStyle::TilingBorder
+const fn resolve_floating_pose_chrome(current: WindowChrome, is_floating_ws: bool) -> WindowChrome {
+    if !is_floating_ws && matches!(current, WindowChrome::Titlebar) {
+        WindowChrome::None
     } else {
         current
     }
@@ -666,7 +663,7 @@ fn apply_floating_window_pose(
     usable_rect: Rect,
     (is_floating_ws, is_floating_ws_member): (bool, bool),
 ) {
-    pose.decorations = resolve_floating_pose_decorations(pose.decorations, is_floating_ws);
+    pose.chrome = resolve_floating_pose_chrome(pose.chrome, is_floating_ws);
     if win.maximized && !win.fullscreen {
         apply_maximized_floating_pose(win, &mut pose, usable_rect, is_floating_ws_member);
         win.desired_pose = pose;
@@ -716,7 +713,7 @@ fn apply_tiled_window_pose(
         win.desired_pose = WindowPose {
             rect: usable_rect,
             z_index: z,
-            decorations: DecorationStyle::TilingBorder,
+            chrome: WindowChrome::None,
             ..WindowPose::default()
         };
     } else {
@@ -758,10 +755,7 @@ fn apply_fallback_floating_poses(
         win.desired_pose = WindowPose {
             rect,
             z_index: z,
-            decorations: resolve_floating_pose_decorations(
-                DecorationStyle::FloatingTitlebar,
-                is_floating_ws,
-            ),
+            chrome: resolve_floating_pose_chrome(WindowChrome::Titlebar, is_floating_ws),
             hover_focusable: !is_floating_ws,
             ..WindowPose::default()
         };
@@ -801,7 +795,7 @@ fn apply_fullscreen_poses(state: &mut CompositorState, key: WorkspaceKey, out_re
         win.desired_pose = WindowPose {
             rect: fs_rect,
             z_index,
-            decorations: DecorationStyle::None,
+            chrome: WindowChrome::None,
             ..WindowPose::default()
         };
     }

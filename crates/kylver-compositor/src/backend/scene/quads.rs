@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use kylver_core::{Anchor, DecorationStyle, Rect, WindowPose};
+use kylver_core::{Anchor, Rect, WindowChrome, WindowPose};
 use kylver_gpu::{OutputTransform, RoundedClipRect, SceneItem, SceneQuad, SceneTextureKey};
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
@@ -20,7 +20,7 @@ pub(super) fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
     WindowPose {
         rect,
         opacity,
-        decorations: DecorationStyle::None,
+        chrome: WindowChrome::None,
         ..WindowPose::default()
     }
 }

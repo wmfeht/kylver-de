@@ -359,30 +359,25 @@ fn service_hub_loads_switches_and_reloads_window_decoration_packs_live() {
     paths.decoration_dirs = vec![bundled_decorations, custom_decorations.clone()];
     let hub = ServiceHub::with_paths(paths);
 
-    let min_snap = check_bundled_packs(&hub);
+    let left_snap = check_bundled_packs(&hub);
     let user_pack_dir = write_custom_pack(&custom_decorations);
-    let mut custom_tokens = min_snap.theme.tokens.clone();
+    let mut custom_tokens = left_snap.theme.tokens.clone();
     custom_tokens.decoration = "user.custom".to_owned();
     let custom_toml = toml::to_string_pretty(&custom_tokens).expect("serialize custom tokens");
     hub.apply_theme_toml(&custom_toml)
         .expect("apply custom pack");
     let custom_snap = hub.snapshot();
     assert_eq!(custom_snap.decoration.pack_id, "user.custom");
-    assert_eq!(
-        custom_snap.decoration.spec.borders[0].widths.max_width(),
-        4.0
-    );
+    assert_eq!(custom_snap.decoration.spec.titlebar.height, Some(35.0));
 
-    // Editing the pack on disk and invoking `reload_decorations` bumps the theme slice live.
     let rev_custom = custom_snap.slices.theme;
     std::fs::write(
         user_pack_dir.join("decoration.luau"),
         r#"
 return {
     base = {
-        border = { width = 6, color = "text.success" },
-        shadows = {},
-        glow = {},
+        titlebar = { height = 44, button_side = "left" },
+        tab_strip = { style = "underline" },
     },
     rules = {},
 }
@@ -390,57 +385,61 @@ return {
     )
     .expect("update decoration.luau");
     let reloaded = hub.reload_decorations();
-    assert_eq!(reloaded.spec.borders[0].widths.max_width(), 6.0);
+    assert_eq!(reloaded.spec.titlebar.height, Some(44.0));
     let after_reload = hub.snapshot();
     assert!(after_reload.slices.theme > rev_custom);
+    assert_eq!(after_reload.decoration.spec.titlebar.height, Some(44.0));
     assert_eq!(
-        after_reload.decoration.spec.borders[0].widths.max_width(),
-        6.0
+        after_reload.decoration.spec.tab_strip.style,
+        kylver_core::TabStyle::Underline
     );
 
     hub.stop();
 }
 
 fn check_bundled_packs(hub: &ServiceHub) -> ShellSnapshot {
-    // Initial snapshot resolves bundled `kylver.default`.
     let initial = hub.snapshot();
     assert_eq!(initial.decoration.pack_id, "kylver.default");
-    assert!(initial.decoration.spec.enabled);
-    assert!(initial.decoration.spec.borders.is_empty());
-    assert_eq!(initial.decoration.spec.shadows.len(), 2);
-    assert!(initial.decoration.spec.glows.is_empty());
+    assert_eq!(initial.decoration.spec.titlebar.height, Some(41.0));
+    assert_eq!(
+        initial.decoration.spec.titlebar.button_side,
+        kylver_core::ButtonSide::Right
+    );
     let rev_before = initial.slices.theme;
 
-    // Switching to `kylver.neon` via `apply_theme_toml` updates decoration spec and bumps
-    // `ServiceSlice::Theme` live.
-    let mut neon_tokens = initial.theme.tokens.clone();
-    neon_tokens.decoration = "kylver.neon".to_owned();
-    let neon_toml = toml::to_string_pretty(&neon_tokens).expect("serialize neon tokens");
-    hub.apply_theme_toml(&neon_toml)
-        .expect("apply neon theme toml");
-    let neon_snap = hub.snapshot();
-    assert_eq!(neon_snap.decoration.pack_id, "kylver.neon");
-    assert!(neon_snap.slices.theme > rev_before);
-    assert!(matches!(
-        neon_snap.decoration.spec.borders[0].paint,
-        kylver_core::BorderPaint::Gradient(_)
-    ));
+    let mut compact_tokens = initial.theme.tokens.clone();
+    compact_tokens.decoration = "kylver.compact".to_owned();
+    let compact_toml = toml::to_string_pretty(&compact_tokens).expect("serialize compact tokens");
+    hub.apply_theme_toml(&compact_toml)
+        .expect("apply compact theme toml");
+    let compact_snap = hub.snapshot();
+    assert_eq!(compact_snap.decoration.pack_id, "kylver.compact");
+    assert!(compact_snap.slices.theme > rev_before);
+    assert_eq!(compact_snap.decoration.spec.titlebar.height, Some(30.0));
+    assert_eq!(
+        compact_snap.decoration.spec.tab_strip.style,
+        kylver_core::TabStyle::Compact
+    );
 
-    // Switching to `kylver.minimal` drops shadows and glows cleanly.
-    let mut min_tokens = neon_snap.theme.tokens.clone();
-    min_tokens.decoration = "kylver.minimal".to_owned();
-    let min_toml = toml::to_string_pretty(&min_tokens).expect("serialize minimal tokens");
-    hub.apply_theme_toml(&min_toml)
-        .expect("apply minimal theme toml");
-    let min_snap = hub.snapshot();
-    assert_eq!(min_snap.decoration.pack_id, "kylver.minimal");
-    assert!(min_snap.decoration.spec.shadows.is_empty());
-    assert!(min_snap.decoration.spec.glows.is_empty());
-    min_snap
+    let mut left_tokens = compact_snap.theme.tokens.clone();
+    left_tokens.decoration = "kylver.left".to_owned();
+    let left_toml = toml::to_string_pretty(&left_tokens).expect("serialize left tokens");
+    hub.apply_theme_toml(&left_toml)
+        .expect("apply left theme toml");
+    let left_snap = hub.snapshot();
+    assert_eq!(left_snap.decoration.pack_id, "kylver.left");
+    assert_eq!(
+        left_snap.decoration.spec.titlebar.button_side,
+        kylver_core::ButtonSide::Left
+    );
+    assert_eq!(
+        left_snap.decoration.spec.titlebar.button_style,
+        kylver_core::ButtonStyle::Dots
+    );
+    left_snap
 }
 
 fn write_custom_pack(custom_decorations: &Path) -> PathBuf {
-    // Adding a custom pack on disk and reloading picks it up live without restart.
     let user_pack_dir = custom_decorations.join("custom");
     std::fs::create_dir_all(&user_pack_dir).expect("mkdir user pack");
     std::fs::write(
@@ -459,9 +458,8 @@ entry = "decoration.luau"
         r#"
 return {
     base = {
-        border = { width = 4, color = "border.danger" },
-        shadows = {},
-        glow = {},
+        titlebar = { height = 35, button_side = "right" },
+        tab_strip = { style = "pills" },
     },
     rules = {},
 }

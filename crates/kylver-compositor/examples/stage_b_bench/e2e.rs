@@ -119,7 +119,7 @@ function Layout.compute(ctx)
 			rotation = 0.0,
 			z_index = i - 1,
 			opacity = 1.0,
-			decorations = "tiling_border",
+			chrome = "none",
 		}
 	end
 	return poses

@@ -1,3 +1,4 @@
+--!strict
 -- SPDX-License-Identifier: MIT
 
 export type SemanticColorToken =
@@ -33,110 +34,73 @@ export type ColorTokenSpec = {
 
 export type ColorRef = SemanticColorToken | string | ColorTokenSpec
 
-export type CornerRadiusTable = {
-	token: "base_radius"?,
-	scale: number?,
-	all: number?,
-	tl: number?,
-	tr: number?,
-	br: number?,
-	bl: number?,
-	continuous: boolean?,
-	scale_with_roundness: boolean?,
-}
+export type ChromeMode = "none" | "titlebar" | "tab_strip"
 
-export type CornerRadiusSpec = number | { number } | CornerRadiusTable
+export type TitlebarAlign = "left" | "center"
 
-export type BorderPlacement = "outside" | "center" | "inside"
+export type ButtonSide = "left" | "right"
 
-export type BorderSidesWidth = {
-	top: number?,
-	right: number?,
-	bottom: number?,
-	left: number?,
-}
+export type TitlebarButton = "close" | "maximize" | "minimize" | "pin" | "icon"
 
-export type GradientStop = {
-	pos: number?,
-	color: ColorRef,
-}
+export type ButtonStyle = "icons" | "dots" | "pills"
 
-export type BorderGradientSpec = {
-	kind: ("linear" | "conic")?,
-	angle_deg: number?,
-	angle: number?,
-	speed_deg_per_sec: number?,
-	speed: number?,
-	stops: { GradientStop | ColorRef },
-}
+export type ChromeBackground = "bar" | "raised" | "base" | "transparent" | ColorRef
 
-export type BorderLayerSpec = {
+export type ChromeDivider = "subtle" | "base" | "accent" | "none"
+
+export type TitlebarRecipe = {
 	enabled: boolean?,
-	width: (number | BorderSidesWidth)?,
-	placement: BorderPlacement?,
-	inset: number?,
-	color: ColorRef?,
-	gradient: BorderGradientSpec?,
-	style: ("solid" | "dashed")?,
-	dash: number?,
+	height: number?,
+	padding_x: number?,
+	title_align: TitlebarAlign?,
+	button_side: ButtonSide?,
+	buttons: { TitlebarButton }?,
+	button_style: ButtonStyle?,
+	button_size: number?,
+	button_gap: number?,
+	background: ChromeBackground?,
+	divider: ChromeDivider?,
+	show_icon: boolean?,
+	show_focus_dot: boolean?,
+	show_title: boolean?,
+}
+
+export type TabStyle = "pills" | "folders" | "underline" | "compact"
+
+export type TabCloseVisibility = "always" | "active" | "hover" | "never"
+
+export type TabTruncation = "ellipsis" | "clip"
+
+export type TabStripRecipe = {
+	enabled: boolean?,
+	height: number?,
+	padding_x: number?,
+	padding_y: number?,
 	gap: number?,
-	phase: number?,
-	speed: number?,
-	opacity: number?,
+	style: TabStyle?,
+	close_visibility: TabCloseVisibility?,
+	close_size: number?,
+	indicator_height: number?,
+	compact_indicator_thickness: number?,
+	background: ChromeBackground?,
+	divider: ChromeDivider?,
+	active_background: ColorRef?,
+	active_indicator: ColorRef?,
+	urgent_indicator: ColorRef?,
+	hover_background: ColorRef?,
+	show_icon: boolean?,
+	show_title: boolean?,
+	truncate: TabTruncation?,
 }
 
-export type ShadowLayerSpec = {
-	enabled: boolean?,
-	x: number?,
-	y: number?,
-	blur: number?,
-	spread: number?,
-	color: ColorRef?,
-	opacity: number?,
-	punch_out: boolean?,
+export type ChromePatch = {
+	titlebar: TitlebarRecipe?,
+	tab_strip: TabStripRecipe?,
 }
-
-export type GlowPulseSpec = {
-	period: number?,
-	period_secs: number?,
-	min_opacity: number?,
-	max_opacity: number?,
-}
-
-export type GlowLayerSpec = {
-	enabled: boolean?,
-	placement: ("outer" | "inner")?,
-	x: number?,
-	y: number?,
-	blur: number?,
-	spread: number?,
-	color: ColorRef?,
-	opacity: number?,
-	pulse: GlowPulseSpec?,
-}
-
-export type TransitionSpec = boolean | {
-	enabled: boolean?,
-	stiffness: number?,
-	damping: number?,
-}
-
-export type DecorationPatch = {
-	enabled: boolean?,
-	radius: CornerRadiusSpec?,
-	border: (boolean | BorderLayerSpec | { BorderLayerSpec })?,
-	borders: { BorderLayerSpec }?,
-	shadow: (boolean | ShadowLayerSpec | { ShadowLayerSpec })?,
-	shadows: { ShadowLayerSpec }?,
-	glow: (boolean | GlowLayerSpec | { GlowLayerSpec })?,
-	glows: { GlowLayerSpec }?,
-	transition: TransitionSpec?,
-}
-
-export type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
 
 export type RulePredicate = {
 	focused: boolean?,
+	moving: boolean?,
 	grabbed: boolean?,
 	drop_target: boolean?,
 	floating: boolean?,
@@ -146,40 +110,18 @@ export type RulePredicate = {
 	solo: boolean?,
 	xwayland: boolean?,
 	is_light: boolean?,
-	decoration_style: (DecorationStyle | { DecorationStyle })?,
+	chrome: (ChromeMode | { ChromeMode })?,
 	layout_id: (string | { string })?,
 	app_id: (string | { string })?,
 	title: (string | { string })?,
 	workspace: (number | { number })?,
 }
 
-export type DecorationRule = DecorationPatch & {
+export type ChromeRule = ChromePatch & {
 	when: RulePredicate?,
 }
 
-export type WindowDecorationContext = {
-	id: number,
-	focused: boolean,
-	grabbed: boolean,
-	drop_target: boolean,
-	floating: boolean,
-	tiled: boolean,
-	fullscreen: boolean,
-	urgent: boolean,
-	solo: boolean,
-	xwayland: boolean,
-	is_light: boolean,
-	decoration_style: DecorationStyle,
-	layout_id: string,
-	workspace: number,
-	window_count: number,
-	app_id: string,
-	title: string,
-	defaults: { [string]: boolean | number | string },
-}
-
-export type DecorationPlugin = DecorationPatch & {
-	base: DecorationPatch?,
-	rules: { DecorationRule }?,
-	resolve: ((ctx: WindowDecorationContext) -> DecorationPatch?)?,
+export type DecorationPlugin = ChromePatch & {
+	base: ChromePatch?,
+	rules: { ChromeRule }?,
 }

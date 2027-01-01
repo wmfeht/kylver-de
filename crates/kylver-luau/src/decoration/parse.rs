@@ -5,23 +5,21 @@ use super::*;
 pub(super) fn parse_compiled_set(
     plugin_id: &str,
     module: &Table,
-) -> mlua::Result<CompiledDecorationSet> {
-    let mut base = DecorationSpec::default();
+) -> mlua::Result<CompiledChromeSet> {
+    let mut base = ChromeSpec::default();
 
     if let Some(base_tbl) = module.get::<Option<Table>>("base")? {
-        let patch = parse_decoration_patch(plugin_id, &base_tbl)?;
+        let patch = parse_chrome_patch(plugin_id, &base_tbl)?;
         base.apply_patch(&patch);
     } else {
-        // Ergonomic shorthand: allow putting `border`/`shadows`/`glow`/`radius` directly on the
-        // returned table when `base` is omitted.
-        let root_patch = parse_decoration_patch(plugin_id, module)?;
+        let root_patch = parse_chrome_patch(plugin_id, module)?;
         base.apply_patch(&root_patch);
     }
 
     let mut rules = Vec::new();
     if let Some(rules_tbl) = module.get::<Option<Table>>("rules")? {
         for pair in rules_tbl.sequence_values::<Table>() {
-            if rules.len() >= MAX_DECORATION_RULES {
+            if rules.len() >= MAX_CHROME_RULES {
                 break;
             }
             let rule_tbl = pair?;
@@ -29,12 +27,12 @@ pub(super) fn parse_compiled_set(
                 Some(when_tbl) => PredicateParser { plugin_id }.parse(&when_tbl)?,
                 None => RulePredicate::default(),
             };
-            let patch = parse_decoration_patch(plugin_id, &rule_tbl)?;
-            rules.push(DecorationRule { when, patch });
+            let patch = parse_chrome_patch(plugin_id, &rule_tbl)?;
+            rules.push(ChromeRule { when, patch });
         }
     }
 
-    Ok(CompiledDecorationSet { base, rules }.sanitized())
+    Ok(CompiledChromeSet { base, rules }.sanitized())
 }
 
 struct PredicateParser<'a> {
@@ -44,19 +42,19 @@ struct PredicateParser<'a> {
 impl PredicateParser<'_> {
     fn parse(&self, tbl: &Table) -> mlua::Result<RulePredicate> {
         let plugin_id = self.plugin_id;
-        let decoration_styles = match tbl.get::<Value>("decoration_style")? {
+        let chrome_modes = match tbl.get::<Value>("chrome")? {
             Value::Nil => None,
-            Value::String(s) => Some(vec![self.parse_decoration_style(&s.to_str()?)?]),
+            Value::String(s) => Some(vec![self.parse_chrome_mode(&s.to_str()?)?]),
             Value::Table(list) => {
-                let mut styles = Vec::new();
+                let mut modes = Vec::new();
                 for item in list.sequence_values::<String>() {
-                    styles.push(self.parse_decoration_style(&item?)?);
+                    modes.push(self.parse_chrome_mode(&item?)?);
                 }
-                Some(styles)
+                Some(modes)
             }
             other => {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "plugin `{plugin_id}`: `when.decoration_style` expects string or list, got {}",
+                    "plugin `{plugin_id}`: `when.chrome` expects string or list, got {}",
                     other.type_name()
                 )));
             }
@@ -75,7 +73,7 @@ impl PredicateParser<'_> {
             solo: tbl.get("solo")?,
             xwayland: tbl.get("xwayland")?,
             is_light: tbl.get("is_light")?,
-            decoration_styles,
+            chrome_modes,
             layout_ids: self.parse_string_matchers(tbl, "layout_id")?,
             app_ids: self.parse_string_matchers(tbl, "app_id")?,
             titles: self.parse_string_matchers(tbl, "title")?,
@@ -85,19 +83,16 @@ impl PredicateParser<'_> {
 
     fn parse_workspaces(&self, tbl: &Table) -> mlua::Result<Option<Vec<u32>>> {
         let plugin_id = self.plugin_id;
-        let workspaces = match tbl.get::<Value>("workspace")? {
-            Value::Nil => None,
-            Value::Integer(i) if i >= 1 => Some(vec![u32::try_from(i).unwrap_or(1)]),
-            Value::Number(n) if n.is_finite() && n >= 1.0 => Some(vec![n.round() as u32]),
-            Value::Table(list) => Some(workspace_ids(&list)?),
-            other => {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "plugin `{plugin_id}`: `when.workspace` expects integer or list, got {}",
-                    other.type_name()
-                )));
-            }
-        };
-        Ok(workspaces)
+        match tbl.get::<Value>("workspace")? {
+            Value::Nil => Ok(None),
+            Value::Integer(i) if i >= 1 => Ok(Some(vec![u32::try_from(i).unwrap_or(1)])),
+            Value::Number(n) if n.is_finite() && n >= 1.0 => Ok(Some(vec![n.round() as u32])),
+            Value::Table(list) => Ok(Some(workspace_ids(&list)?)),
+            other => Err(mlua::Error::RuntimeError(format!(
+                "plugin `{plugin_id}`: `when.workspace` expects integer or list, got {}",
+                other.type_name()
+            ))),
+        }
     }
 
     fn parse_string_matchers(
@@ -123,15 +118,14 @@ impl PredicateParser<'_> {
         }
     }
 
-    fn parse_decoration_style(&self, raw: &str) -> mlua::Result<DecorationStyle> {
+    fn parse_chrome_mode(&self, raw: &str) -> mlua::Result<ChromeMode> {
         let plugin_id = self.plugin_id;
         match raw {
-            "none" => Ok(DecorationStyle::None),
-            "tiling_border" => Ok(DecorationStyle::TilingBorder),
-            "tab_strip" => Ok(DecorationStyle::TabStrip),
-            "floating_titlebar" => Ok(DecorationStyle::FloatingTitlebar),
+            "none" => Ok(ChromeMode::None),
+            "titlebar" => Ok(ChromeMode::Titlebar),
+            "tab_strip" => Ok(ChromeMode::TabStrip),
             other => Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: unknown decoration_style `{other}`"
+                "plugin `{plugin_id}`: unknown chrome mode `{other}`"
             ))),
         }
     }
@@ -148,382 +142,223 @@ fn workspace_ids(list: &Table) -> mlua::Result<Vec<u32>> {
     Ok(ids)
 }
 
-pub(super) fn parse_decoration_patch(
-    plugin_id: &str,
-    tbl: &Table,
-) -> mlua::Result<DecorationPatch> {
-    let enabled: Option<bool> = tbl.get("enabled")?;
-    let radius = match tbl.get::<Value>("radius")? {
-        Value::Nil => None,
-        v => Some(parse_radius(plugin_id, v)?),
-    };
-
-    let borders = parse_layers(
-        plugin_id,
-        tbl,
-        LayerField {
-            plural: "borders",
-            name: "border",
-            limit: MAX_DECORATION_BORDERS,
-            parse: parse_border_layer,
-        },
-    )?;
-    let shadows = parse_layers(
-        plugin_id,
-        tbl,
-        LayerField {
-            plural: "shadows",
-            name: "shadow",
-            limit: MAX_DECORATION_SHADOWS,
-            parse: parse_shadow_layer,
-        },
-    )?;
-    let glows = parse_layers(
-        plugin_id,
-        tbl,
-        LayerField {
-            plural: "glows",
-            name: "glow",
-            limit: MAX_DECORATION_GLOWS,
-            parse: parse_glow_layer,
-        },
-    )?;
-    let transition = match tbl.get::<Value>("transition")? {
-        Value::Nil => None,
-        Value::Boolean(enabled) => Some(DecorationTransitionSpec {
-            enabled,
-            stiffness: None,
-            damping: None,
-        }),
-        Value::Table(t_tbl) => Some(DecorationTransitionSpec {
-            enabled: t_tbl.get::<Option<bool>>("enabled")?.unwrap_or(true),
-            stiffness: opt_f32(&t_tbl, "stiffness")?,
-            damping: opt_f32(&t_tbl, "damping")?,
-        }),
-        other => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: `transition` expects table or bool, got {}",
-                other.type_name()
-            )));
-        }
-    };
-
-    Ok(DecorationPatch {
-        enabled,
-        radius,
-        borders,
-        shadows,
-        glows,
-        transition,
+fn parse_chrome_patch(plugin_id: &str, tbl: &Table) -> mlua::Result<ChromePatch> {
+    let titlebar = tbl
+        .get::<Option<Table>>("titlebar")?
+        .map(|t| parse_titlebar_patch(plugin_id, &t))
+        .transpose()?;
+    let tab_strip = tbl
+        .get::<Option<Table>>("tab_strip")?
+        .map(|t| parse_tab_strip_patch(plugin_id, &t))
+        .transpose()?;
+    Ok(ChromePatch {
+        titlebar,
+        tab_strip,
     }
     .sanitized())
 }
 
-struct LayerField<T> {
-    plural: &'static str,
-    name: &'static str,
-    limit: usize,
-    parse: fn(&str, &Table) -> mlua::Result<T>,
-}
-
-impl<T> LayerField<T> {
-    fn list(&self, plugin_id: &str, tbl: &Table) -> mlua::Result<Vec<T>> {
-        let mut out = Vec::new();
-        for item in tbl.sequence_values::<Table>() {
-            if out.len() >= self.limit {
-                break;
-            }
-            out.push((self.parse)(plugin_id, &item?)?);
-        }
-        Ok(out)
+fn parse_titlebar_patch(plugin_id: &str, tbl: &Table) -> mlua::Result<TitlebarPatch> {
+    Ok(TitlebarPatch {
+        enabled: tbl.get("enabled")?,
+        height: opt_f32(tbl, "height")?,
+        padding_x: opt_f32(tbl, "padding_x")?,
+        title_align: parse_opt_enum(tbl, "title_align", plugin_id, parse_titlebar_align)?,
+        button_side: parse_opt_enum(tbl, "button_side", plugin_id, parse_button_side)?,
+        buttons: parse_titlebar_buttons(plugin_id, tbl)?,
+        button_style: parse_opt_enum(tbl, "button_style", plugin_id, parse_button_style)?,
+        button_size: opt_f32(tbl, "button_size")?,
+        button_gap: opt_f32(tbl, "button_gap")?,
+        background: parse_opt_background(plugin_id, tbl)?,
+        divider: parse_opt_enum(tbl, "divider", plugin_id, parse_divider)?,
+        show_icon: tbl.get("show_icon")?,
+        show_focus_dot: tbl.get("show_focus_dot")?,
+        show_title: tbl.get("show_title")?,
     }
+    .sanitized())
 }
 
-fn parse_layers<T: Default>(
-    plugin_id: &str,
+fn parse_tab_strip_patch(plugin_id: &str, tbl: &Table) -> mlua::Result<TabStripPatch> {
+    Ok(TabStripPatch {
+        enabled: tbl.get("enabled")?,
+        height: opt_f32(tbl, "height")?,
+        padding_x: opt_f32(tbl, "padding_x")?,
+        padding_y: opt_f32(tbl, "padding_y")?,
+        gap: opt_f32(tbl, "gap")?,
+        style: parse_opt_enum(tbl, "style", plugin_id, parse_tab_style)?,
+        close_visibility: parse_opt_enum(
+            tbl,
+            "close_visibility",
+            plugin_id,
+            parse_tab_close_visibility,
+        )?,
+        close_size: opt_f32(tbl, "close_size")?,
+        indicator_height: opt_f32(tbl, "indicator_height")?,
+        compact_indicator_thickness: opt_u32(tbl, "compact_indicator_thickness")?,
+        background: parse_opt_background(plugin_id, tbl)?,
+        divider: parse_opt_enum(tbl, "divider", plugin_id, parse_divider)?,
+        active_background: parse_opt_color(plugin_id, tbl, "active_background")?,
+        active_indicator: parse_opt_color(plugin_id, tbl, "active_indicator")?,
+        urgent_indicator: parse_opt_color(plugin_id, tbl, "urgent_indicator")?,
+        hover_background: parse_opt_color(plugin_id, tbl, "hover_background")?,
+        show_icon: tbl.get("show_icon")?,
+        show_title: tbl.get("show_title")?,
+        truncate: parse_opt_enum(tbl, "truncate", plugin_id, parse_tab_truncation)?,
+    }
+    .sanitized())
+}
+
+fn parse_opt_enum<T>(
     tbl: &Table,
-    field: LayerField<T>,
-) -> mlua::Result<Option<Vec<T>>> {
-    let name = field.name;
-    if let Some(values) = tbl.get::<Option<Table>>(field.plural)? {
-        return field.list(plugin_id, &values).map(Some);
-    }
-    let layers = match tbl.get::<Value>(name)? {
-        Value::Nil => return Ok(None),
-        Value::Boolean(false) => Vec::new(),
-        Value::Boolean(true) => vec![T::default()],
-        Value::Table(values) if name == "glow" && empty_table(&values)? => Vec::new(),
-        Value::Table(values) if is_sequence_of_tables(&values)? => {
-            field.list(plugin_id, &values)?
-        }
-        Value::Table(values) => vec![(field.parse)(plugin_id, &values)?],
-        other => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: `{name}` expects table or bool, got {}",
-                other.type_name()
-            )));
-        }
-    };
-    Ok(Some(layers))
-}
-
-fn empty_table(tbl: &Table) -> mlua::Result<bool> {
-    Ok(tbl.raw_len() == 0 && !table_has_any_key(tbl)?)
-}
-
-fn parse_radius(plugin_id: &str, value: Value) -> mlua::Result<CornerRadiusSpec> {
-    match value {
-        Value::Integer(i) => Ok(CornerRadiusSpec::uniform(i as f32)),
-        Value::Number(n) => Ok(CornerRadiusSpec::uniform(n as f32)),
-        Value::Table(tbl) => {
-            let continuous = tbl.get::<Option<bool>>("continuous")?.unwrap_or(true);
-            let scale_with_roundness = tbl
-                .get::<Option<bool>>("scale_with_roundness")?
-                .unwrap_or(true);
-
-            if tbl.get::<Option<String>>("token")?.is_some() {
-                let scale = opt_f32(&tbl, "scale")?.unwrap_or(2.0);
-                return Ok(CornerRadiusSpec {
-                    kind: RadiusKind::TokenScaled { scale },
-                    continuous,
-                    scale_with_roundness,
-                });
-            }
-
-            if tbl.raw_len() >= 4 {
-                let tl = read_seq_f32(&tbl, 1, 0.0)?;
-                let tr = read_seq_f32(&tbl, 2, tl)?;
-                let br = read_seq_f32(&tbl, 3, tl)?;
-                let bl = read_seq_f32(&tbl, 4, tr)?;
-                return Ok(CornerRadiusSpec {
-                    kind: RadiusKind::Fixed([tl, tr, br, bl]),
-                    continuous,
-                    scale_with_roundness,
-                });
-            }
-
-            if let Some(all) = opt_f32(&tbl, "all")? {
-                return Ok(CornerRadiusSpec {
-                    kind: RadiusKind::Fixed([all; 4]),
-                    continuous,
-                    scale_with_roundness,
-                });
-            }
-
-            let tl = opt_f32(&tbl, "tl")?.unwrap_or(0.0);
-            let tr = opt_f32(&tbl, "tr")?.unwrap_or(tl);
-            let br = opt_f32(&tbl, "br")?.unwrap_or(tl);
-            let bl = opt_f32(&tbl, "bl")?.unwrap_or(tr);
-            Ok(CornerRadiusSpec {
-                kind: RadiusKind::Fixed([tl, tr, br, bl]),
-                continuous,
-                scale_with_roundness,
-            })
-        }
+    key: &str,
+    plugin_id: &str,
+    parse: fn(&str, &str) -> mlua::Result<T>,
+) -> mlua::Result<Option<T>> {
+    match tbl.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(parse(plugin_id, &s.to_str()?)?)),
         other => Err(mlua::Error::RuntimeError(format!(
-            "plugin `{plugin_id}`: `radius` expects number or table, got {}",
+            "plugin `{plugin_id}`: `{key}` expects string, got {}",
             other.type_name()
         ))),
     }
 }
 
-fn parse_border_layer(plugin_id: &str, tbl: &Table) -> mlua::Result<BorderLayerSpec> {
-    let enabled = tbl.get::<Option<bool>>("enabled")?.unwrap_or(true);
-    let widths = match tbl.get::<Value>("width")? {
-        Value::Nil => BorderWidths::Uniform(2.0),
-        Value::Integer(i) => BorderWidths::Uniform(i as f32),
-        Value::Number(n) => BorderWidths::Uniform(n as f32),
-        Value::Table(w_tbl) => BorderWidths::Sides {
-            top: opt_f32(&w_tbl, "top")?.unwrap_or(0.0),
-            right: opt_f32(&w_tbl, "right")?.unwrap_or(0.0),
-            bottom: opt_f32(&w_tbl, "bottom")?.unwrap_or(0.0),
-            left: opt_f32(&w_tbl, "left")?.unwrap_or(0.0),
-        },
-        other => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: `border.width` expects number or table, got {}",
-                other.type_name()
-            )));
-        }
-    };
-
-    let placement = match tbl.get::<Option<String>>("placement")?.as_deref() {
-        None | Some("outside") => BorderPlacement::Outside,
-        Some("center") => BorderPlacement::Center,
-        Some("inside") => BorderPlacement::Inside,
-        Some(other) => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: unknown border.placement `{other}`"
-            )));
-        }
-    };
-
-    let inset = opt_f32(tbl, "inset")?.unwrap_or(0.0);
-    let opacity = opt_f32(tbl, "opacity")?.unwrap_or(1.0);
-
-    let paint = if let Some(grad_tbl) = tbl.get::<Option<Table>>("gradient")? {
-        BorderPaint::Gradient(parse_gradient(plugin_id, &grad_tbl)?)
-    } else {
-        match tbl.get::<Value>("color")? {
-            Value::Nil => BorderPaint::Solid(ColorRef::token("border.subtle")),
-            v => BorderPaint::Solid(parse_color_ref(plugin_id, v)?),
-        }
-    };
-
-    let style_str = tbl.get::<Option<String>>("style")?;
-    let dash = if style_str.as_deref() == Some("dashed") || has_numeric_dash(tbl)? {
-        Some(BorderDashSpec {
-            dash: opt_f32(tbl, "dash")?.unwrap_or(8.0),
-            gap: opt_f32(tbl, "gap")?.unwrap_or(6.0),
-            phase: opt_f32(tbl, "phase")?.unwrap_or(0.0),
-            speed: opt_f32(tbl, "speed")?.unwrap_or(0.0),
-        })
-    } else {
-        None
-    };
-
-    Ok(BorderLayerSpec {
-        enabled,
-        widths,
-        placement,
-        inset,
-        paint,
-        dash,
-        opacity,
+fn parse_titlebar_align(plugin_id: &str, raw: &str) -> mlua::Result<TitlebarAlign> {
+    match raw {
+        "left" => Ok(TitlebarAlign::Left),
+        "center" => Ok(TitlebarAlign::Center),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown title_align `{other}`"
+        ))),
     }
-    .sanitized())
 }
 
-fn has_numeric_dash(tbl: &Table) -> mlua::Result<bool> {
-    Ok(tbl.get::<Value>("dash")?.is_number() || tbl.get::<Value>("dash")?.is_integer())
-}
-
-fn gradient_stop(plugin_id: &str, val: Value, default_pos: f32) -> mlua::Result<GradientStopSpec> {
-    if let Value::Table(stop_tbl) = &val
-        && stop_tbl.get::<Option<Value>>("color")?.is_some()
-    {
-        let pos = opt_f32(stop_tbl, "pos")?.unwrap_or(default_pos);
-        let color = parse_color_ref(plugin_id, stop_tbl.get("color")?)?;
-        return Ok(GradientStopSpec { pos, color });
+fn parse_button_side(plugin_id: &str, raw: &str) -> mlua::Result<ButtonSide> {
+    match raw {
+        "left" => Ok(ButtonSide::Left),
+        "right" => Ok(ButtonSide::Right),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown button_side `{other}`"
+        ))),
     }
-    Ok(GradientStopSpec {
-        pos: default_pos,
-        color: parse_color_ref(plugin_id, val)?,
-    })
 }
 
-fn parse_gradient(plugin_id: &str, tbl: &Table) -> mlua::Result<BorderGradientSpec> {
-    let kind = match tbl.get::<Option<String>>("kind")?.as_deref() {
-        None | Some("linear") => GradientKind::Linear,
-        Some("conic") => GradientKind::Conic,
-        Some(other) => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: unknown gradient.kind `{other}`"
-            )));
-        }
+fn parse_button_style(plugin_id: &str, raw: &str) -> mlua::Result<ButtonStyle> {
+    match raw {
+        "icons" => Ok(ButtonStyle::Icons),
+        "dots" => Ok(ButtonStyle::Dots),
+        "pills" => Ok(ButtonStyle::Pills),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown button_style `{other}`"
+        ))),
+    }
+}
+
+fn parse_titlebar_buttons(
+    plugin_id: &str,
+    tbl: &Table,
+) -> mlua::Result<Option<Vec<TitlebarButton>>> {
+    let Some(list) = tbl.get::<Option<Table>>("buttons")? else {
+        return Ok(None);
     };
-
-    let angle_deg = opt_f32(tbl, "angle_deg")?
-        .or(opt_f32(tbl, "angle")?)
-        .unwrap_or(90.0);
-    let speed_deg_per_sec = opt_f32(tbl, "speed_deg_per_sec")?
-        .or(opt_f32(tbl, "speed")?)
-        .unwrap_or(0.0);
-
-    let stops_tbl: Table = tbl.get("stops")?;
-    let mut stops = Vec::new();
-    let count = stops_tbl.raw_len();
-    for (idx, item) in stops_tbl.sequence_values::<Value>().enumerate() {
-        if stops.len() >= MAX_DECORATION_GRADIENT_STOPS {
+    let mut out = Vec::new();
+    for item in list.sequence_values::<String>() {
+        if out.len() >= MAX_TITLEBAR_BUTTONS {
             break;
         }
-        let val = item?;
-        let default_pos = if count > 1 {
-            (idx as f32) / ((count - 1) as f32)
-        } else {
-            0.0
+        let raw = item?;
+        let btn = match raw.as_str() {
+            "close" => TitlebarButton::Close,
+            "maximize" => TitlebarButton::Maximize,
+            "minimize" => TitlebarButton::Minimize,
+            "pin" => TitlebarButton::Pin,
+            "icon" => TitlebarButton::Icon,
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "plugin `{plugin_id}`: unknown titlebar button `{other}`"
+                )));
+            }
         };
-        stops.push(gradient_stop(plugin_id, val, default_pos)?);
+        out.push(btn);
     }
-
-    Ok(BorderGradientSpec {
-        kind,
-        angle_deg,
-        speed_deg_per_sec,
-        stops,
-    }
-    .sanitized())
+    Ok(Some(out))
 }
 
-fn parse_shadow_layer(plugin_id: &str, tbl: &Table) -> mlua::Result<ShadowLayerSpec> {
-    let enabled = tbl.get::<Option<bool>>("enabled")?.unwrap_or(true);
-    let x = opt_f32(tbl, "x")?.unwrap_or(0.0);
-    let y = opt_f32(tbl, "y")?.unwrap_or(8.0);
-    let blur = opt_f32(tbl, "blur")?.unwrap_or(20.0);
-    let spread = opt_f32(tbl, "spread")?.unwrap_or(0.0);
-    let opacity = opt_f32(tbl, "opacity")?.unwrap_or(0.38);
-    let punch_out = tbl.get::<Option<bool>>("punch_out")?.unwrap_or(true);
-    let color = match tbl.get::<Value>("color")? {
-        Value::Nil => ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-        v => parse_color_ref(plugin_id, v)?,
-    };
-
-    Ok(ShadowLayerSpec {
-        enabled,
-        x,
-        y,
-        blur,
-        spread,
-        color,
-        opacity,
-        punch_out,
+fn parse_divider(plugin_id: &str, raw: &str) -> mlua::Result<ChromeDivider> {
+    match raw {
+        "subtle" => Ok(ChromeDivider::Subtle),
+        "base" => Ok(ChromeDivider::Base),
+        "accent" => Ok(ChromeDivider::Accent),
+        "none" => Ok(ChromeDivider::None),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown divider `{other}`"
+        ))),
     }
-    .sanitized())
 }
 
-fn parse_glow_layer(plugin_id: &str, tbl: &Table) -> mlua::Result<GlowLayerSpec> {
-    let enabled = tbl.get::<Option<bool>>("enabled")?.unwrap_or(true);
-    let placement = match tbl.get::<Option<String>>("placement")?.as_deref() {
-        None | Some("outer") => GlowPlacement::Outer,
-        Some("inner") => GlowPlacement::Inner,
-        Some(other) => {
-            return Err(mlua::Error::RuntimeError(format!(
-                "plugin `{plugin_id}`: unknown glow.placement `{other}`"
-            )));
+fn parse_tab_style(plugin_id: &str, raw: &str) -> mlua::Result<TabStyle> {
+    match raw {
+        "pills" => Ok(TabStyle::Pills),
+        "folders" => Ok(TabStyle::Folders),
+        "underline" => Ok(TabStyle::Underline),
+        "compact" => Ok(TabStyle::Compact),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown tab_strip.style `{other}`"
+        ))),
+    }
+}
+
+fn parse_tab_close_visibility(plugin_id: &str, raw: &str) -> mlua::Result<TabCloseVisibility> {
+    match raw {
+        "always" => Ok(TabCloseVisibility::Always),
+        "active" => Ok(TabCloseVisibility::Active),
+        "hover" => Ok(TabCloseVisibility::Hover),
+        "never" => Ok(TabCloseVisibility::Never),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown tab_strip.close_visibility `{other}`"
+        ))),
+    }
+}
+
+fn parse_tab_truncation(plugin_id: &str, raw: &str) -> mlua::Result<TabTruncation> {
+    match raw {
+        "ellipsis" => Ok(TabTruncation::Ellipsis),
+        "clip" => Ok(TabTruncation::Clip),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "plugin `{plugin_id}`: unknown tab_strip.truncate `{other}`"
+        ))),
+    }
+}
+
+fn parse_opt_background(plugin_id: &str, tbl: &Table) -> mlua::Result<Option<ChromeBackground>> {
+    match tbl.get::<Value>("background")? {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let text = s.to_str()?;
+            let trimmed = text.trim();
+            match trimmed {
+                "bar" => Ok(Some(ChromeBackground::Bar)),
+                "raised" => Ok(Some(ChromeBackground::Raised)),
+                "base" => Ok(Some(ChromeBackground::Base)),
+                "transparent" => Ok(Some(ChromeBackground::Transparent)),
+                _ => Ok(Some(ChromeBackground::Color(parse_color_ref(
+                    plugin_id,
+                    Value::String(s),
+                )?))),
+            }
         }
-    };
-    let x = opt_f32(tbl, "x")?.unwrap_or(0.0);
-    let y = opt_f32(tbl, "y")?.unwrap_or(0.0);
-    let blur = opt_f32(tbl, "blur")?.unwrap_or(18.0);
-    let spread = opt_f32(tbl, "spread")?.unwrap_or(0.0);
-    let opacity = opt_f32(tbl, "opacity")?.unwrap_or(0.26);
-    let color = match tbl.get::<Value>("color")? {
-        Value::Nil => ColorRef::token("surface.accent"),
-        v => parse_color_ref(plugin_id, v)?,
-    };
-    let pulse = match tbl.get::<Option<Table>>("pulse")? {
-        Some(p_tbl) => Some(GlowPulseSpec {
-            period_secs: opt_f32(&p_tbl, "period")?
-                .or(opt_f32(&p_tbl, "period_secs")?)
-                .unwrap_or(3.0),
-            min_opacity: opt_f32(&p_tbl, "min_opacity")?.unwrap_or(opacity * 0.5),
-            max_opacity: opt_f32(&p_tbl, "max_opacity")?.unwrap_or(opacity),
-        }),
-        None => None,
-    };
-
-    Ok(GlowLayerSpec {
-        enabled,
-        placement,
-        x,
-        y,
-        blur,
-        spread,
-        color,
-        opacity,
-        pulse,
+        other => Ok(Some(ChromeBackground::Color(parse_color_ref(
+            plugin_id, other,
+        )?))),
     }
-    .sanitized())
+}
+
+fn parse_opt_color(plugin_id: &str, tbl: &Table, key: &str) -> mlua::Result<Option<ColorRef>> {
+    match tbl.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        val => Ok(Some(parse_color_ref(plugin_id, val)?)),
+    }
 }
 
 fn parse_color_ref(plugin_id: &str, value: Value) -> mlua::Result<ColorRef> {
@@ -560,17 +395,6 @@ fn parse_color_ref(plugin_id: &str, value: Value) -> mlua::Result<ColorRef> {
     }
 }
 
-fn is_sequence_of_tables(tbl: &Table) -> mlua::Result<bool> {
-    if tbl.raw_len() == 0 {
-        return Ok(false);
-    }
-    Ok(matches!(tbl.raw_get::<Value>(1)?, Value::Table(_)))
-}
-
-fn table_has_any_key(tbl: &Table) -> mlua::Result<bool> {
-    Ok(tbl.pairs::<Value, Value>().next().is_some())
-}
-
 fn opt_f32(tbl: &Table, key: &str) -> mlua::Result<Option<f32>> {
     match tbl.get::<Value>(key)? {
         Value::Nil => Ok(None),
@@ -583,17 +407,14 @@ fn opt_f32(tbl: &Table, key: &str) -> mlua::Result<Option<f32>> {
     }
 }
 
-pub(super) fn read_seq_f32(tbl: &Table, index: usize, fallback: f32) -> mlua::Result<f32> {
-    match tbl.raw_get::<Value>(index)? {
-        Value::Integer(i) => Ok(i as f32),
-        Value::Number(n) => {
-            let cast = n as f32;
-            if cast.is_finite() {
-                Ok(cast)
-            } else {
-                Ok(fallback)
-            }
-        }
-        _ => Ok(fallback),
+fn opt_u32(tbl: &Table, key: &str) -> mlua::Result<Option<u32>> {
+    match tbl.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::Integer(i) if i >= 0 => Ok(Some(u32::try_from(i).unwrap_or(u32::MAX))),
+        Value::Number(n) if n.is_finite() && n >= 0.0 => Ok(Some(n.round() as u32)),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "expected non-negative integer field `{key}`, got {}",
+            other.type_name()
+        ))),
     }
 }

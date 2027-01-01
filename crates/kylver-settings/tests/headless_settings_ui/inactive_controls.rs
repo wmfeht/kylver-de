@@ -614,12 +614,12 @@ fn assert_locked_a11y(rt: &Panel) {
     let glow_desc = glow.description().unwrap_or("");
     let shadow_desc = shadow.description().unwrap_or("");
     assert!(
-        glow_desc.contains("Inherited from Default: Off")
+        glow_desc.contains("Inherited from Window styles: Off")
             && glow_desc.contains("Saved override: On"),
         "unexpected glow a11y description: {glow_desc:?}"
     );
     assert!(
-        shadow_desc.contains("Inherited from Default: On")
+        shadow_desc.contains("Inherited from Window styles: On")
             && shadow_desc.contains("Saved override: Off"),
         "unexpected shadow a11y description: {shadow_desc:?}"
     );
@@ -674,7 +674,7 @@ fn assert_floating_shell_inherit_locks_both(rt: &mut Panel) {
         f_glow
             .description()
             .unwrap_or("")
-            .contains("Inherited from Default \u{00B7} Floating"),
+            .contains("Inherited from Window styles \u{00B7} Floating"),
         "expected floating source in a11y description: {:?}",
         f_glow.description()
     );

@@ -25,7 +25,7 @@ function Layout.compute(ctx)
 				rotation = {rotation},
 				z_index = i - 1,
 				opacity = 1.0,
-				decorations = "tiling_border",
+				chrome = "none",
 			}}
 		end
 	end

@@ -126,7 +126,7 @@ fn check_decoration(
             .expect("theme_changed after decoration set");
         let parsed_after_deco: SemanticTokens =
             toml::from_str(after_deco_toml).expect("valid SemanticTokens TOML after DecorationSet");
-        assert_eq!(parsed_after_deco.decoration, "kylver.neon");
+        assert_eq!(parsed_after_deco.decoration, "kylver.left");
     }
 
     let get_deco = send_request(
@@ -153,7 +153,7 @@ fn check_decoration(
     assert!(persisted.contains("preset = \"tokyo-night\""));
     assert!(persisted.contains("roundness = 1.6"));
     if set_deco.is_ok() {
-        assert!(persisted.contains("decoration = \"kylver.neon\""));
+        assert!(persisted.contains("decoration = \"kylver.left\""));
     }
 }
 
@@ -168,7 +168,7 @@ fn select_custom_theme(
     std::fs::create_dir_all(&themes_dir).expect("mkdir themes");
     std::fs::write(
         themes_dir.join("everforest.toml"),
-        "name = \"everforest\"\ndecoration = \"kylver.minimal\"\n[surface]\naccent = \"#7fbbb3\"\n",
+        "name = \"everforest\"\ndecoration = \"kylver.compact\"\n[surface]\naccent = \"#7fbbb3\"\n",
     )
     .expect("write everforest.toml");
 

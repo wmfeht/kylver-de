@@ -98,7 +98,7 @@ impl LayoutEngine for OffscreenTileLayout {
                         win.id,
                         WindowPose {
                             rect: r,
-                            decorations: DecorationStyle::FloatingTitlebar,
+                            chrome: WindowChrome::Titlebar,
                             ..WindowPose::default()
                         },
                     );

@@ -2,8 +2,8 @@
 
 use crate::*;
 use kylver_core::{
-    DecorationStyle, Direction, LayoutEngine, LayoutEvent, LayoutInput, LayoutValue, LayoutWindow,
-    Rect, Size, TabPosition, WindowId, WindowPose, WorkspaceTarget,
+    ChromeMode, Direction, LayoutEngine, LayoutEvent, LayoutInput, LayoutValue, LayoutWindow, Rect,
+    Size, TabPosition, WindowChrome, WindowId, WindowPose, WorkspaceTarget,
 };
 use std::{collections::BTreeMap, path::Path};
 use tempfile::TempDir;
@@ -57,7 +57,8 @@ fn bundled_master_layout_plugin_computes_master_stack_poses() {
     let p1 = poses_1.get(&WindowId(1)).expect("w1 pose");
 
     assert_eq!(p1.rect, Rect::new(12.0, 12.0, 976.0, 576.0));
-    assert_eq!(p1.decorations, DecorationStyle::TilingBorder);
+    assert_eq!(p1.chrome, WindowChrome::None);
+    assert_eq!(p1.chrome_mode(), ChromeMode::None);
 
     // 3 windows -> master (531x576) + 2 equal stack windows (435x283 each)
     let poses_3 = plugin
@@ -171,7 +172,8 @@ fn assert_floating_cascade(reg: &mut LayoutPluginRegistry) {
     let f1 = &f_poses[&WindowId(1)];
     let f2 = &f_poses[&WindowId(2)];
     let f3 = &f_poses[&WindowId(3)];
-    assert_eq!(f1.decorations, DecorationStyle::FloatingTitlebar);
+    assert_eq!(f1.chrome, WindowChrome::Titlebar);
+    assert_eq!(f1.chrome_mode(), ChromeMode::Titlebar);
 
     for (prev, next) in [(f1, f2), (f2, f3)] {
         assert!(next.rect.x > prev.rect.x && next.rect.y > prev.rect.y);
@@ -340,7 +342,7 @@ function M.compute(ctx, state)
             rect = { x = state.offset_x + (idx - 1) * 400, y = 0, width = 400, height = 600 },
             hidden = is_hidden,
             hover_focusable = idx == 1,
-            decorations = if strip then "tab_strip" else "tiling_border",
+            chrome = "none",
             tab_strip = strip,
         }
     end

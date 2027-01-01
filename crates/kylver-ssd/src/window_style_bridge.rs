@@ -1,133 +1,198 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{
-    BorderPlacement as CoreBorderPlacement, DecorationProvider, DecorationStyle,
-    GlowPlacement as CoreGlowPlacement, WindowDecorationContext,
-};
+use kylver_core::WindowDecorationContext;
 use kylver_kit::{KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
-    GlowStyleConfig, ResolvedWindowStyle, Rgba, SemanticTokens, ShadowLayerConfig,
-    ShadowStyleConfig, StyleColorRef, WindowStateStyleConfig, WindowStyleDefaults,
-    WindowStyleState, resolve_window_style, resolve_window_style_with_defaults,
+    BorderEffect, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
+    WindowStyleState, resolve_window_style,
 };
+use rune::Color;
 
 use crate::ThemeRef;
 use crate::resolve::{
-    ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
-    ResolvedShadowLayer, resolve_spec,
+    GlowPulseSpec, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
+    ResolvedShadowLayer,
 };
 
+const FLOATING_SHADOW_OFFSET_Y_DELTA: f32 = 4.0;
+const FLOATING_SHADOW_BLUR_DELTA: f32 = 8.0;
+const FLOATING_SHADOW_OPACITY_DELTA: f32 = 0.08;
+
 pub(crate) fn resolve_window_decoration(
-    provider: &mut impl DecorationProvider,
     ctx: &WindowDecorationContext<'_>,
     theme: ThemeRef<'_>,
     look: &KylverLook,
 ) -> ResolvedDecoration {
-    let bypass = ctx.in_overview
-        || ctx.drop_target
-        || ctx.fullscreen
-        || ctx.decoration_style == DecorationStyle::None;
-    let state = WindowStyleState::from_flags(ctx.grabbed, ctx.moving, ctx.focused);
-    let effective_state = if !bypass && theme.tokens.window_styles.is_using_at_rest(state) {
-        WindowStyleState::AtRest
-    } else {
-        state
-    };
-    let spec = if bypass {
-        provider.resolve(ctx, theme.revision)
-    } else {
-        resolve_spec_for_state(provider, ctx, effective_state, theme.revision)
-    };
-    let mut resolved = resolve_spec(&spec, theme.tokens, look);
-    if !bypass {
-        apply_state_overrides(effective_state, theme.tokens, &mut resolved);
+    if ctx.fullscreen {
+        return ResolvedDecoration::disabled();
     }
+
+    let tokens = theme.tokens;
+    let motion = tokens.motion.normalized();
+    let outer_base = if tokens.base_radius.is_finite() {
+        tokens.base_radius.clamp(0.0, 32.0) * 2.0
+    } else {
+        8.0
+    };
+    let radius = tokens.scaled_radius(outer_base);
+    let mut resolved = ResolvedDecoration {
+        enabled: true,
+        radii: [radius; 4],
+        continuous_corners: tokens.roundness.is_finite() && tokens.roundness > 0.0,
+        borders: Vec::new(),
+        shadows: Vec::new(),
+        glows: Vec::new(),
+        transition_enabled: motion.animations_enabled,
+        spring_stiffness: motion.spring_stiffness,
+        spring_damping: motion.spring_damping,
+    };
+
+    if ctx.in_overview {
+        apply_overview_style(ctx, tokens, look, &mut resolved);
+        return resolved;
+    }
+
+    if ctx.drop_target {
+        apply_drop_target_style(ctx, tokens, look, &mut resolved);
+        return resolved;
+    }
+
+    let state = WindowStyleState::from_flags(ctx.grabbed, ctx.moving, ctx.focused);
+    let style = resolve_window_style(state, tokens);
+    resolved.borders = build_border_layers(&style, tokens.is_light);
+    resolved.glows = collect_ssd_glows(&style);
+    resolved.shadows = collect_ssd_shadows(&style);
+
+    if ctx.floating && style.shadow_enabled {
+        apply_floating_elevation(&mut resolved.shadows);
+    }
+
     resolved
 }
 
-fn resolve_spec_for_state(
-    provider: &mut impl DecorationProvider,
+fn solid_border(width: f32, color: Color, opacity: f32) -> ResolvedBorderLayer {
+    ResolvedBorderLayer {
+        widths: [width; 4],
+        placement: BorderPlacement::Outside,
+        inset: 0.0,
+        paint: ResolvedBorderPaint::Solid(color),
+        dash: None,
+        opacity: opacity.clamp(0.0, 1.0),
+    }
+}
+
+fn apply_overview_style(
     ctx: &WindowDecorationContext<'_>,
-    state: WindowStyleState,
-    revision: u64,
-) -> kylver_core::DecorationSpec {
-    let any_active_state = ctx.focused || ctx.moving || ctx.grabbed;
-    match state {
-        WindowStyleState::AtRest if any_active_state => {
-            let at_rest_ctx = WindowDecorationContext {
-                focused: false,
-                moving: false,
-                grabbed: false,
-                ..ctx.clone()
-            };
-            provider.resolve(&at_rest_ctx, revision)
-        }
-        WindowStyleState::Moving if ctx.focused => {
-            let moving_ctx = WindowDecorationContext {
-                focused: false,
-                ..ctx.clone()
-            };
-            provider.resolve(&moving_ctx, revision)
-        }
-        _ => provider.resolve(ctx, revision),
-    }
-}
-
-pub(crate) fn apply_state_overrides(
-    state: WindowStyleState,
     tokens: &SemanticTokens,
+    look: &KylverLook,
     resolved: &mut ResolvedDecoration,
 ) {
-    if !resolved.enabled {
-        return;
+    let focused_style = resolve_window_style(WindowStyleState::Focused, tokens);
+    let rest_style = resolve_window_style(WindowStyleState::AtRest, tokens);
+    if ctx.overview_selected {
+        let width = focused_style.border.thickness.max(3.0);
+        resolved.borders = vec![solid_border(width, look.border_accent, 1.0)];
+        let outer_boost = if focused_style.glow_enabled {
+            0.04
+        } else {
+            0.0
+        };
+        resolved.glows = vec![
+            ResolvedGlowLayer {
+                placement: GlowPlacement::Outer,
+                x: 0.0,
+                y: 0.0,
+                blur: 22.0,
+                spread: 2.0,
+                color: look.accent,
+                opacity: (0.34_f32 + outer_boost).min(1.0),
+                pulse: None,
+            },
+            ResolvedGlowLayer {
+                placement: GlowPlacement::Inner,
+                x: 0.0,
+                y: 0.0,
+                blur: 5.0,
+                spread: 0.0,
+                color: look.border_accent,
+                opacity: 0.18,
+                pulse: None,
+            },
+        ];
+    } else if ctx.overview_hovered {
+        resolved.borders = vec![solid_border(2.0, look.border_accent, 0.72)];
+        resolved.glows = vec![ResolvedGlowLayer {
+            placement: GlowPlacement::Outer,
+            x: 0.0,
+            y: 0.0,
+            blur: 14.0,
+            spread: 1.0,
+            color: look.accent,
+            opacity: 0.16,
+            pulse: None,
+        }];
+    } else {
+        let width = rest_style.border.thickness.clamp(1.0, 2.0);
+        resolved.borders = vec![solid_border(width, look.border_subtle, 1.0)];
     }
-    let has_custom_defaults = tokens.decoration == kylver_tokens::DEFAULT_DECORATION_ID
-        && tokens.window_styles.defaults != WindowStyleDefaults::default();
-    let ov = tokens.window_styles.overrides.for_state(state);
-    let has_overrides = ov.is_some_and(|o| !o.is_empty());
-    if !has_custom_defaults && !has_overrides {
-        return;
-    }
-
-    if has_custom_defaults {
-        let style = resolve_window_style(state, tokens);
-        apply_all_resolved_layers(&style, tokens.is_light, resolved);
-        return;
-    }
-
-    let Some(ov) = ov else {
-        return;
-    };
-    let pack_defaults = derive_pack_defaults(state, resolved, &tokens.window_styles.defaults);
-    let style = resolve_window_style_with_defaults(state, tokens, &pack_defaults);
-    apply_resolved_layers(&style, ov, tokens.is_light, resolved);
+    resolved.shadows = collect_ssd_shadows(&rest_style);
 }
 
-fn apply_all_resolved_layers(
-    style: &ResolvedWindowStyle,
-    is_light: bool,
+fn apply_drop_target_style(
+    ctx: &WindowDecorationContext<'_>,
+    tokens: &SemanticTokens,
+    look: &KylverLook,
     resolved: &mut ResolvedDecoration,
 ) {
-    resolved.borders = build_border_override(style, is_light);
-    resolved.glows = collect_ssd_glows(style);
-    resolved.shadows = collect_ssd_shadows(style);
+    let state = WindowStyleState::from_flags(ctx.grabbed, ctx.moving, ctx.focused);
+    let base_style = resolve_window_style(state, tokens);
+    resolved.borders = vec![solid_border(3.0, look.text_success, 1.0)];
+    resolved.glows = vec![
+        ResolvedGlowLayer {
+            placement: GlowPlacement::Outer,
+            x: 0.0,
+            y: 0.0,
+            blur: 18.0,
+            spread: 1.5,
+            color: look.text_success,
+            opacity: 0.30,
+            pulse: Some(GlowPulseSpec {
+                period_secs: 1.8,
+                min_opacity: 0.22,
+                max_opacity: 0.38,
+            }),
+        },
+        ResolvedGlowLayer {
+            placement: GlowPlacement::Inner,
+            x: 0.0,
+            y: 0.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: look.text_success,
+            opacity: 0.16,
+            pulse: None,
+        },
+    ];
+    resolved.shadows = collect_ssd_shadows(&base_style);
 }
 
-fn apply_resolved_layers(
-    style: &ResolvedWindowStyle,
-    ov: &kylver_tokens::WindowStateStyleOverride,
-    is_light: bool,
-    resolved: &mut ResolvedDecoration,
-) {
-    if ov.border.as_ref().is_some_and(|b| !b.is_empty()) {
-        resolved.borders = build_border_override(style, is_light);
+fn apply_floating_elevation(shadows: &mut Vec<ResolvedShadowLayer>) {
+    if shadows.is_empty() {
+        shadows.push(ResolvedShadowLayer {
+            x: 0.0,
+            y: 6.0,
+            blur: 16.0,
+            spread: 0.0,
+            color: Color::BLACK,
+            opacity: 0.22,
+            punch_out: true,
+        });
+        return;
     }
-    if ov.glow.as_ref().is_some_and(|g| !g.is_empty()) {
-        resolved.glows = collect_ssd_glows(style);
-    }
-    if ov.shadow.as_ref().is_some_and(|s| !s.is_empty()) {
-        resolved.shadows = collect_ssd_shadows(style);
+    for layer in shadows {
+        layer.y += FLOATING_SHADOW_OFFSET_Y_DELTA;
+        layer.blur += FLOATING_SHADOW_BLUR_DELTA;
+        layer.opacity = (layer.opacity + FLOATING_SHADOW_OPACITY_DELTA).clamp(0.0, 0.65);
     }
 }
 
@@ -135,22 +200,21 @@ fn collect_ssd_glows(style: &ResolvedWindowStyle) -> Vec<ResolvedGlowLayer> {
     if !style.glow_enabled {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for g in &style.glows {
-        if g.opacity > 1e-4 {
-            out.push(ResolvedGlowLayer {
-                placement: map_glow_placement(g.placement),
-                x: 0.0,
-                y: 0.0,
-                blur: g.blur.max(0.0),
-                spread: g.spread,
-                color: to_rune_color(g.color),
-                opacity: g.opacity.clamp(0.0, 1.0),
-                pulse: None,
-            });
-        }
-    }
-    out
+    style
+        .glows
+        .iter()
+        .filter(|g| g.opacity > 1e-4)
+        .map(|g| ResolvedGlowLayer {
+            placement: g.placement,
+            x: 0.0,
+            y: 0.0,
+            blur: g.blur.max(0.0),
+            spread: g.spread,
+            color: to_rune_color(g.color),
+            opacity: g.opacity.clamp(0.0, 1.0),
+            pulse: None,
+        })
+        .collect()
 }
 
 fn collect_ssd_shadows(style: &ResolvedWindowStyle) -> Vec<ResolvedShadowLayer> {
@@ -172,144 +236,7 @@ fn collect_ssd_shadows(style: &ResolvedWindowStyle) -> Vec<ResolvedShadowLayer> 
         .collect()
 }
 
-fn derive_pack_defaults(
-    state: WindowStyleState,
-    resolved: &ResolvedDecoration,
-    base_defaults: &WindowStyleDefaults,
-) -> WindowStyleDefaults {
-    let mut defaults = base_defaults.clone();
-    let fallback = base_defaults.for_state(state);
-    let slot = match state {
-        WindowStyleState::AtRest => &mut defaults.at_rest,
-        WindowStyleState::Focused => &mut defaults.focused,
-        WindowStyleState::Dragging => &mut defaults.dragging,
-        WindowStyleState::Moving => &mut defaults.moving,
-    };
-    *slot = WindowStateStyleConfig {
-        use_at_rest: fallback.use_at_rest,
-        border: pack_border_config(resolved, &fallback.border),
-        glow: map_non_empty_or(&resolved.glows, &fallback.glow, |layers| GlowStyleConfig {
-            enabled: true,
-            layers: layers
-                .iter()
-                .map(|g| GlowLayerConfig {
-                    color: StyleColorRef::Hex(rune_color_to_rgba(g.color)),
-                    placement: unmap_glow_placement(g.placement),
-                    opacity: g.opacity.clamp(0.0, 1.0),
-                    blur: g.blur.max(0.0),
-                    spread: g.spread,
-                })
-                .collect(),
-        }),
-        shadow: map_non_empty_or(&resolved.shadows, &fallback.shadow, |layers| {
-            ShadowStyleConfig {
-                enabled: true,
-                layers: layers
-                    .iter()
-                    .map(|s| ShadowLayerConfig {
-                        color: StyleColorRef::Hex(rune_color_to_rgba(s.color)),
-                        opacity: s.opacity.clamp(0.0, 1.0),
-                        blur: s.blur.max(0.0),
-                        spread: s.spread,
-                        offset_x: s.x,
-                        offset_y: s.y,
-                    })
-                    .collect(),
-            }
-        }),
-    };
-    defaults
-}
-
-fn map_non_empty_or<T, Out: Clone>(
-    items: &[T],
-    fallback: &Out,
-    build: impl FnOnce(&[T]) -> Out,
-) -> Out {
-    if items.is_empty() {
-        fallback.clone()
-    } else {
-        build(items)
-    }
-}
-
-fn pack_border_config(
-    resolved: &ResolvedDecoration,
-    fallback: &BorderStyleConfig,
-) -> BorderStyleConfig {
-    let Some(layer) = resolved.borders.first() else {
-        return fallback.clone();
-    };
-    let max_w = layer.widths.into_iter().fold(0.0_f32, f32::max);
-    if max_w <= 1e-4 {
-        return fallback.clone();
-    }
-    let (color, effect) = match &layer.paint {
-        ResolvedBorderPaint::Solid(c) => (
-            StyleColorRef::Hex(rune_color_to_rgba(*c)),
-            BorderEffect::Solid,
-        ),
-        ResolvedBorderPaint::PlasmaLightning { color, .. } => (
-            StyleColorRef::Hex(rune_color_to_rgba(*color)),
-            BorderEffect::PlasmaLightning,
-        ),
-        ResolvedBorderPaint::Fire { color, .. } => (
-            StyleColorRef::Hex(rune_color_to_rgba(*color)),
-            BorderEffect::Fire,
-        ),
-        ResolvedBorderPaint::LiquidMetal { color, .. } => (
-            StyleColorRef::Hex(rune_color_to_rgba(*color)),
-            BorderEffect::LiquidMetal,
-        ),
-        ResolvedBorderPaint::Gradient { .. } => (fallback.color.clone(), BorderEffect::Solid),
-    };
-    BorderStyleConfig {
-        enabled: true,
-        color,
-        thickness: max_w,
-        opacity: layer.opacity.clamp(0.0, 1.0),
-        placement: unmap_border_placement(layer.placement),
-        edges: infer_border_edges(layer.widths),
-        effect,
-    }
-}
-
-fn rune_color_to_rgba(c: rune::Color) -> Rgba {
-    Rgba {
-        r: c.r.clamp(0.0, 1.0),
-        g: c.g.clamp(0.0, 1.0),
-        b: c.b.clamp(0.0, 1.0),
-        a: 1.0,
-    }
-}
-
-fn infer_border_edges(widths: [f32; 4]) -> BorderEdges {
-    let active = widths.map(|w| w > 1e-4);
-    match active {
-        [true, false, false, false] => BorderEdges::Top,
-        [false, true, false, false] => BorderEdges::Right,
-        [false, false, true, false] => BorderEdges::Bottom,
-        [false, false, false, true] => BorderEdges::Left,
-        _ => BorderEdges::All,
-    }
-}
-
-const fn unmap_border_placement(placement: CoreBorderPlacement) -> BorderPlacement {
-    match placement {
-        CoreBorderPlacement::Outside => BorderPlacement::Outside,
-        CoreBorderPlacement::Inside => BorderPlacement::Inside,
-        CoreBorderPlacement::Center => BorderPlacement::Center,
-    }
-}
-
-const fn unmap_glow_placement(placement: CoreGlowPlacement) -> GlowPlacement {
-    match placement {
-        CoreGlowPlacement::Outer => GlowPlacement::Outer,
-        CoreGlowPlacement::Inner => GlowPlacement::Inner,
-    }
-}
-
-fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<ResolvedBorderLayer> {
+fn build_border_layers(style: &ResolvedWindowStyle, is_light: bool) -> Vec<ResolvedBorderLayer> {
     if !style.border.is_visible() {
         return Vec::new();
     }
@@ -338,20 +265,17 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
     let (widths, placement) = match style.border.effect {
         BorderEffect::Solid => (
             style.border.edges.widths(style.border.thickness),
-            map_border_placement(style.border.placement),
+            style.border.placement,
         ),
         BorderEffect::PlasmaLightning => (
             [style.border.thickness.max(2.0); 4],
-            CoreBorderPlacement::Outside,
+            BorderPlacement::Outside,
         ),
         BorderEffect::Fire => (
             [style.border.thickness.max(2.0), 0.0, 0.0, 0.0],
-            CoreBorderPlacement::Outside,
+            BorderPlacement::Outside,
         ),
-        BorderEffect::LiquidMetal => (
-            [style.border.thickness.max(3.0); 4],
-            map_border_placement(style.border.placement),
-        ),
+        BorderEffect::LiquidMetal => ([style.border.thickness.max(3.0); 4], style.border.placement),
     };
     vec![ResolvedBorderLayer {
         widths,
@@ -363,26 +287,9 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
     }]
 }
 
-const fn map_border_placement(placement: BorderPlacement) -> CoreBorderPlacement {
-    match placement {
-        BorderPlacement::Outside => CoreBorderPlacement::Outside,
-        BorderPlacement::Inside => CoreBorderPlacement::Inside,
-        BorderPlacement::Center => CoreBorderPlacement::Center,
-    }
-}
-
-const fn map_glow_placement(placement: GlowPlacement) -> CoreGlowPlacement {
-    match placement {
-        GlowPlacement::Outer => CoreGlowPlacement::Outer,
-        GlowPlacement::Inner => CoreGlowPlacement::Inner,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use kylver_core::{
-        BorderPlacement as CoreBP, DecorationProvider, DecorationSpec, WindowDecorationContext,
-    };
+    use kylver_core::WindowDecorationContext;
     use kylver_kit::KylverLook;
     use kylver_tokens::{
         BorderEdges, BorderPlacement, BorderStyleOverride, SemanticTokens, StyleColorRef,
@@ -390,18 +297,6 @@ mod tests {
     };
 
     use super::*;
-
-    struct StubProvider;
-
-    impl DecorationProvider for StubProvider {
-        fn resolve(
-            &mut self,
-            _ctx: &WindowDecorationContext<'_>,
-            _theme_revision: u64,
-        ) -> DecorationSpec {
-            DecorationSpec::default()
-        }
-    }
 
     #[test]
     fn use_at_rest_resolves_focused_to_at_rest_style_and_applies_overrides() {
@@ -423,16 +318,14 @@ mod tests {
             .use_at_rest = Some(true);
 
         let look = KylverLook::from_tokens(&tokens);
-        let mut provider = StubProvider;
         let ctx = WindowDecorationContext {
             focused: true,
             ..WindowDecorationContext::default()
         };
-        let resolved =
-            resolve_window_decoration(&mut provider, &ctx, ThemeRef::new(&tokens, 1), &look);
+        let resolved = resolve_window_decoration(&ctx, ThemeRef::new(&tokens, 1), &look);
         assert_eq!(resolved.borders.len(), 1);
         assert_eq!(resolved.borders[0].widths, [4.0; 4]);
-        assert_eq!(resolved.borders[0].placement, CoreBP::Inside);
+        assert_eq!(resolved.borders[0].placement, BorderPlacement::Inside);
     }
 
     #[test]
@@ -456,15 +349,13 @@ mod tests {
             ..BorderStyleOverride::default()
         });
         let look = KylverLook::from_tokens(&tokens);
-        let mut provider = StubProvider;
 
         let moving_ctx = WindowDecorationContext {
             focused: true,
             moving: true,
             ..WindowDecorationContext::default()
         };
-        let moving_res =
-            resolve_window_decoration(&mut provider, &moving_ctx, ThemeRef::new(&tokens, 1), &look);
+        let moving_res = resolve_window_decoration(&moving_ctx, ThemeRef::new(&tokens, 1), &look);
         assert_eq!(moving_res.borders[0].widths, [5.0; 4]);
 
         let drag_ctx = WindowDecorationContext {
@@ -473,8 +364,115 @@ mod tests {
             grabbed: true,
             ..WindowDecorationContext::default()
         };
-        let drag_res =
-            resolve_window_decoration(&mut provider, &drag_ctx, ThemeRef::new(&tokens, 1), &look);
+        let drag_res = resolve_window_decoration(&drag_ctx, ThemeRef::new(&tokens, 1), &look);
         assert_eq!(drag_res.borders[0].widths, [7.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn overview_drop_target_and_floating_elevation_derive_from_tokens() {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+
+        let selected = resolve_window_decoration(
+            &WindowDecorationContext {
+                in_overview: true,
+                overview_selected: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert_eq!(selected.borders[0].widths, [3.0; 4]);
+        assert_eq!(
+            selected.borders[0].paint,
+            ResolvedBorderPaint::Solid(look.border_accent)
+        );
+        assert_eq!(selected.glows.len(), 2);
+
+        let hovered = resolve_window_decoration(
+            &WindowDecorationContext {
+                in_overview: true,
+                overview_hovered: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert_eq!(hovered.borders[0].widths, [2.0; 4]);
+        assert_eq!(hovered.glows.len(), 1);
+
+        let unselected = resolve_window_decoration(
+            &WindowDecorationContext {
+                in_overview: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert_eq!(
+            unselected.borders[0].paint,
+            ResolvedBorderPaint::Solid(look.border_subtle)
+        );
+        assert!(unselected.glows.is_empty());
+
+        let drop_target = resolve_window_decoration(
+            &WindowDecorationContext {
+                drop_target: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert_eq!(drop_target.borders[0].widths, [3.0; 4]);
+        assert_eq!(
+            drop_target.borders[0].paint,
+            ResolvedBorderPaint::Solid(look.text_success)
+        );
+        assert!(drop_target.glows[0].pulse.is_some());
+
+        let tiled = resolve_window_decoration(
+            &WindowDecorationContext::default(),
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        let floating = resolve_window_decoration(
+            &WindowDecorationContext {
+                floating: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert!(floating.shadows[0].y > tiled.shadows[0].y);
+        assert!(floating.shadows[0].blur > tiled.shadows[0].blur);
+    }
+
+    #[test]
+    fn fullscreen_disables_frame_and_roundness_controls_radii() {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.base_radius = 6.0;
+        tokens.roundness = 1.0;
+        tokens.motion.spring_stiffness = 500.0;
+        tokens.motion.spring_damping = 38.0;
+        let look = KylverLook::from_tokens(&tokens);
+
+        let normal = resolve_window_decoration(
+            &WindowDecorationContext::default(),
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert_eq!(normal.radii, [12.0; 4]);
+        assert_eq!(normal.spring_stiffness, 500.0);
+        assert_eq!(normal.spring_damping, 38.0);
+
+        let fs = resolve_window_decoration(
+            &WindowDecorationContext {
+                fullscreen: true,
+                ..WindowDecorationContext::default()
+            },
+            ThemeRef::new(&tokens, 1),
+            &look,
+        );
+        assert!(!fs.enabled);
     }
 }

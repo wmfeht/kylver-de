@@ -221,11 +221,7 @@ impl Startup {
             paths.decoration_dirs.clone(),
             Some(initial_theme.tokens.decoration.as_str()),
         );
-        let initial_decoration = evaluate_shell_decoration(
-            &mut decorations,
-            &initial_theme.tokens,
-            initial_theme.revision,
-        );
+        let initial_decoration = evaluate_shell_decoration(&mut decorations, &initial_theme.tokens);
 
         let initial = ShellSnapshot {
             compositor: seed.compositor,

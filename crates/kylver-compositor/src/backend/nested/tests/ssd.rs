@@ -32,7 +32,7 @@ fn ssd_hover_and_titlebar_drag_routing_respects_mod_drag() {
     );
     // Holding Mod (`Alt`) while left-clicking the SSD float button must bypass SSD action
     // routing so `Mod+LeftDrag` starts a window move grab instead of toggling floating state.
-    let float_btn = layout.float_button.expect("float button must fit");
+    let float_btn = layout.float_button().expect("float button must fit");
     let float_x = f64::from(rect.x + float_btn.x + float_btn.width * 0.5);
     let float_y = f64::from(rect.y + float_btn.y + float_btn.height * 0.5);
     let _ = input.apply(

@@ -24,7 +24,7 @@ fn extensions_page_scripts_toggles_traceback_schema_mutations_and_editor_handoff
 fn edit_layout_and_decoration(rt: &mut Panel, host: &InMemorySettingsHost) {
     let _ = rt.update_state(|state, _| {
         state.set_layout("kylver.dwindle");
-        state.set_decoration("kylver.minimal");
+        state.set_decoration("kylver.compact");
         state.reload_decorations();
         let layout_target = state
             .luau_configs
@@ -37,8 +37,8 @@ fn edit_layout_and_decoration(rt: &mut Panel, host: &InMemorySettingsHost) {
         let deco_target = state
             .decorations
             .iter()
-            .find(|d| d.id == "kylver.minimal")
-            .expect("minimal decoration")
+            .find(|d| d.id == "kylver.compact")
+            .expect("compact decoration")
             .editor_target
             .clone();
         state.open_in_editor(&deco_target);
@@ -46,7 +46,7 @@ fn edit_layout_and_decoration(rt: &mut Panel, host: &InMemorySettingsHost) {
     });
     rt.inspect_state(|s| {
         assert_eq!(s.diagnostics.active_layout, "kylver.dwindle");
-        assert_eq!(s.diagnostics.active_decoration, "kylver.minimal");
+        assert_eq!(s.diagnostics.active_decoration, "kylver.compact");
     });
     assert_eq!(host.decoration_reloads(), 1);
     assert_eq!(host.recorded_editor_opens().len(), 2);

@@ -13,7 +13,7 @@ type Anchor = {
 	y: number,
 }
 
-type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+type WindowChrome = "none" | "titlebar"
 
 type WindowPose = {
 	rect: Rect,
@@ -22,7 +22,7 @@ type WindowPose = {
 	rotation: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: DecorationStyle?,
+	chrome: WindowChrome?,
 	hidden: boolean?,
 	hover_focusable: boolean?,
 }
@@ -364,7 +364,7 @@ function FloatingLayout.compute(
 			rotation = 0.0,
 			z_index = z_by_id[win.id] or i,
 			opacity = 1.0,
-			decorations = "floating_titlebar",
+			chrome = "titlebar",
 			hover_focusable = false,
 		}
 	end

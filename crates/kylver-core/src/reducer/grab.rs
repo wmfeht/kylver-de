@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::effect::Effect;
-use crate::geometry::{DecorationStyle, Rect, WindowId};
+use crate::geometry::{Rect, WindowChrome, WindowId};
 use crate::layout_contract::{DragKind, LayoutEvent};
 use crate::output::{OutputCoreState, OutputId, WorkspaceKey};
 use crate::state::{
@@ -644,11 +644,9 @@ pub(crate) fn apply_active_move_pose(state: &mut CompositorState) {
     win.desired_pose.opacity = 0.94;
     win.desired_pose.hidden = false;
     win.desired_pose.tab_strip = None;
-    if win.desired_pose.decorations == DecorationStyle::None {
-        win.desired_pose.decorations = if is_floating_ws {
-            DecorationStyle::FloatingTitlebar
-        } else {
-            DecorationStyle::TilingBorder
-        };
-    }
+    win.desired_pose.chrome = if is_floating_ws {
+        WindowChrome::Titlebar
+    } else {
+        WindowChrome::None
+    };
 }
