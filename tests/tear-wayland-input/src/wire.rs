@@ -257,3 +257,11 @@ impl IsolatedCompositor {
         }
     }
 }
+
+impl Drop for IsolatedCompositor {
+    fn drop(&mut self) {
+        self.state.seat.remove_keyboard();
+        self.state.seat.remove_pointer();
+        self.state.seat.remove_touch();
+    }
+}
