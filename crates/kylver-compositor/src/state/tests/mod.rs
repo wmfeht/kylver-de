@@ -78,6 +78,7 @@ mod pointer_axis;
 mod pointer_constraints;
 mod pointer_dnd_and_init;
 mod pointer_focus;
+mod pointer_warp;
 mod session_management;
 mod shortcuts_inhibit;
 mod stash;

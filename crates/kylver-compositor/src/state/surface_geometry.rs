@@ -90,7 +90,7 @@ fn renderer_surface_logical_size(
     Some(fallback_sz.map(|sz| (sz.width, sz.height).into()))
 }
 
-pub(super) fn surface_local_logical_size(
+pub(crate) fn surface_local_logical_size(
     states: &SurfaceData,
     is_root: bool,
     root_fallback_size: Option<Size>,

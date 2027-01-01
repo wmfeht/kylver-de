@@ -441,6 +441,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     crate::xx_hotkey::register_xx_hotkey_global(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
+    crate::pointer_warp::register_pointer_warp_global(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrOutputManagerV1, ()>(4, ());
     let _ = display_handle.create_global::<KylverState, ZwlrGammaControlManagerV1, ()>(1, ());
     crate::color_management::register_color_management_globals(display_handle);

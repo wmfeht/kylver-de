@@ -19,7 +19,7 @@ use crate::focus::FocusTarget;
 
 use super::KylverState;
 
-enum ActivePointerConstraint {
+pub(crate) enum ActivePointerConstraint {
     Locked,
     Confined(Option<RegionAttributes>),
     None,
@@ -117,7 +117,10 @@ impl KylverState {
         self.sync_keyboard_focus_to_focused_window(serial);
     }
 
-    fn query_active_pointer_constraint(&self, wl: &WlSurface) -> ActivePointerConstraint {
+    pub(crate) fn query_active_pointer_constraint(
+        &self,
+        wl: &WlSurface,
+    ) -> ActivePointerConstraint {
         with_pointer_constraint(wl, &self.pointer, |constraint| {
             match constraint.as_deref() {
                 Some(PointerConstraint::Locked(_))

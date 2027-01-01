@@ -621,7 +621,7 @@ impl KylverState {
             && !self.has_exclusive_keyboard_overlay()
     }
 
-    pub(super) fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {
+    pub(crate) fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {
         if self.core.is_locked() {
             return;
         }

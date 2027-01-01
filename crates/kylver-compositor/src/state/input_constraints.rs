@@ -170,7 +170,7 @@ impl KylverState {
         ))
     }
 
-    pub(super) fn surface_bounds_for_wl(
+    pub(crate) fn surface_bounds_for_wl(
         &self,
         surface: &WlSurface,
     ) -> Option<Rectangle<f64, Logical>> {
@@ -289,7 +289,7 @@ impl KylverState {
         self.can_activate_pointer_constraint_for(None)
     }
 
-    pub(super) fn try_activate_pointer_constraint(
+    pub(crate) fn try_activate_pointer_constraint(
         &self,
         target: &FocusTarget,
         origin: Point<f64, Logical>,

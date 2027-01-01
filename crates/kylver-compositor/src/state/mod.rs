@@ -176,6 +176,8 @@ pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 use config_input::build_input_watcher;
 pub(crate) use ghost_catalog::ShellLaunchResult;
 use init::build_kylver_state;
+pub(crate) use input_hit_test::{WarpRootPlacement, subsurface_root_and_offset};
+pub(crate) use input_pointer::ActivePointerConstraint;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
 pub use monitor_config::{HdrCapabilityResolver, PendingDisplayConfirmation};
@@ -186,6 +188,7 @@ pub use surface_geometry::{
 };
 pub(crate) use surface_geometry::{
     expand_size_hints_with_insets, managed_window_metadata, raw_managed_window_size_hints,
+    surface_local_logical_size,
 };
 use surface_geometry::{raw_wayland_size_hints, wayland_toplevel_metadata};
 #[cfg(test)]
@@ -465,7 +468,7 @@ pub struct KylverState {
     pub x11_to_window: HashMap<u32, WindowId>,
     pub override_redirect_windows: Vec<X11Surface>,
     pub pointer_location: Point<f64, Logical>,
-    auto_centered_pointer: Option<Point<f64, Logical>>,
+    pub(crate) auto_centered_pointer: Option<Point<f64, Logical>>,
     pub(crate) last_pointer_surface_local: Option<Point<f64, Logical>>,
     pub start_time: Instant,
     pub should_quit: bool,
