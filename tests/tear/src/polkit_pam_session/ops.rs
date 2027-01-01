@@ -411,6 +411,35 @@ fn resolve_target_conn(app: &PpsApp, target: &ServerTarget) -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SendCtx {
+    was_front: bool,
+    min_id: u64,
+}
+
+struct FinishSpec<'a> {
+    cookie: &'a str,
+    term: TerminalKind,
+    last_error: Option<String>,
+    last_info: Option<String>,
+    had_prompt: bool,
+    ctx: SendCtx,
+}
+
+fn capture_send_context(app: &PpsApp, conn_id: u64) -> SendCtx {
+    let conn_cookie = app.conns.get(&conn_id).map(|c| c.cookie.as_str());
+    let was_front = app
+        .agent
+        .snapshot()
+        .queue
+        .first()
+        .is_some_and(|p| conn_cookie == Some(p.cookie.as_str()));
+    SendCtx {
+        was_front,
+        min_id: max_conn_id(app),
+    }
+}
+
 fn server_send(
     app: &mut PpsApp,
     target: ServerTarget,
@@ -423,10 +452,11 @@ fn server_send(
     if is_stale {
         return send_to_stale_conn(app, conn_id, &msg);
     }
+    let ctx = capture_send_context(app, conn_id);
     if !send_cmd_to_conn(app, conn_id, &msg) {
         return Ok(());
     }
-    apply_live_server_effect(app, conn_id, &[msg])
+    apply_live_server_effect(app, conn_id, &[msg], ctx)
 }
 
 fn server_send_batch(app: &mut PpsApp, msgs: Vec<HelperMsg>) -> Result<(), (String, String)> {
@@ -445,10 +475,11 @@ fn server_send_batch(app: &mut PpsApp, msgs: Vec<HelperMsg>) -> Result<(), (Stri
     let Some(tx) = app.conns.get(&conn_id).and_then(|c| c.cmd_tx.clone()) else {
         return Ok(());
     };
+    let ctx = capture_send_context(app, conn_id);
     if tx.send(ServerCmd::Write(payload)).is_err() {
         return Ok(());
     }
-    apply_live_server_effect(app, conn_id, &msgs)
+    apply_live_server_effect(app, conn_id, &msgs, ctx)
 }
 
 fn send_to_stale_conn(
@@ -475,6 +506,7 @@ fn apply_live_server_effect(
     app: &mut PpsApp,
     conn_id: u64,
     msgs: &[HelperMsg],
+    ctx: SendCtx,
 ) -> Result<(), (String, String)> {
     let (cookie, prev_info, prev_error, prev_phase, prev_resp_len, prev_had_prompt) = {
         let Some(conn) = app.conns.get(&conn_id) else {
@@ -542,7 +574,18 @@ fn apply_live_server_effect(
     }
 
     if let Some(term) = terminal {
-        return finish_live_conn(app, conn_id, &cookie, term, err, info, had_prompt);
+        return finish_live_conn(
+            app,
+            conn_id,
+            FinishSpec {
+                cookie: &cookie,
+                term,
+                last_error: err,
+                last_info: info,
+                had_prompt,
+                ctx,
+            },
+        );
     }
 
     if prompt_consumed_queued {
@@ -662,19 +705,16 @@ fn find_prompt(queue: &[PolkitPrompt], cookie: &str) -> Option<PolkitPrompt> {
 fn finish_live_conn(
     app: &mut PpsApp,
     conn_id: u64,
-    cookie: &str,
-    term: TerminalKind,
-    last_error: Option<String>,
-    last_info: Option<String>,
-    had_prompt: bool,
+    spec: FinishSpec<'_>,
 ) -> Result<(), (String, String)> {
-    let was_front = app
-        .agent
-        .snapshot()
-        .queue
-        .first()
-        .is_some_and(|p| p.cookie == cookie);
-    let min_id = max_conn_id(app);
+    let FinishSpec {
+        cookie,
+        term,
+        last_error,
+        last_info,
+        had_prompt,
+        ctx: SendCtx { was_front, min_id },
+    } = spec;
     app.active_conn_by_cookie.remove(cookie);
     if let Some(conn) = app.conns.get_mut(&conn_id) {
         conn.terminal_sent = Some(term);
