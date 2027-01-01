@@ -38,7 +38,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
@@ -46,18 +46,18 @@ publish = false
 
 # Internal workspace crates and shared external dependencies (kept in lockstep with Cargo.lock).
 [workspace.dependencies]
-kylver-tokens = { version = "0.1.0", path = "crates/kylver-tokens" }
-kylver-protocol = { version = "0.1.0", path = "crates/kylver-protocol" }
-kylver-core = { version = "0.1.0", path = "crates/kylver-core" }
-kylver-luau = { version = "0.1.0", path = "crates/kylver-luau" }
-kylver-kit = { version = "0.1.0", path = "crates/kylver-kit" }
-kylver-gpu = { version = "0.1.0", path = "crates/kylver-gpu" }
-kylver-ssd = { version = "0.1.0", path = "crates/kylver-ssd" }
-kylver-compositor = { version = "0.1.0", path = "crates/kylver-compositor" }
-kylver-services = { version = "0.1.0", path = "crates/kylver-services" }
-kylver-shell-core = { version = "0.1.0", path = "crates/kylver-shell-core" }
-kylver-shell-harness = { version = "0.1.0", path = "crates/kylver-shell-harness" }
-kylver-shell-ui = { version = "0.1.0", path = "crates/kylver-shell-ui" }
+kylver-tokens = { version = "0.2.0", path = "crates/kylver-tokens" }
+kylver-protocol = { version = "0.2.0", path = "crates/kylver-protocol" }
+kylver-core = { version = "0.2.0", path = "crates/kylver-core" }
+kylver-luau = { version = "0.2.0", path = "crates/kylver-luau" }
+kylver-kit = { version = "0.2.0", path = "crates/kylver-kit" }
+kylver-gpu = { version = "0.2.0", path = "crates/kylver-gpu" }
+kylver-ssd = { version = "0.2.0", path = "crates/kylver-ssd" }
+kylver-compositor = { version = "0.2.0", path = "crates/kylver-compositor" }
+kylver-services = { version = "0.2.0", path = "crates/kylver-services" }
+kylver-shell-core = { version = "0.2.0", path = "crates/kylver-shell-core" }
+kylver-shell-harness = { version = "0.2.0", path = "crates/kylver-shell-harness" }
+kylver-shell-ui = { version = "0.2.0", path = "crates/kylver-shell-ui" }
 
 anyhow = "1.0"
 ash = "0.38"
@@ -89,7 +89,7 @@ rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73
 rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false }
 rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["menu"] }
 rune-wgsl = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false }
-rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"

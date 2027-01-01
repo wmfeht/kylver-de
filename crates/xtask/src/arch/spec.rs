@@ -12,7 +12,7 @@ pub const ARCH_URL: &str = "https://github.com/wmfeht/kylver-de";
 
 pub const ARCH_INSTALL_SCRIPTLET: &str = "kylver-de.install";
 
-pub const ARCH_CANONICAL_PKGVER: &str = "0.1.0";
+pub const ARCH_CANONICAL_PKGVER: &str = "0.2.0";
 
 pub const ARCH_CANONICAL_PKGREL: u32 = 1;
 

@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-compositor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-tokens",
  "moxcms",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-kit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-tokens",
  "rune",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-luau"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-core",
  "kylver-tokens",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-tokens",
  "rustix 1.1.7",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-ssd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "kylver-core",
@@ -1171,8 +1171,9 @@ dependencies = [
 
 [[package]]
 name = "kylver-tokens"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "rustix 1.1.7",
  "serde",
  "thiserror 2.0.27",
  "toml",

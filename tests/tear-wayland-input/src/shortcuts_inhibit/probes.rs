@@ -367,9 +367,9 @@ pub fn probe_double_bound_wl_seat() -> Option<Failure> {
         let mgr = app.state.inhibit_mgr.clone()?;
         let mut t = 100_u32;
 
-        let inh_a = mgr.inhibit_shortcuts(&app.surface, &seat1, &qh, ());
+        let inhibit_a = mgr.inhibit_shortcuts(&app.surface, &seat1, &qh, ());
         app.pump(&mut comp);
-        let inh_b = mgr.inhibit_shortcuts(&app.surface, &seat2, &qh, ());
+        let inhibit_b = mgr.inhibit_shortcuts(&app.surface, &seat2, &qh, ());
         app.pump(&mut comp);
         if let Some(err) = app.conn.protocol_error() {
             return Some(Failure::assert(
@@ -377,7 +377,7 @@ pub fn probe_double_bound_wl_seat() -> Option<Failure> {
                 format!("unexpected protocol error: {err:?}"),
             ));
         }
-        inh_a.destroy();
+        inhibit_a.destroy();
         app.pump(&mut comp);
         send_chord(&mut comp, &[EV_LEFTMETA, EV_O], &mut t);
         app.pump(&mut comp);
@@ -387,7 +387,7 @@ pub fn probe_double_bound_wl_seat() -> Option<Failure> {
                 "destroying active inh1 left orphaned active inhibitor from seat2",
             ));
         }
-        inh_b.destroy();
+        inhibit_b.destroy();
         seat2.release();
         app.pump(&mut comp);
         close_overview_if_active(&mut comp);

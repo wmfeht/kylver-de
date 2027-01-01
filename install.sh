@@ -5,7 +5,9 @@ set -euo pipefail
 
 KYLVER_DEFAULT_REPO="wmfeht/kylver-de"
 # Keep in lockstep with data/update-keys.json (verified by scripts/test_sign_update_manifest.py).
-RELEASE_PUBLIC_KEYS=()
+RELEASE_PUBLIC_KEYS=(
+  "e084c660777bd531fcb860b4077b0778ae5e5512f266cd756cfb20cc6bd528f0"
+)
 MANIFEST_FILENAME="kylver-update-manifest.json"
 SIGNATURES_FILENAME="kylver-update-manifest.signatures.json"
 MAX_MANIFEST_BYTES=32768

@@ -20,9 +20,9 @@ kylver-core.workspace = true
 kylver-luau.workspace = true
 kylver-protocol.workspace = true
 kylver-services.workspace = true
-kylver-settings = { version = "0.1.0", path = "../kylver-settings", default-features = false }
+kylver-settings = { version = "0.2.0", path = "../kylver-settings", default-features = false }
 kylver-shell-core.workspace = true
-kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
+kylver-shell-harness = { version = "0.2.0", path = "../kylver-shell-harness" }
 kylver-shell-ui.workspace = true
 rune = { workspace = true, features = ["cpu-boot", "tooling"] }
 rustix = { workspace = true, features = ["event"] }

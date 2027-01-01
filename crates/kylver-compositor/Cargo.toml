@@ -39,9 +39,9 @@ winit.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
-kylver-broker = { version = "0.1.0", path = "../kylver-broker" }
+kylver-broker = { version = "0.2.0", path = "../kylver-broker" }
 kylver-protocol = { workspace = true, features = ["client", "server"] }
-kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
+kylver-shell-harness = { version = "0.2.0", path = "../kylver-shell-harness" }
 moxcms.workspace = true
 rustix.workspace = true
 wayland-client.workspace = true

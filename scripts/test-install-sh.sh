@@ -18,6 +18,7 @@ mkdir -p "${SIGNING_DIR}"
 TEST_KEY_PEM="${SIGNING_DIR}/test-key.pem"
 TEST_TRUST_STORE="${SIGNING_DIR}/test-keys.json"
 TEST_INSTALLER="${SIGNING_DIR}/install.sh"
+EMPTY_KEYS_INSTALLER="${SIGNING_DIR}/install-empty-keys.sh"
 
 openssl genpkey -algorithm ED25519 -out "${TEST_KEY_PEM}" >/dev/null 2>&1
 TEST_PUB_HEX="$(python3 -c '
@@ -28,8 +29,20 @@ from pathlib import Path
 print(s.extract_raw_ed25519_pubkey(Path(sys.argv[2]), {}).hex())
 ' "${SCRIPT_DIR}" "${TEST_KEY_PEM}")"
 printf '["%s"]\n' "${TEST_PUB_HEX}" > "${TEST_TRUST_STORE}"
-sed "s/^RELEASE_PUBLIC_KEYS=()/RELEASE_PUBLIC_KEYS=(\"${TEST_PUB_HEX}\")/" "${INSTALLER}" > "${TEST_INSTALLER}"
-chmod +x "${TEST_INSTALLER}"
+python3 - "${INSTALLER}" "${TEST_INSTALLER}" "${EMPTY_KEYS_INSTALLER}" "${TEST_PUB_HEX}" <<'PY'
+import re, sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+pattern = re.compile(r"^RELEASE_PUBLIC_KEYS=\([^)]*\)", flags=re.MULTILINE)
+test_src, count = pattern.subn(f'RELEASE_PUBLIC_KEYS=("{sys.argv[4]}")', src, count=1)
+if count != 1:
+    raise SystemExit("install.sh is missing RELEASE_PUBLIC_KEYS=(...)")
+empty_src, _ = pattern.subn("RELEASE_PUBLIC_KEYS=()", src, count=1)
+Path(sys.argv[2]).write_text(test_src, encoding="utf-8")
+Path(sys.argv[3]).write_text(empty_src, encoding="utf-8")
+PY
+chmod +x "${TEST_INSTALLER}" "${EMPTY_KEYS_INSTALLER}"
 
 resolve_real_kylverctl() {
   if [[ -n "${KYLVERCTL_TEST_BIN:-}" && -x "${KYLVERCTL_TEST_BIN}" ]]; then
@@ -288,7 +301,7 @@ run_in_box() {
   shift
   local installer_bin="${MOCK_INSTALLER_BIN:-${TEST_INSTALLER}}"
   env \
-    PATH="${box}/bin:/usr/bin:/bin" \
+    PATH="${MOCK_PATH:-${box}/bin:/usr/bin:/bin}" \
     HOME="${box}/home" \
     KYLVER_ROOT_PREFIX="${box}/root" \
     KYLVER_USER_HOME="${box}/home" \
@@ -741,7 +754,11 @@ test_review_regressions() {
   mkdir -p "${no_jq_bin}"
   local cmd tool_path
   for cmd in awk bash basename cat chmod cp cut dirname env find grep head id install ln ls mkdir mktemp mv openssl printf python3 readlink rm rmdir sed sha256sum sort tail tee tr uname wc; do
-    tool_path="$(command -v "${cmd}" || true)"
+    if [[ "${cmd}" == "python3" ]]; then
+      tool_path="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3 || true)"
+    else
+      tool_path="$(command -v "${cmd}" || true)"
+    fi
     [[ -n "${tool_path}" ]] && ln -sf "${tool_path}" "${no_jq_bin}/${cmd}"
   done
 
@@ -843,7 +860,7 @@ EOF
   assert_file_exists "USER_HOME was not deleted" "${box}/home"
 
   env \
-    PATH="${box}/bin:/usr/bin:/bin" \
+    PATH="${MOCK_PATH:-${box}/bin:/usr/bin:/bin}" \
     HOME="${box}/home" \
     XDG_CONFIG_HOME="${box}/inherited-xdg" \
     KYLVER_ROOT_PREFIX="${box}/root" \
@@ -932,7 +949,7 @@ EOF
 }
 
 test_uninstall_without_kylverctl_preserves_backups() {
-  local box out
+  local box out clean_bin cmd tool_path
   box="$(new_sandbox uninstall-no-helper)"
   setup_os_release "${box}" 'ID=omarchy
 ID_LIKE=arch'
@@ -941,7 +958,14 @@ ID_LIKE=arch'
   printf 'modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\n' > "${box}/state/greetd-backup/manifest.tsv"
   rm -f "${box}/bin/kylverctl"
 
-  out="$(run_in_box "${box}" --uninstall --yes 2>&1)"
+  clean_bin="${box}/no-kylverctl-bin"
+  mkdir -p "${clean_bin}"
+  for cmd in awk bash basename cat chmod cp cut dirname env find grep head id install ln ls mkdir mktemp mv printf readlink rm rmdir sed sort tail tee tr uname wc; do
+    tool_path="$(command -v "${cmd}" || true)"
+    [[ -n "${tool_path}" ]] && ln -sf "${tool_path}" "${clean_bin}/${cmd}"
+  done
+
+  out="$(MOCK_PATH="${box}/bin:${clean_bin}" run_in_box "${box}" --uninstall --yes 2>&1)"
   assert_contains "missing kylverctl warns during uninstall restore" "${out}" "leaving login manager backups intact"
   assert_file_exists "missing kylverctl preserves backup manifest" "${box}/state/greetd-backup/manifest.tsv"
 }
@@ -1048,15 +1072,21 @@ test_signed_manifest_and_upgrade() {
   assert_eq "tampered manifest fails signature check" "1" "${rc}"
   assert_contains "tampered manifest reports untrusted signature" "${out}" "no trusted release key signed"
 
-  # (c) Real install.sh with empty RELEASE_PUBLIC_KEYS fails closed.
+  # (c) Empty RELEASE_PUBLIC_KEYS fails closed and production installer rejects test keys.
   box="$(new_sandbox empty-trust-store)"
   setup_os_release "${box}" 'ID=arch'
   rel_dir="$(setup_fake_release "${box}" "v0.2.0" "x86_64" 0)"
   set +e
+  out="$(MOCK_INSTALLER_BIN="${EMPTY_KEYS_INSTALLER}" MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "empty trust store fails closed" "1" "${rc}"
+  assert_contains "empty trust store reports missing keys" "${out}" "no trusted release public keys"
+
+  set +e
   out="$(MOCK_INSTALLER_BIN="${INSTALLER}" MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes 2>&1)"; rc=$?
   set -e
-  assert_eq "empty production trust store fails closed" "1" "${rc}"
-  assert_contains "empty trust store reports missing keys" "${out}" "no trusted release public keys"
+  assert_eq "production trust store rejects ephemeral test key" "1" "${rc}"
+  assert_contains "production trust store reports untrusted signature" "${out}" "no trusted release key signed"
 
   # (d) --upgrade upgrades existing install without touching DM/groups and updates state.
   box="$(new_sandbox upgrade-flow)"

@@ -2,7 +2,7 @@
 
 # Maintainer: Kylver Contributors <https://github.com/wmfeht/kylver-de>
 pkgname=kylver-de
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Kylver Wayland Desktop Environment (compositor, portal, out-of-process shell, settings, CLI)"
 arch=('x86_64' 'aarch64')

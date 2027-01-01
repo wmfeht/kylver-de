@@ -1,6 +1,6 @@
 pkgbase = kylver-de
 	pkgdesc = Kylver Wayland Desktop Environment (compositor, portal, out-of-process shell, settings, CLI)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/wmfeht/kylver-de
 	install = kylver-de.install
@@ -62,7 +62,7 @@ pkgbase = kylver-de
 	conflicts = kylver-de-git
 	options = !lto
 	backup = etc/pam.d/kylver-lock
-	source = kylver-de-0.1.0.tar.gz::https://github.com/wmfeht/kylver-de/archive/refs/tags/v0.1.0.tar.gz
+	source = kylver-de-0.2.0.tar.gz::https://github.com/wmfeht/kylver-de/archive/refs/tags/v0.2.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = kylver-de

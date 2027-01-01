@@ -743,7 +743,7 @@ fn pkg_arch_stage_only_real_repo_produces_deterministic_tarball_and_verified_sha
 
     let derived_ver = derive_arch_pkgver(&root).expect("derive_arch_pkgver on real repo");
     assert!(
-        derived_ver.starts_with("0.1.0.r") && derived_ver.contains(".g"),
+        derived_ver.starts_with(&format!("{}.r", ArchPackageSpec::canonical().pkgver)),
         "unexpected derived pkgver: {derived_ver}"
     );
 

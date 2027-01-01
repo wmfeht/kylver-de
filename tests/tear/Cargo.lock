@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-tokens",
  "moxcms",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-luau"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-core",
  "kylver-tokens",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "kylver-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kylver-tokens",
  "rustix",
@@ -920,17 +920,19 @@ dependencies = [
  "thiserror",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 
 [[package]]
 name = "kylver-services"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
  "frizbee",
  "futures-util",
+ "hex",
  "ignore",
  "image",
  "jsonc-parser",
@@ -940,6 +942,7 @@ dependencies = [
  "kylver-tokens",
  "libc",
  "notify",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
@@ -976,8 +979,9 @@ dependencies = [
 
 [[package]]
 name = "kylver-tokens"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "rustix",
  "serde",
  "thiserror",
  "toml",
@@ -2085,6 +2089,18 @@ dependencies = [
  "bitflags",
  "rustix",
  "wayland-backend",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols"
+version = "0.32.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23d0c813de3daa2ed6520af85a3bd49b0e722a3078506899aa9686fea58dc4b6"
+dependencies = [
+ "bitflags",
+ "wayland-backend",
+ "wayland-client",
  "wayland-scanner",
 ]
 
