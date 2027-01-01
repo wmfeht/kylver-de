@@ -4,7 +4,8 @@ use super::*;
 
 pub(crate) fn binaries(sb: &Sandbox) {
     // All binaries installed with 0755
-    assert_eq!(BINARIES.len(), 7);
+    assert_eq!(BINARIES.len(), 8);
+    assert!(BINARIES.contains(&"kylver-plugin-preview"));
     assert!(BINARIES.contains(&"kylver-portal"));
     assert!(BINARIES.contains(&"kylver-recorder"));
     assert!(BINARIES.contains(&"kylver-broker"));

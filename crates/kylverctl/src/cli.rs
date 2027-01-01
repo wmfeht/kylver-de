@@ -191,6 +191,11 @@ pub enum Command {
     #[command(about = "Drive a broker or private test driver through the automation protocol")]
     Drive(crate::drive::Options),
 
+    Plugin {
+        #[command(subcommand)]
+        command: crate::plugin::PluginSubcommand,
+    },
+
     Doctor {
         #[arg(long, help = "Check only automation readiness through the broker")]
         automation: bool,
@@ -250,6 +255,7 @@ impl Command {
             Self::Launch(_)
             | Self::Doctor { .. }
             | Self::Drive(_)
+            | Self::Plugin { .. }
             | Self::Update { .. }
             | Self::LoginManager(_) => {
                 return None;

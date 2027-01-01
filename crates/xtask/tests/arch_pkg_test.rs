@@ -368,8 +368,14 @@ fn canonical_pkgbuild_srcinfo_and_install_scriptlet_have_exact_parity_and_valid_
             .iter()
             .any(|entry| entry == "kylver-recorder")
     );
+    assert!(
+        srcinfo["provides"]
+            .iter()
+            .any(|entry| entry == "kylver-plugin-preview")
+    );
     assert!(actual_pkgbuild.contains("export KYLVER_RECORDER_REQUIRE_LIBAV=1"));
     assert!(actual_pkgbuild.contains("-p kylver-recorder"));
+    assert!(actual_pkgbuild.contains("-p kylver-plugin-preview"));
     assert_eq!(srcinfo["backup"], vec![ARCH_PAM_BACKUP_PATH.to_owned()]);
     assert_eq!(srcinfo["install"], vec![ARCH_INSTALL_SCRIPTLET.to_owned()]);
 

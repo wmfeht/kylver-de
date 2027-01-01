@@ -60,12 +60,12 @@ deny = [
   { crate = "ash", wrappers = ["kylver-gpu"] },
   { crate = "rune-fx", wrappers = ["kylver-gpu"] },
   { crate = "kylver-gpu", wrappers = ["kylver-compositor"] },
-  { crate = "kylver-ssd", wrappers = ["kylver-compositor"] },
+  { crate = "kylver-ssd", wrappers = ["kylver-compositor", "kylver-plugin-preview"] },
   { crate = "kylver-compositor", wrappers = ["kylver"] },
-  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui", "kylver-settings", "kylver-shell-harness"] },
-  { crate = "kylver-services", wrappers = ["kylver-shell-core", "kylver-shell-ui", "kylver-shell", "kylver-settings", "kylver-shell-harness", "kylver-dev-driver"] },
-  { crate = "kylver-shell-core", wrappers = ["kylver-shell-ui", "kylver-shell", "kylver-settings", "kylver-shell-harness", "kylver-dev-driver"] },
-  { crate = "kylver-shell-ui", wrappers = ["kylver-shell", "kylver-shell-harness", "kylver-dev-driver"] },
+  { crate = "kylver-kit", wrappers = ["kylver-ssd", "kylver-shell-ui", "kylver-settings", "kylver-shell-harness", "kylver-plugin-preview"] },
+  { crate = "kylver-services", wrappers = ["kylver-shell-core", "kylver-shell-ui", "kylver-shell", "kylver-settings", "kylver-shell-harness", "kylver-dev-driver", "kylver-plugin-preview"] },
+  { crate = "kylver-shell-core", wrappers = ["kylver-shell-ui", "kylver-shell", "kylver-settings", "kylver-shell-harness", "kylver-dev-driver", "kylver-plugin-preview"] },
+  { crate = "kylver-shell-ui", wrappers = ["kylver-shell", "kylver-shell-harness", "kylver-dev-driver", "kylver-plugin-preview"] },
 ]
 
 [sources]

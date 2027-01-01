@@ -1,12 +1,13 @@
 # Workspace Architecture & Crate Layering
 
-The 21-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
+The 22-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
 
 - **`kylver`** — Smithay Wayland compositor, single-pass Vulkan/`wgpu` GPU host, Rune SSD, Luau layouts, Elm reducer/spring engine, `ShellSupervisor`, and `--session` login entrypoint.
 - **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, dock, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
 - **`kylver-portal`** — Standalone out-of-process XDG Desktop Portal backend (`org.freedesktop.impl.portal.desktop.kylver`) quarantining `pipewire`/`libspa` outside the compositor and shell.
 - **`kylver-recorder`** — Standalone out-of-process screen recorder binary linking system `libav*` via a C shim (`c/libav_shim.c`) and native `pipewire` audio capture.
 - **`kylver-settings`** — Standalone GPU-free 15-page Desktop Settings application rendered over `kylver_rune_surface_v1`.
+- **`kylver-plugin-preview`** — Packaged GPU-free preview utility for shell extensions and chrome decoration packs with offline dummy data, deep-merged overlays, hot-reload, headless `--snap`/`--tree`/`--script` output, and an interactive `kylver_rune_surface_v1` window.
 - **`kylverctl`** — Lightweight native Rust control CLI for IPC control and `kylverctl doctor` diagnostics.
 - **`kylver-broker`** — Per-user [automation](./computer-use.md) service for broker sessions, readiness, and redacted journals.
 - **`xtask`** — Pure-Rust installer, uninstaller, FHS staging packager, and Arch Linux package builder.
@@ -53,6 +54,7 @@ The 21-crate Cargo workspace builds the desktop, the development tools (`kylver-
 | `crates/kylver-portal` | `kylver-portal` | `kylver-protocol` (`client`), `kylver-tokens` |
 | `crates/kylver-recorder` | `kylver-recorder` | `kylver-protocol`, `kylver-tokens` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |
+| `crates/kylver-plugin-preview` | `kylver-plugin-preview` | `kylver-core`, `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui`, `kylver-ssd`, `kylver-tokens` |
 | `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless harness) |
 | `crates/kylver-broker` | `kylver-broker` | `kylver-protocol` (`default-features = false`) |
 | `crates/kylver-dev-driver` | `kylver-dev-driver` | `kylver-core`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-settings`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui` (dev only) |

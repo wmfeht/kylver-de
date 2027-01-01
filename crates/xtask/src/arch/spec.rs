@@ -25,6 +25,7 @@ pub const ARCH_OPTIONS: &[&str] = &["!lto"];
 pub const ARCH_PROVIDES: &[&str] = &[
     "kylver",
     "kylver-broker",
+    "kylver-plugin-preview",
     "kylver-portal",
     "kylver-recorder",
     "kylver-shell",
@@ -304,6 +305,7 @@ build() {
   cargo build --profile "$profile" --locked --offline \
     -p kylver \
     -p kylver-broker \
+    -p kylver-plugin-preview \
     -p kylver-portal \
     -p kylver-recorder \
     -p kylver-shell \

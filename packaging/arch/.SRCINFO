@@ -52,6 +52,7 @@ pkgbase = kylver-de
 	optdepends = vulkan-swrast: software Vulkan (llvmpipe) fallback for headless or QEMU testing
 	provides = kylver
 	provides = kylver-broker
+	provides = kylver-plugin-preview
 	provides = kylver-portal
 	provides = kylver-recorder
 	provides = kylver-shell
