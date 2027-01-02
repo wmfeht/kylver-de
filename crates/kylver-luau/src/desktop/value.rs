@@ -293,8 +293,14 @@ fn decode_table_entries(
             kind: "table_pair",
         })?;
         match classify_table_entry(key, val, path)? {
-            TableEntry::Array(i, v) => array_items.push((i, v)),
-            TableEntry::Record(k, v) => record_items.push((k, v)),
+            TableEntry::Array(i, v) => {
+                state.charge(4)?;
+                array_items.push((i, v));
+            }
+            TableEntry::Record(k, v) => {
+                state.charge(k.len() + 3)?;
+                record_items.push((k, v));
+            }
         }
     }
 
@@ -318,7 +324,6 @@ fn decode_record(
     record_items.sort_by(|a, b| a.0.cmp(&b.0));
     let mut map = BTreeMap::new();
     for (key, val) in record_items {
-        state.charge(key.len() + 3)?;
         let child_path = format!("{path}.{key}");
         let decoded = decode_inner(val, depth + 1, &child_path, state)?;
         map.insert(key, decoded);

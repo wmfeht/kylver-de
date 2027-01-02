@@ -55,7 +55,7 @@ pub fn parse_effects(
 
 struct EffectParser<'a> {
     rec: RecordView<'a>,
-    permissions: Option<&'a DesktopPermissionTable>,
+    permissions: &'a DesktopPermissionTable,
 }
 
 impl<'a> EffectParser<'a> {
@@ -84,9 +84,7 @@ impl<'a> EffectParser<'a> {
 
     fn parse_request(&self) -> Result<DesktopEffect, String> {
         let source = self.rec.req_non_empty("source")?;
-        if let Some(table) = self.permissions
-            && !table.allows_service(&source)
-        {
+        if !self.permissions.allows_service(&source) {
             return Err(format!(
                 "{}.source: service '{source}' is not permitted by manifest",
                 self.rec.path
@@ -102,16 +100,15 @@ impl<'a> EffectParser<'a> {
 
     fn require_rule(&self, expected: DesktopRuleKind, label: &str) -> Result<String, String> {
         let rule = self.rec.req_non_empty("rule")?;
-        if let Some(table) = self.permissions {
-            let valid = table
-                .get(&rule)
-                .is_some_and(|entry| entry.descriptor.kind() == expected);
-            if !valid {
-                return Err(format!(
-                    "{}.rule: undeclared {label} rule '{rule}'",
-                    self.rec.path
-                ));
-            }
+        let valid = self
+            .permissions
+            .get(&rule)
+            .is_some_and(|entry| entry.descriptor.kind() == expected);
+        if !valid {
+            return Err(format!(
+                "{}.rule: undeclared {label} rule '{rule}'",
+                self.rec.path
+            ));
         }
         Ok(rule)
     }
@@ -144,7 +141,11 @@ fn parse_one_effect(
 ) -> Result<DesktopEffect, String> {
     let rec = RecordView::from_value(value, path)?;
     let kind = rec.req_str("kind")?;
-    let parser = EffectParser { rec, permissions };
+    let deny_all = DesktopPermissionTable::default();
+    let parser = EffectParser {
+        rec,
+        permissions: permissions.unwrap_or(&deny_all),
+    };
     match kind {
         "after" => parser.parse_after(),
         "cancel" => Ok(DesktopEffect::Cancel { key: parser.key()? }),

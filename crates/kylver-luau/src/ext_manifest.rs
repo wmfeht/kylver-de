@@ -478,7 +478,7 @@ pub use desktop::{
     ProcessPermissions, ProcessRunRule, ProcessTrigger, ServicesPermissions,
 };
 pub use desktop_digest::compute_package_digest;
-pub(crate) use desktop_digest::verify_contained_symlink;
+pub(crate) use desktop_digest::{read_bounded, relative_utf8_path, verify_contained_symlink};
 pub use desktop_validate::compile_desktop_permissions;
 pub use settings::resolve_and_validate_settings;
 

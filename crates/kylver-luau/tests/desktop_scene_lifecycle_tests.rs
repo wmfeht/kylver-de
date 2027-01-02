@@ -33,7 +33,12 @@ local function update(m, msg)
     return m, {}
 end
 local function view()
-    return { kind = "scene", key = "root", box = { 0, 0, 100, 100 }, children = {} }
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 100, 100 },
+        children = {
+            { kind = "button", key = "boom", box = { 0, 0, 40, 30 }, label = "Boom", on_activate = { tag = "Boom" } },
+        },
+    }
 end
 return { init = init, subscriptions = subscriptions, update = update, view = view }
 "#;
@@ -229,7 +234,12 @@ end
 local function subscriptions() return {} end
 local function update(m) return m, {} end
 local function view()
-    return { kind = "scene", key = "root", box = { 0, 0, 100, 100 }, children = {} }
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 100, 100 },
+        children = {
+            { kind = "button", key = "boom", box = { 0, 0, 40, 30 }, label = "Boom", on_activate = { tag = "Boom" } },
+        },
+    }
 end
 return { init = init, subscriptions = subscriptions, update = update, view = view }
 "#,
@@ -317,7 +327,7 @@ fn reload_atomic_swap_and_quarantine_after_three_faults() {
     for i in 0..3u64 {
         let _ = inst.dispatch_event(
             QueuedEvent::Activate {
-                node_key: "x".to_owned(),
+                node_key: "boom".to_owned(),
                 tag: "Boom".to_owned(),
             },
             1_000 + i * 100,

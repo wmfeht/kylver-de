@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use mlua::{ChunkMode, Compiler, Function, Lua, MultiValue, Table, Value, VmState};
 
 use crate::error::LuauError;
-use crate::ext_manifest::verify_contained_symlink;
+use crate::ext_manifest::{read_bounded, relative_utf8_path, verify_contained_symlink};
 
 use super::sandbox_api::build_desktop_api;
 use super::value::{
@@ -23,6 +23,7 @@ pub const DESKTOP_VM_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub const DESKTOP_INIT_BUDGET: Duration = Duration::from_millis(20);
 pub const DESKTOP_TURN_BUDGET: Duration = Duration::from_millis(4);
 pub const MAX_DESKTOP_SCRIPT_BYTES: usize = 256 * 1024;
+pub const MAX_TOTAL_PACKAGE_SCRIPT_BYTES: usize = 1024 * 1024;
 
 const ALLOWED_GLOBAL_FUNCS: &[&str] = &[
     "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type", "typeof", "pcall",
@@ -225,17 +226,17 @@ fn map_vm_result<T>(
     timed_out: bool,
     result: mlua::Result<T>,
 ) -> Result<T, LuauError> {
-    match result {
-        Ok(val) => Ok(val),
-        Err(_source) if timed_out => Err(LuauError::InterruptTimeout {
+    // Check timeout before Ok so pcall-caught interrupts cannot bypass the deadline.
+    if timed_out {
+        return Err(LuauError::InterruptTimeout {
             extension_id: plugin_id.to_owned(),
             budget_ms: budget.as_millis() as u64,
-        }),
-        Err(source) => Err(LuauError::Runtime {
-            plugin_id: plugin_id.to_owned(),
-            source,
-        }),
+        });
     }
+    result.map_err(|source| LuauError::Runtime {
+        plugin_id: plugin_id.to_owned(),
+        source,
+    })
 }
 
 fn build_sandbox_env(
@@ -480,10 +481,10 @@ fn compile_dir_entry(
     })?;
     if meta.file_type().is_symlink() {
         let resolved = verify_contained_symlink(root, path)?;
-        if resolved.is_dir() {
+        if !resolved.is_file() {
             return Err(LuauError::InvalidManifest {
                 id: plugin_id.to_owned(),
-                message: format!("directory symlinks are forbidden: {}", path.display()),
+                message: format!("symlinks must target regular files: {}", path.display()),
             });
         }
         return maybe_compile_file(plugin_id, root, path, out);
@@ -510,22 +511,23 @@ fn maybe_compile_file(
     if !is_luau {
         return Ok(());
     }
-    let rel = path
-        .strip_prefix(root)
-        .map_err(|_| LuauError::InvalidManifest {
-            id: plugin_id.to_owned(),
-            message: format!("script escapes package root: {}", path.display()),
-        })?;
-    let key = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    let source = fs::read_to_string(path).map_err(|source| LuauError::Io {
-        path: path.to_path_buf(),
-        source,
+    let key = relative_utf8_path(root, path)?;
+    let raw = read_bounded(root, path, MAX_DESKTOP_SCRIPT_BYTES as u64)?;
+    let source = std::str::from_utf8(&raw).map_err(|_| LuauError::InvalidManifest {
+        id: plugin_id.to_owned(),
+        message: format!("script '{key}' must be valid UTF-8"),
     })?;
-    out.insert(key.clone(), compile_luau_source(plugin_id, &key, &source)?);
+    let compiled = compile_luau_source(plugin_id, &key, source)?;
+    let used_bytes: usize = out.values().map(Vec::len).sum();
+    if used_bytes.saturating_add(compiled.len()) > MAX_TOTAL_PACKAGE_SCRIPT_BYTES {
+        return Err(LuauError::InvalidManifest {
+            id: plugin_id.to_owned(),
+            message: format!(
+                "package bytecode exceeds maximum size ({MAX_TOTAL_PACKAGE_SCRIPT_BYTES} bytes)"
+            ),
+        });
+    }
+    out.insert(key, compiled);
     Ok(())
 }
 
@@ -560,11 +562,18 @@ fn normalize_module_rel_path(plugin_id: &str, rel: &str) -> Result<String, LuauE
             message: format!("module path escapes package root: '{rel}'"),
         });
     }
-    Ok(path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/"))
+    let mut parts = Vec::new();
+    for c in path.components() {
+        let s = c
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| LuauError::InvalidManifest {
+                id: plugin_id.to_owned(),
+                message: format!("non-UTF-8 module path: '{rel}'"),
+            })?;
+        parts.push(s);
+    }
+    Ok(parts.join("/"))
 }
 
 fn resolve_contained_file(

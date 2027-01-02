@@ -218,6 +218,7 @@ pub fn validate_scene(
             err.property.node_key, err.property.field
         )
     })?;
+    detect_track_alias_conflicts(&v.track_keys)?;
     Ok(DesktopScene {
         root,
         node_count: v.node_count,
@@ -404,12 +405,12 @@ impl<'a> Validator<'a> {
                 y: rec.req_f32("y")?,
                 text: rec.req_str("text")?.to_owned(),
                 font: rec.opt_str("font")?.map(str::to_owned),
-                size: rec.opt_f32("size")?,
+                size: rec.opt_f32_checked("size", |v| v > 0.0, "must be > 0")?,
                 color: parse_color(rec.req("color")?, &format!("{}.color", rec.path))?,
                 align: rec.opt_str("align")?.unwrap_or("left").to_owned(),
                 tabular: rec.opt_bool("tabular")?.unwrap_or(false),
                 weight: rec.opt_str("weight")?.map(str::to_owned),
-                max_width: rec.opt_f32("max_width")?,
+                max_width: rec.opt_f32_checked("max_width", |v| v > 0.0, "must be > 0")?,
             }),
             "icon" => Ok(DesktopNodeKind::Icon {
                 name: rec.req_non_empty("name")?,
@@ -748,20 +749,134 @@ fn parse_polyline_points(value: &DesktopValue, path: &str) -> Result<Vec<[f32; 2
     Ok(out)
 }
 
-fn count_svg_path_segments(d: &str, path: &str) -> Result<usize, String> {
-    let mut count = 0usize;
-    for ch in d.chars().filter(char::is_ascii_alphabetic) {
-        match ch {
-            'M' | 'm' | 'L' | 'l' | 'H' | 'h' | 'V' | 'v' | 'C' | 'c' | 'S' | 's' | 'Q' | 'q'
-            | 'T' | 't' | 'A' | 'a' | 'Z' | 'z' => count += 1,
-            'e' | 'E' => {}
-            other => return Err(format!("{path}: invalid SVG path command '{other}'")),
+fn detect_track_alias_conflicts(keys: &[PropertyKey]) -> Result<(), String> {
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            if a.node_key == b.node_key && fields_alias(&a.field, &b.field) {
+                return Err(format!(
+                    "scene: conflicting animation tracks on node '{}' fields '{}' and '{}'",
+                    a.node_key, a.field, b.field
+                ));
+            }
         }
     }
-    if count == 0 {
+    Ok(())
+}
+
+fn fields_alias(a: &str, b: &str) -> bool {
+    is_parent_field(a, b) || is_parent_field(b, a)
+}
+
+fn is_parent_field(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn svg_command_arity(cmd: char) -> Result<usize, char> {
+    match cmd {
+        'M' | 'm' | 'L' | 'l' | 'T' | 't' => Ok(2),
+        'H' | 'h' | 'V' | 'v' => Ok(1),
+        'C' | 'c' => Ok(6),
+        'S' | 's' | 'Q' | 'q' => Ok(4),
+        'A' | 'a' => Ok(7),
+        'Z' | 'z' => Ok(0),
+        other => Err(other),
+    }
+}
+
+fn count_svg_number_tokens(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = consume_svg_number(bytes, i) {
+            count += 1;
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn consume_svg_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let (after_mantissa, saw_digit) = consume_mantissa(bytes, i);
+    if !saw_digit {
+        return None;
+    }
+    Some(consume_exponent(bytes, after_mantissa))
+}
+
+fn consume_mantissa(bytes: &[u8], mut i: usize) -> (usize, bool) {
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            saw_digit = true;
+        } else if bytes[i] == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    (i, saw_digit)
+}
+
+fn consume_exponent(bytes: &[u8], mut i: usize) -> usize {
+    if i >= bytes.len() || !matches!(bytes[i], b'e' | b'E') {
+        return i;
+    }
+    i += 1;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn count_svg_path_segments(d: &str, path: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    let mut current: Option<(char, usize)> = None;
+    for (idx, ch) in d.char_indices() {
+        if !ch.is_ascii_alphabetic() || matches!(ch, 'e' | 'E') {
+            continue;
+        }
+        if let Some((cmd, start)) = current {
+            total = total.saturating_add(segment_count_for(cmd, &d[start..idx], path)?);
+        }
+        svg_command_arity(ch).map_err(|bad| format!("{path}: invalid SVG path command '{bad}'"))?;
+        current = Some((ch, idx + ch.len_utf8()));
+    }
+    if let Some((cmd, start)) = current {
+        total = total.saturating_add(segment_count_for(cmd, &d[start..], path)?);
+    }
+    if total == 0 {
         return Err(format!(
             "{path}: path data must contain at least one command"
         ));
     }
-    Ok(count)
+    Ok(total)
+}
+
+fn segment_count_for(cmd: char, args: &str, path: &str) -> Result<usize, String> {
+    let arity = svg_command_arity(cmd)
+        .map_err(|bad| format!("{path}: invalid SVG path command '{bad}'"))?;
+    if arity == 0 {
+        return Ok(1);
+    }
+    let nums = count_svg_number_tokens(args);
+    if nums == 0 {
+        return Err(format!(
+            "{path}: SVG command '{cmd}' is missing coordinates"
+        ));
+    }
+    Ok(nums.div_ceil(arity))
 }

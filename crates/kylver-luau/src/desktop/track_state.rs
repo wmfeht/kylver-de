@@ -29,10 +29,13 @@ impl MeshTrack {
 
     #[must_use]
     pub fn sample(&self, now_ms: u64, reduced_motion: bool) -> MeshGrid {
-        let elapsed = now_ms.saturating_sub(self.start_ms);
-        if self.is_settled(reduced_motion) || elapsed >= self.duration_ms {
+        if self.is_settled(reduced_motion) || now_ms >= self.deadline_ms() {
             return self.to.clone();
         }
+        if now_ms <= self.start_ms {
+            return self.from.clone();
+        }
+        let elapsed = now_ms.saturating_sub(self.start_ms);
         let eased = self
             .easing
             .sample_geometry(Channel(elapsed as f32 / self.duration_ms as f32));
@@ -118,22 +121,39 @@ impl SceneTrackState {
     }
 
     fn sync_node_tween(&self, node: &DesktopNode, tween: &TweenSpec, ctx: &mut SyncCtx) {
+        let delay_ms = if ctx.reduced_motion {
+            0
+        } else {
+            tween.delay_ms.round().max(0.0) as u64
+        };
+        let effective_start = ctx.now_ms.saturating_add(delay_ms);
         if tween.fields.iter().any(|f| f == "opacity") {
             let mut track = self
                 .opacity
                 .get(&node.key)
                 .copied()
-                .unwrap_or_else(|| RetargetedTrack::settled(node.opacity, ctx.now_ms));
-            let req = RetargetRequest {
-                new_target: node.opacity,
-                now_ms: ctx.now_ms,
-                cfg: RetargetConfig {
-                    duration_ms: tween.ms.round().max(0.0) as u64,
-                    easing: to_core_easing(tween.ease),
-                    reduced_motion: ctx.reduced_motion,
-                },
-            };
-            track.retarget(req);
+                .unwrap_or_else(|| RetargetedTrack::settled(node.opacity, effective_start));
+            let target_changed = (node.opacity - track.target).abs() > 1e-6;
+            if target_changed {
+                let current = track
+                    .sample(TrackEvalContext {
+                        now_ms: ctx.now_ms,
+                        reduced_motion: ctx.reduced_motion,
+                        clock_discontinuity: false,
+                    })
+                    .value;
+                track = RetargetedTrack::settled(current, ctx.now_ms);
+                let req = RetargetRequest {
+                    new_target: node.opacity,
+                    now_ms: effective_start,
+                    cfg: RetargetConfig {
+                        duration_ms: tween.ms.round().max(0.0) as u64,
+                        easing: to_core_easing(tween.ease),
+                        reduced_motion: ctx.reduced_motion,
+                    },
+                };
+                track.retarget(req);
+            }
             ctx.opacity.insert(node.key.clone(), track);
         }
         if tween.fields.iter().any(|f| f == "fill.points")
@@ -154,6 +174,11 @@ impl SceneTrackState {
 fn next_mesh_track(prev: Option<&MeshTrack>, req: MeshRetargetReq<'_>) -> MeshTrack {
     let easing = to_core_easing(req.tween.ease);
     let duration_ms = req.tween.ms.round().max(0.0) as u64;
+    let delay_ms = if req.reduced_motion {
+        0
+    } else {
+        req.tween.delay_ms.round().max(0.0) as u64
+    };
     let Some(existing) = prev else {
         return MeshTrack {
             from: req.target.clone(),
@@ -172,7 +197,7 @@ fn next_mesh_track(prev: Option<&MeshTrack>, req: MeshRetargetReq<'_>) -> MeshTr
     MeshTrack {
         from: current,
         to: req.target,
-        start_ms: req.now_ms,
+        start_ms: req.now_ms.saturating_add(delay_ms),
         duration_ms: if req.reduced_motion { 0 } else { duration_ms },
         easing,
         mode,

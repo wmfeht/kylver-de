@@ -20,11 +20,11 @@ fn register_node_ctors(lua: &Lua, api: &Table) -> mlua::Result<()> {
     for &kind in NODE_CONSTRUCTORS {
         let ctor = lua.create_function(move |lua, props: Table| {
             let out = lua.create_table()?;
-            out.set("kind", kind)?;
             for pair in props.pairs::<Value, Value>() {
                 let (k, v) = pair?;
                 out.set(k, v)?;
             }
+            out.set("kind", kind)?;
             Ok(out)
         })?;
         api.set(kind, ctor)?;

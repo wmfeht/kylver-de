@@ -153,7 +153,7 @@ pub fn parse_subscriptions(
 
 struct SubParser<'a> {
     rec: RecordView<'a>,
-    permissions: Option<&'a DesktopPermissionTable>,
+    permissions: &'a DesktopPermissionTable,
 }
 
 impl<'a> SubParser<'a> {
@@ -228,9 +228,7 @@ impl<'a> SubParser<'a> {
                 self.rec.path
             ));
         }
-        if let Some(table) = self.permissions
-            && !table.allows_service(&source)
-        {
+        if !self.permissions.allows_service(&source) {
             return Err(format!(
                 "{}.source: service '{source}' is not declared in manifest permissions",
                 self.rec.path
@@ -254,16 +252,15 @@ impl<'a> SubParser<'a> {
     fn ipc_receive(&self) -> Result<DesktopSubscription, String> {
         let (key, tag) = self.key_tag()?;
         let rule = self.rec.req_non_empty("rule")?;
-        if let Some(table) = self.permissions {
-            let valid = table
-                .get(&rule)
-                .is_some_and(|entry| entry.descriptor.kind() == DesktopRuleKind::IpcReceive);
-            if !valid {
-                return Err(format!(
-                    "{}.rule: undeclared ipc.receive rule '{rule}'",
-                    self.rec.path
-                ));
-            }
+        let valid = self
+            .permissions
+            .get(&rule)
+            .is_some_and(|entry| entry.descriptor.kind() == DesktopRuleKind::IpcReceive);
+        if !valid {
+            return Err(format!(
+                "{}.rule: undeclared ipc.receive rule '{rule}'",
+                self.rec.path
+            ));
         }
         Ok(DesktopSubscription::IpcReceive { key, rule, tag })
     }
@@ -286,7 +283,11 @@ fn parse_one_subscription(
 ) -> Result<DesktopSubscription, String> {
     let rec = RecordView::from_value(value, path)?;
     let kind = rec.req_str("kind")?;
-    let p = SubParser { rec, permissions };
+    let deny_all = DesktopPermissionTable::default();
+    let p = SubParser {
+        rec,
+        permissions: permissions.unwrap_or(&deny_all),
+    };
     match kind {
         "wall_clock" => p.wall_clock(),
         "every" => p.every(),
@@ -305,9 +306,11 @@ fn parse_pointer_events(rec: RecordView<'_>) -> Result<Vec<PointerEventKind>, St
     let Some(val) = rec.opt("events") else {
         return Ok(vec![PointerEventKind::Enter, PointerEventKind::Leave]);
     };
-    let items = val
-        .as_array()
-        .ok_or_else(|| format!("{}.events: expected array", rec.path))?;
+    let items = match val {
+        DesktopValue::Array(arr) => arr.as_slice(),
+        DesktopValue::Record(r) if r.is_empty() => return Ok(Vec::new()),
+        _ => return Err(format!("{}.events: expected array", rec.path)),
+    };
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let ev = match item.as_str() {

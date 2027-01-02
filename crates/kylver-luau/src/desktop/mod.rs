@@ -24,7 +24,7 @@ pub use instance_types::{
 };
 pub use sandbox::{
     DESKTOP_INIT_BUDGET, DESKTOP_TURN_BUDGET, DESKTOP_VM_MEMORY_LIMIT_BYTES, DesktopModuleBundle,
-    MAX_DESKTOP_SCRIPT_BYTES,
+    MAX_DESKTOP_SCRIPT_BYTES, MAX_TOTAL_PACKAGE_SCRIPT_BYTES,
 };
 pub use scene::{
     DesktopNode, DesktopNodeKind, DesktopScene, HitRect, InteractiveKind, MAX_ACTIVE_TRACKS,

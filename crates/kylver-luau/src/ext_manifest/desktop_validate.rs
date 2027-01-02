@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use crate::error::LuauError;
 use crate::ext_manifest::{ExtensionCapability, ExtensionKind, ExtensionManifest};
@@ -207,6 +207,12 @@ impl<'a> DesktopValidator<'a> {
         self.validate_token("ipc.call.target", &rule.target)?;
         self.validate_token("ipc.call.action", &rule.action)?;
         for arg in &rule.args {
+            if arg.contains('\0') {
+                return Err(self.err(format!(
+                    "ipc.call '{}' args must not contain NUL bytes",
+                    rule.id
+                )));
+            }
             self.reject_patterns("ipc.call.args", arg)?;
         }
         self.check_timeout("ipc.call", &rule.id, rule.timeout_ms)?;
@@ -292,15 +298,22 @@ impl<'a> DesktopValidator<'a> {
                 "process.run '{rule_id}' program must not contain whitespace"
             )));
         }
+        if program.contains("//") {
+            return Err(self.err(format!(
+                "process.run '{rule_id}' program must be normalized without '//': '{program}'"
+            )));
+        }
         let path = Path::new(program);
         if !path.is_absolute() {
             return Err(self.err(format!(
                 "process.run '{rule_id}' program must be an absolute path: '{program}'"
             )));
         }
-        if path.components().any(|c| c == Component::ParentDir) {
+        // Check raw segments because Path::components strips interior '.' entries.
+        let bad_seg = program.split('/').any(|seg| matches!(seg, "." | ".."));
+        if bad_seg {
             return Err(self.err(format!(
-                "process.run '{rule_id}' program must not contain '..': '{program}'"
+                "process.run '{rule_id}' program must not contain '.' or '..': '{program}'"
             )));
         }
         Ok(())

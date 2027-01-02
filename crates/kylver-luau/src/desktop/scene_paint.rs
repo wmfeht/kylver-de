@@ -576,10 +576,11 @@ fn parse_ease(raw: Option<&str>, path: &str) -> Result<EaseKind, String> {
 }
 
 fn parse_non_neg_f32_array(input: FieldInput<'_>) -> Result<Vec<f32>, String> {
-    let items = input
-        .value
-        .as_array()
-        .ok_or_else(|| format!("{}: expected array of numbers", input.path))?;
+    let items = match input.value {
+        DesktopValue::Array(arr) => arr.as_slice(),
+        DesktopValue::Record(r) if r.is_empty() => return Ok(Vec::new()),
+        _ => return Err(format!("{}: expected array of numbers", input.path)),
+    };
     items
         .iter()
         .enumerate()

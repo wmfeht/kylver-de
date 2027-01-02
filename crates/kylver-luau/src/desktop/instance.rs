@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::LuauError;
 use crate::ext_manifest::DesktopPermissionTable;
@@ -29,7 +29,7 @@ pub struct DesktopWidgetInstance {
     generation: u64,
     revision_seq: u64,
     bundle: DesktopModuleBundle,
-    permissions: Option<DesktopPermissionTable>,
+    permissions: DesktopPermissionTable,
     context: DesktopContext,
     model: DesktopValue,
     scene: DesktopScene,
@@ -53,8 +53,18 @@ struct CandidateCommit {
 
 struct EvalBundle<'a> {
     bundle: &'a DesktopModuleBundle,
-    permissions: Option<&'a DesktopPermissionTable>,
+    permissions: &'a DesktopPermissionTable,
     ctx_val: &'a DesktopValue,
+    existing_one_shots: &'a BTreeMap<String, OneShotTimer>,
+}
+
+#[derive(Default)]
+struct StagedTurn {
+    msg: Option<DesktopValue>,
+    clock: Option<DesktopClock>,
+    every_update: Option<(String, u64, u64)>,
+    frame_update: Option<(String, u64)>,
+    remove_request: Option<String>,
 }
 
 impl DesktopWidgetInstance {
@@ -73,15 +83,18 @@ impl DesktopWidgetInstance {
         context: DesktopContext,
         now_ms: u64,
     ) -> Result<(Self, TurnOutcome), LuauError> {
-        let (bundle, permissions) = package;
+        let (bundle, opt_perms) = package;
+        let permissions = opt_perms.unwrap_or_default();
         let id = id.into();
         let generation = 1;
         let ctx_val = context.to_value();
         let (model, raw_effects) = bundle.eval_init(&ctx_val)?;
+        let empty_shots = BTreeMap::new();
         let eval = EvalBundle {
             bundle: &bundle,
-            permissions: permissions.as_ref(),
+            permissions: &permissions,
             ctx_val: &ctx_val,
+            existing_one_shots: &empty_shots,
         };
         let candidate = validate_outputs(&eval, &model, &raw_effects)?;
         let mut rev_seq = 0u64;
@@ -257,11 +270,31 @@ impl DesktopWidgetInstance {
     fn resume_after_hidden(&mut self, now_ms: u64, fresh_clock: Option<DesktopClock>) {
         self.snap_pending = true;
         self.clamp_overdue_intervals(now_ms);
-        for event in self.fire_due_one_shots(now_ms) {
-            let _ = self.enqueue(event);
-        }
+        self.enqueue_due_one_shots(now_ms);
         if let Some(clock) = fresh_clock {
             self.enqueue_clock_resample(clock);
+        }
+    }
+
+    fn enqueue_due_one_shots(&mut self, now_ms: u64) {
+        let due_keys: Vec<String> = self
+            .one_shots
+            .iter()
+            .filter(|(_, shot)| shot.deadline_ms <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due_keys {
+            let Some(shot) = self.one_shots.get(&key).cloned() else {
+                continue;
+            };
+            let ev = QueuedEvent::OneShot {
+                key: shot.key,
+                revision: shot.revision,
+                tag: shot.tag,
+            };
+            if enqueue_bounded(&mut self.queue, ev).is_ok() {
+                self.one_shots.remove(&key);
+            }
         }
     }
 
@@ -276,7 +309,6 @@ impl DesktopWidgetInstance {
     }
 
     fn enqueue_clock_resample(&mut self, clock: DesktopClock) {
-        self.context.clock = clock.clone();
         let wall_subs: Vec<(String, u64)> = self
             .subscriptions
             .values()
@@ -284,11 +316,14 @@ impl DesktopWidgetInstance {
             .map(|s| (s.subscription.key().to_owned(), s.revision))
             .collect();
         for (key, revision) in wall_subs {
-            let _ = self.enqueue(QueuedEvent::WallClockTick {
-                key,
-                revision,
-                clock: clock.clone(),
-            });
+            let _ = enqueue_bounded(
+                &mut self.queue,
+                QueuedEvent::WallClockTick {
+                    key,
+                    revision,
+                    clock: clock.clone(),
+                },
+            );
         }
     }
 
@@ -319,20 +354,23 @@ impl DesktopWidgetInstance {
         permissions: Option<DesktopPermissionTable>,
         now_ms: u64,
     ) -> Result<TurnOutcome, LuauError> {
+        let next_perms = permissions.unwrap_or_default();
         let ctx_val = self.context.to_value();
         let (model, raw_effects) = candidate_bundle.eval_init(&ctx_val)?;
+        let empty_shots = BTreeMap::new();
         let eval = EvalBundle {
             bundle: &candidate_bundle,
-            permissions: permissions.as_ref(),
+            permissions: &next_perms,
             ctx_val: &ctx_val,
+            existing_one_shots: &empty_shots,
         };
         let candidate = validate_outputs(&eval, &model, &raw_effects)?;
-        Ok(self.swap_generation((candidate_bundle, permissions), candidate, now_ms))
+        Ok(self.swap_generation((candidate_bundle, next_perms), candidate, now_ms))
     }
 
     fn swap_generation(
         &mut self,
-        package: (DesktopModuleBundle, Option<DesktopPermissionTable>),
+        package: (DesktopModuleBundle, DesktopPermissionTable),
         candidate: CandidateCommit,
         now_ms: u64,
     ) -> TurnOutcome {
@@ -376,7 +414,7 @@ impl DesktopWidgetInstance {
             QueuedEvent::ContextRefresh { context } => {
                 self.process_context_refresh(*context, now_ms)
             }
-            other => self.process_standard_event(other, now_ms),
+            other => self.process_standard_event(&other, now_ms),
         };
         if let Err(err) = &res {
             self.record_fault(now_ms, err.to_string());
@@ -386,10 +424,11 @@ impl DesktopWidgetInstance {
 
     fn process_standard_event(
         &mut self,
-        event: QueuedEvent,
+        event: &QueuedEvent,
         now_ms: u64,
     ) -> Result<TurnOutcome, LuauError> {
-        let Some(msg) = self.event_to_message(&event) else {
+        let staged = self.stage_event(event);
+        let Some(msg) = staged.msg.clone() else {
             return Ok(TurnOutcome {
                 generation: self.generation,
                 revision: self.revision_seq,
@@ -397,10 +436,41 @@ impl DesktopWidgetInstance {
                 scene_changed: false,
             });
         };
-        if let QueuedEvent::WallClockTick { clock, .. } = &event {
+        let mut next_ctx = self.context.clone();
+        if let Some(clock) = &staged.clock {
+            next_ctx.clock = clock.clone();
+        }
+        let ctx_val = next_ctx.to_value();
+        let (model_cand, raw_effects) = self.bundle.eval_update(&self.model, &msg, &ctx_val)?;
+        let eval = EvalBundle {
+            bundle: &self.bundle,
+            permissions: &self.permissions,
+            ctx_val: &ctx_val,
+            existing_one_shots: &self.one_shots,
+        };
+        let candidate = validate_outputs(&eval, &model_cand, &raw_effects)?;
+        self.apply_staged(&staged);
+        Ok(self.commit_candidate(candidate, now_ms))
+    }
+
+    fn apply_staged(&mut self, staged: &StagedTurn) {
+        if let Some(clock) = &staged.clock {
             self.context.clock = clock.clone();
         }
-        self.run_update_turn(&msg, now_ms)
+        if let Some((key, tick_index, next_due_ms)) = &staged.every_update
+            && let Some(entry) = self.subscriptions.get_mut(key)
+        {
+            entry.tick_index = *tick_index;
+            entry.next_due_ms = *next_due_ms;
+        }
+        if let Some((key, frame_ms)) = &staged.frame_update
+            && let Some(entry) = self.subscriptions.get_mut(key)
+        {
+            entry.last_frame_ms = Some(*frame_ms);
+        }
+        if let Some(req_key) = &staged.remove_request {
+            self.active_requests.remove(req_key);
+        }
     }
 
     fn process_context_refresh(
@@ -422,8 +492,9 @@ impl DesktopWidgetInstance {
         };
         let eval = EvalBundle {
             bundle: &self.bundle,
-            permissions: self.permissions.as_ref(),
+            permissions: &self.permissions,
             ctx_val: &ctx_val,
+            existing_one_shots: &self.one_shots,
         };
         let candidate = validate_outputs(&eval, &model_cand, &effects_cand)?;
         self.context = next_ctx;
@@ -441,22 +512,6 @@ impl DesktopWidgetInstance {
                 .any(|f| changed.contains(f))
                 .then(|| tag.clone())
         })
-    }
-
-    fn run_update_turn(
-        &mut self,
-        msg: &DesktopValue,
-        now_ms: u64,
-    ) -> Result<TurnOutcome, LuauError> {
-        let ctx_val = self.context.to_value();
-        let (model_cand, raw_effects) = self.bundle.eval_update(&self.model, msg, &ctx_val)?;
-        let eval = EvalBundle {
-            bundle: &self.bundle,
-            permissions: self.permissions.as_ref(),
-            ctx_val: &ctx_val,
-        };
-        let candidate = validate_outputs(&eval, &model_cand, &raw_effects)?;
-        Ok(self.commit_candidate(candidate, now_ms))
     }
 
     fn commit_candidate(&mut self, candidate: CandidateCommit, now_ms: u64) -> TurnOutcome {
@@ -487,31 +542,85 @@ impl DesktopWidgetInstance {
         }
     }
 
-    fn event_to_message(&mut self, event: &QueuedEvent) -> Option<DesktopValue> {
+    fn stage_event(&self, event: &QueuedEvent) -> StagedTurn {
         match event {
-            QueuedEvent::Activate { tag, .. } | QueuedEvent::OneShot { tag, .. } => {
-                Some(MsgTag(tag).activate())
-            }
-            QueuedEvent::Change {
-                tag,
-                include,
-                value,
-                ..
-            } => Some(MsgTag(tag).change(ChangePayload {
-                include: include.as_deref(),
-                value,
-            })),
-            QueuedEvent::EffectResult { .. } => self.effect_result_message(event),
+            QueuedEvent::Activate { node_key, tag } => self.stage_activate(node_key, tag),
+            QueuedEvent::Change { .. } => self.stage_change(event),
+            QueuedEvent::OneShot { tag, .. } => StagedTurn {
+                msg: Some(MsgTag(tag).activate()),
+                ..Default::default()
+            },
+            QueuedEvent::EffectResult { .. } => self.stage_effect_result(event),
             QueuedEvent::EveryTick { .. } | QueuedEvent::FrameSample { .. } => {
-                self.timed_source_message(event)
+                self.stage_timed_source(event)
             }
-            QueuedEvent::IpcReceive { rule, args } => self.ipc_receive_message(rule, args),
-            QueuedEvent::ContextRefresh { .. } => None,
-            other => self.subscribed_source_message(other),
+            QueuedEvent::IpcReceive { rule, args } => StagedTurn {
+                msg: self.ipc_receive_message(rule, args),
+                ..Default::default()
+            },
+            QueuedEvent::WallClockTick { .. } => self.stage_wall_clock(event),
+            _ => StagedTurn {
+                msg: self.subscribed_source_message(event),
+                ..Default::default()
+            },
         }
     }
 
-    fn effect_result_message(&mut self, event: &QueuedEvent) -> Option<DesktopValue> {
+    fn stage_activate(&self, node_key: &str, tag: &str) -> StagedTurn {
+        let valid = self.scene.hit_rects.iter().any(|h| {
+            h.key == node_key && !h.disabled && h.on_activate.as_ref().is_some_and(|b| b.tag == tag)
+        });
+        StagedTurn {
+            msg: valid.then(|| MsgTag(tag).activate()),
+            ..Default::default()
+        }
+    }
+
+    fn stage_change(&self, event: &QueuedEvent) -> StagedTurn {
+        let QueuedEvent::Change {
+            node_key,
+            tag,
+            include,
+            value,
+        } = event
+        else {
+            return StagedTurn::default();
+        };
+        let valid = self.scene.hit_rects.iter().any(|h| {
+            h.key == *node_key && !h.disabled && h.on_change.as_ref().is_some_and(|b| b.tag == *tag)
+        });
+        let msg = valid.then(|| {
+            MsgTag(tag).change(ChangePayload {
+                include: include.as_deref(),
+                value,
+            })
+        });
+        StagedTurn {
+            msg,
+            ..Default::default()
+        }
+    }
+
+    fn stage_wall_clock(&self, event: &QueuedEvent) -> StagedTurn {
+        let QueuedEvent::WallClockTick {
+            key,
+            revision,
+            clock,
+        } = event
+        else {
+            return StagedTurn::default();
+        };
+        let Some(tag) = self.verify_sub_tag(key, *revision, event) else {
+            return StagedTurn::default();
+        };
+        StagedTurn {
+            msg: Some(MsgTag(tag).wall_clock(clock)),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn stage_effect_result(&self, event: &QueuedEvent) -> StagedTurn {
         let QueuedEvent::EffectResult {
             correlation,
             ok,
@@ -519,89 +628,110 @@ impl DesktopWidgetInstance {
             error,
         } = event
         else {
-            return None;
+            return StagedTurn::default();
         };
         if correlation.id != self.id || correlation.generation != self.generation {
-            return None;
+            return StagedTurn::default();
         }
-        let matches = self
-            .active_requests
-            .get(&correlation.key)
-            .is_some_and(|a| a.correlation == *correlation);
-        if !matches {
-            return None;
+        let Some(active) = self.active_requests.get(&correlation.key) else {
+            return StagedTurn::default();
+        };
+        if active.correlation != *correlation {
+            return StagedTurn::default();
         }
-        let active = self.active_requests.remove(&correlation.key)?;
         let payload = EffectResultPayload {
             ok: *ok,
             value: value.as_ref(),
             error: error.as_deref(),
         };
-        Some(MsgTag(&active.tag).effect_result(payload))
+        StagedTurn {
+            msg: Some(MsgTag(&active.tag).effect_result(payload)),
+            remove_request: Some(correlation.key.clone()),
+            ..Default::default()
+        }
     }
 
-    fn timed_source_message(&mut self, event: &QueuedEvent) -> Option<DesktopValue> {
+    fn stage_timed_source(&self, event: &QueuedEvent) -> StagedTurn {
         if !self.visible {
-            return None;
+            return StagedTurn::default();
         }
         match event {
             QueuedEvent::EveryTick {
                 key,
                 revision,
                 now_ms,
-            } => self.every_message(key, *revision, *now_ms),
+            } => self.stage_every(key, *revision, *now_ms),
             QueuedEvent::FrameSample {
                 key,
                 revision,
                 now_ms,
-            } => self.frame_message(key, *revision, *now_ms),
-            _ => None,
+            } => self.stage_frame(key, *revision, *now_ms),
+            _ => StagedTurn::default(),
         }
     }
 
-    fn every_message(&mut self, key: &str, revision: u64, now_ms: u64) -> Option<DesktopValue> {
-        let entry = self.subscriptions.get_mut(key)?;
-        if entry.revision != revision {
-            return None;
+    fn stage_every(&self, key: &str, revision: u64, now_ms: u64) -> StagedTurn {
+        let Some(existing) = self.subscriptions.get(key) else {
+            return StagedTurn::default();
+        };
+        if existing.revision != revision {
+            return StagedTurn::default();
         }
         let DesktopSubscription::Every {
             interval_ms, tag, ..
-        } = entry.subscription.clone()
+        } = existing.subscription.clone()
         else {
-            return None;
+            return StagedTurn::default();
         };
-        let (elapsed_ms, missed, ts) = compute_every_delivery(entry, interval_ms, now_ms)?;
-        Some(MsgTag(&tag).timing(&[
-            ("elapsed_ms", elapsed_ms),
-            ("missed", missed),
-            ("now_ms", ts),
-        ]))
+        let mut scratch = existing.clone();
+        let Some((elapsed_ms, missed, ts)) =
+            compute_every_delivery(&mut scratch, interval_ms, now_ms)
+        else {
+            return StagedTurn::default();
+        };
+        StagedTurn {
+            msg: Some(MsgTag(&tag).timing(&[
+                ("elapsed_ms", elapsed_ms),
+                ("missed", missed),
+                ("now_ms", ts),
+            ])),
+            every_update: Some((key.to_owned(), scratch.tick_index, scratch.next_due_ms)),
+            ..Default::default()
+        }
     }
 
-    fn frame_message(&mut self, key: &str, revision: u64, now_ms: u64) -> Option<DesktopValue> {
-        let animations_on = self.context.theme.motion.animations_enabled;
-        let entry = self.subscriptions.get_mut(key)?;
-        if entry.revision != revision {
-            return None;
+    fn stage_frame(&self, key: &str, revision: u64, now_ms: u64) -> StagedTurn {
+        let Some(existing) = self.subscriptions.get(key) else {
+            return StagedTurn::default();
+        };
+        if existing.revision != revision {
+            return StagedTurn::default();
         }
         let DesktopSubscription::Frames {
             max_hz,
             purpose,
             tag,
             ..
-        } = entry.subscription.clone()
+        } = existing.subscription.clone()
         else {
-            return None;
+            return StagedTurn::default();
         };
-        if purpose == FramePurpose::Decorative && !animations_on {
-            return None;
+        if purpose == FramePurpose::Decorative && !self.context.theme.motion.animations_enabled {
+            return StagedTurn::default();
         }
-        let (dt_ms, raw_elapsed) = compute_frame_dt(entry, max_hz, now_ms)?;
-        Some(MsgTag(&tag).timing(&[
-            ("now_ms", now_ms),
-            ("dt_ms", dt_ms),
-            ("raw_elapsed_ms", raw_elapsed),
-        ]))
+        let mut scratch = existing.clone();
+        let Some((dt_ms, raw_elapsed)) = compute_frame_dt(&mut scratch, max_hz, now_ms) else {
+            return StagedTurn::default();
+        };
+        StagedTurn {
+            msg: Some(MsgTag(&tag).timing(&[
+                ("now_ms", now_ms),
+                ("dt_ms", dt_ms),
+                ("raw_elapsed_ms", raw_elapsed),
+            ])),
+            frame_update: Some((key.to_owned(), now_ms)),
+            ..Default::default()
+        }
     }
 
     fn ipc_receive_message(&self, rule: &str, args: &[DesktopValue]) -> Option<DesktopValue> {
@@ -619,14 +749,6 @@ impl DesktopWidgetInstance {
 
     fn subscribed_source_message(&self, event: &QueuedEvent) -> Option<DesktopValue> {
         match event {
-            QueuedEvent::WallClockTick {
-                key,
-                revision,
-                clock,
-            } => {
-                let tag = self.verify_sub_tag(key, *revision, event)?;
-                Some(MsgTag(tag).wall_clock(clock))
-            }
             QueuedEvent::ServiceSample {
                 key,
                 revision,
@@ -783,24 +905,59 @@ impl DesktopWidgetInstance {
     }
 }
 
+fn check_combined_timer_limit(
+    existing_one_shots: &BTreeMap<String, OneShotTimer>,
+    subscriptions: &[DesktopSubscription],
+    effects: &[DesktopEffect],
+) -> Result<(), String> {
+    let sub_timers = subscriptions.iter().filter(|s| s.is_timer()).count();
+    let mut projected_shots: BTreeSet<&str> =
+        existing_one_shots.keys().map(String::as_str).collect();
+    for effect in effects {
+        match effect {
+            DesktopEffect::After { key, .. } => {
+                projected_shots.insert(key.as_str());
+            }
+            DesktopEffect::Cancel { key } => {
+                projected_shots.remove(key.as_str());
+            }
+            _ => {}
+        }
+    }
+    let total = sub_timers.saturating_add(projected_shots.len());
+    if total > MAX_LIVE_TIMERS {
+        return Err(format!(
+            "exceeded combined live timer limit ({total} > {MAX_LIVE_TIMERS})"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_outputs(
     eval: &EvalBundle<'_>,
     model: &DesktopValue,
     raw_effects: &[DesktopValue],
 ) -> Result<CandidateCommit, LuauError> {
-    let effects = parse_effects(raw_effects, eval.permissions).map_err(|message| {
+    let effects = parse_effects(raw_effects, Some(eval.permissions)).map_err(|message| {
         LuauError::InvalidOutput {
             plugin_id: eval.bundle.plugin_id().to_owned(),
             message,
         }
     })?;
     let raw_subs = eval.bundle.eval_subscriptions(model, eval.ctx_val)?;
-    let subscriptions = parse_subscriptions(&raw_subs, eval.permissions).map_err(|message| {
-        LuauError::InvalidOutput {
+    let subscriptions =
+        parse_subscriptions(&raw_subs, Some(eval.permissions)).map_err(|message| {
+            LuauError::InvalidOutput {
+                plugin_id: eval.bundle.plugin_id().to_owned(),
+                message,
+            }
+        })?;
+    check_combined_timer_limit(eval.existing_one_shots, &subscriptions, &effects).map_err(
+        |message| LuauError::InvalidOutput {
             plugin_id: eval.bundle.plugin_id().to_owned(),
             message,
-        }
-    })?;
+        },
+    )?;
     let raw_view = eval.bundle.eval_view(model, eval.ctx_val)?;
     let root_opt =
         (!eval.bundle.package_root().as_os_str().is_empty()).then_some(eval.bundle.package_root());

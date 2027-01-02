@@ -232,7 +232,10 @@ local function update() leaked += 1; return { count = leaked }, {} end
 local function view(m)
     return {
         kind = "scene", key = "root", box = { 0, 0, 100, 100 },
-        children = { { kind = "text", key = "t", x = 10, y = 10, text = tostring(m.count), color = "#ffffff" } },
+        children = {
+            { kind = "text", key = "t", x = 10, y = 10, text = tostring(m.count), color = "#ffffff" },
+            { kind = "button", key = "b", box = { 0, 0, 40, 30 }, label = "Bump", on_activate = { tag = "Bump" } },
+        },
     }
 end
 return { init = init, subscriptions = subscriptions, update = update, view = view }
@@ -242,7 +245,7 @@ return { init = init, subscriptions = subscriptions, update = update, view = vie
         DesktopWidgetInstance::mount("s1", bundle, test_context(0, "00:00:00"), 0).expect("mount");
     inst.dispatch_event(
         QueuedEvent::Activate {
-            node_key: "t".to_owned(),
+            node_key: "b".to_owned(),
             tag: "Bump".to_owned(),
         },
         10,

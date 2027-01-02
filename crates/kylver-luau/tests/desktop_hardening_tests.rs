@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use kylver_luau::desktop::{
+    DesktopClock, DesktopContext, DesktopModuleBundle, DesktopThemeSnapshot, DesktopValue,
+    DesktopWidgetInstance, QueuedEvent, SceneTrackState, validate_scene,
+};
+use kylver_luau::{ExtensionManifest, LuauError, compute_package_digest};
+use kylver_tokens::{SemanticTokens, ThemeSnapshot};
+
+fn test_ctx(unix_s: i64, time: &str) -> DesktopContext {
+    let snap = ThemeSnapshot {
+        tokens: SemanticTokens::dark_default(),
+        revision: 1,
+        active_preset: "everfjord".to_owned(),
+        wallpaper_config: Default::default(),
+    };
+    DesktopContext {
+        clock: DesktopClock {
+            unix_s,
+            time: time.to_owned(),
+            weekday: "Fri".to_owned(),
+            date: "1 Jan".to_owned(),
+            timezone: Some("UTC".to_owned()),
+        },
+        theme: DesktopThemeSnapshot::from_snapshot(&snap),
+        settings: BTreeMap::new(),
+        bounds: [0.0, 0.0, 100.0, 100.0],
+        scale: 1.0,
+        locale: "en-US".to_owned(),
+        permissions: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
+    }
+}
+
+fn scene_with(child: DesktopValue) -> DesktopValue {
+    DesktopValue::Record(BTreeMap::from([
+        ("kind".into(), DesktopValue::String("scene".into())),
+        ("key".into(), DesktopValue::String("root".into())),
+        (
+            "box".into(),
+            DesktopValue::Array(vec![
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(100.0),
+                DesktopValue::Number(100.0),
+            ]),
+        ),
+        ("children".into(), DesktopValue::Array(vec![child])),
+    ]))
+}
+
+fn image_node(asset: &str) -> DesktopValue {
+    DesktopValue::Record(BTreeMap::from([
+        ("kind".into(), DesktopValue::String("image".into())),
+        ("key".into(), DesktopValue::String("img".into())),
+        ("asset".into(), DesktopValue::String(asset.into())),
+        (
+            "box".into(),
+            DesktopValue::Array(vec![
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(10.0),
+                DesktopValue::Number(10.0),
+            ]),
+        ),
+    ]))
+}
+
+#[test]
+fn permissionless_mount_fails_closed_for_effects_and_services() {
+    let src_effect = r#"
+local function init() return {}, { { kind = "ipc.call", key = "c", rule = "any", tag = "Done" } } end
+local function subscriptions() return {} end
+local function update(m) return m, {} end
+local function view() return { kind = "scene", key = "root", box = { 0, 0, 10, 10 }, children = {} } end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+    let b1 = DesktopModuleBundle::compile_from_source("test.fc1", src_effect).expect("compile");
+    assert!(DesktopWidgetInstance::mount("fc1", b1, test_ctx(0, "0"), 0).is_err());
+
+    let src_svc = r#"
+local function init() return {}, {} end
+local function subscriptions() return { { kind = "service", key = "cpu", source = "system.cpu", tag = "Cpu" } } end
+local function update(m) return m, {} end
+local function view() return { kind = "scene", key = "root", box = { 0, 0, 10, 10 }, children = {} } end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+    let b2 = DesktopModuleBundle::compile_from_source("test.fc2", src_svc).expect("compile");
+    assert!(DesktopWidgetInstance::mount("fc2", b2, test_ctx(0, "0"), 0).is_err());
+}
+
+#[test]
+fn pcall_cannot_bypass_interrupt_deadline() {
+    let src = r#"
+local function init()
+    pcall(function() while true do end end)
+    return { escaped = true }, {}
+end
+local function subscriptions() return {} end
+local function update(m) return m, {} end
+local function view() return { kind = "scene", key = "root", box = { 0, 0, 10, 10 }, children = {} } end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+    let bundle = DesktopModuleBundle::compile_from_source("test.pcall", src).expect("compile");
+    assert!(matches!(
+        bundle.eval_init(&test_ctx(0, "0").to_value()),
+        Err(LuauError::InterruptTimeout { .. })
+    ));
+}
+
+#[test]
+fn rejects_jpeg_webp_bombs_and_active_svg_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("pkg");
+    fs::create_dir_all(&root).expect("mkdir");
+
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    jpg.extend_from_slice(&4096u16.to_be_bytes());
+    jpg.extend_from_slice(&4096u16.to_be_bytes());
+    jpg.extend_from_slice(&[0x03, 0x01, 0x11, 0x00]);
+    fs::write(root.join("bomb.jpg"), &jpg).expect("jpg");
+
+    let mut webp = Vec::from(&b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00"[..]);
+    webp.extend_from_slice(&[0xFF, 0x0F, 0x00, 0xFF, 0x0F, 0x00]);
+    fs::write(root.join("bomb.webp"), &webp).expect("webp");
+
+    fs::write(
+        root.join("bad_script.svg"),
+        "<svg><script>alert(1)</script></svg>",
+    )
+    .expect("svg1");
+    fs::write(
+        root.join("bad_href.svg"),
+        "<svg><image href=\"https://evil.example/x.png\"/></svg>",
+    )
+    .expect("svg2");
+
+    for name in ["bomb.jpg", "bomb.webp", "bad_script.svg", "bad_href.svg"] {
+        assert!(
+            validate_scene(&scene_with(image_node(name)), Some(&root)).is_err(),
+            "expected '{name}' to be rejected"
+        );
+    }
+}
+
+const ATOMIC_TIMER_SCRIPT: &str = r#"
+local function init()
+    return { ok = true }, { { kind = "after", key = "shot", delay_ms = 500, tag = "Shot" } }
+end
+local function subscriptions(m)
+    if m.too_many then
+        return {
+            { kind = "every", key = "t1", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t2", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t3", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t4", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t5", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t6", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t7", interval_ms = 1000, tag = "T" },
+            { kind = "every", key = "t8", interval_ms = 1000, tag = "T" },
+        }
+    end
+    return {
+        { kind = "every", key = "poll", interval_ms = 1000, tag = "Poll" },
+        { kind = "wall_clock", key = "clk", step_ms = 1000, tag = "Clk" },
+    }
+end
+local function update(m, msg)
+    if msg.tag == "Poll" then return { too_many = true }, {} end
+    if msg.tag == "Clk" then error("fail clock") end
+    return m, {}
+end
+local function view() return { kind = "scene", key = "root", box = { 0, 0, 10, 10 }, children = {} } end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+
+#[test]
+fn combined_live_timer_limit_and_atomic_rollback_on_failed_update() {
+    let bundle = DesktopModuleBundle::compile_from_source("test.atomic", ATOMIC_TIMER_SCRIPT)
+        .expect("compile");
+    let (mut inst, _) =
+        DesktopWidgetInstance::mount("a1", bundle, test_ctx(10, "00:00:10"), 0).expect("mount");
+
+    let poll_rev = inst.subscriptions().get("poll").expect("poll").revision;
+    let due_before = inst.subscriptions().get("poll").expect("poll").next_due_ms;
+    assert!(
+        inst.dispatch_event(
+            QueuedEvent::EveryTick {
+                key: "poll".into(),
+                revision: poll_rev,
+                now_ms: 2_500
+            },
+            2_500,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        inst.subscriptions().get("poll").expect("poll").next_due_ms,
+        due_before
+    );
+
+    let clk_rev = inst.subscriptions().get("clk").expect("clk").revision;
+    let bad_clock = DesktopClock {
+        unix_s: 99,
+        time: "00:01:39".into(),
+        weekday: "Fri".into(),
+        date: "1 Jan".into(),
+        timezone: Some("UTC".into()),
+    };
+    assert!(
+        inst.dispatch_event(
+            QueuedEvent::WallClockTick {
+                key: "clk".into(),
+                revision: clk_rev,
+                clock: bad_clock
+            },
+            2_600,
+        )
+        .is_err()
+    );
+    assert_eq!(inst.context().clock.unix_s, 10);
+}
+
+#[test]
+fn svg_implicit_segments_empty_tables_props_kind_and_delay() {
+    let huge_d = format!("M{}", vec!["0 0"; 8_200].join(" "));
+    let path_node = DesktopValue::Record(BTreeMap::from([
+        ("kind".into(), DesktopValue::String("path".into())),
+        ("key".into(), DesktopValue::String("p".into())),
+        ("d".into(), DesktopValue::String(huge_d)),
+    ]));
+    assert!(validate_scene(&scene_with(path_node), None).is_err());
+
+    let src = r##"
+local function init() return { op = 0.0 }, {} end
+local function subscriptions()
+    return { { kind = "pointer", key = "pt", node = "b", events = {}, tag = "P" } }
+end
+local function update(m) return { op = 1.0 }, {} end
+local function view(m)
+    local b = desktop.button({ key = "b", kind = "rect", box = { 0, 0, 40, 30 }, label = "Hi", on_activate = { tag = "Go" } })
+    assert(b.kind == "button", "props.kind must not override constructor")
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 100, 100 },
+        children = {
+            b,
+            { kind = "rect", key = "r", box = { 0, 0, 10, 10 }, opacity = m.op,
+              stroke = { color = "#ffffff", width = 1, dash = {} },
+              tween = { fields = { "opacity" }, ms = 1000, delay_ms = 200, ease = "linear" } },
+        },
+    }
+end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"##;
+    let bundle = DesktopModuleBundle::compile_from_source("test.misc", src).expect("compile");
+    let (mut inst, _) =
+        DesktopWidgetInstance::mount("m1", bundle, test_ctx(0, "0"), 0).expect("mount");
+    let mut tracks = SceneTrackState::default();
+    tracks.sync_scene(inst.scene(), 0, false);
+    inst.dispatch_event(
+        QueuedEvent::Activate {
+            node_key: "b".into(),
+            tag: "Go".into(),
+        },
+        100,
+    )
+    .expect("activate");
+    tracks.sync_scene(inst.scene(), 100, false);
+    assert!((tracks.sample_opacity("r", 250, false).expect("delay") - 0.0).abs() < 1e-4);
+    assert!((tracks.sample_opacity("r", 800, false).expect("mid") - 0.5).abs() < 1e-3);
+}
+
+#[test]
+fn manifest_rejects_dot_and_double_slash_program_and_nul_ipc_arg() {
+    let base = r#"
+id = "local.p"
+name = "P"
+version = "1.0.0"
+kinds = ["desktop"]
+capabilities = ["ui", "process", "ipc"]
+[desktop]
+api = 1
+preferred_size = [100, 100]
+min_size = [50, 50]
+[[permissions.process.run]]
+id = "u"
+program = "/usr/bin/./uptime"
+trigger = "activate"
+min_interval_ms = 100
+timeout_ms = 500
+max_output_bytes = 1024
+[[permissions.ipc.call]]
+id = "c"
+target = "kylver.media"
+action = "play-pause"
+trigger = "activate"
+min_interval_ms = 100
+timeout_ms = 500
+"#;
+    assert!(ExtensionManifest::from_toml_str(base, std::path::Path::new("m.toml")).is_err());
+    let dbl = base.replace("/usr/bin/./uptime", "/usr/bin//uptime");
+    assert!(ExtensionManifest::from_toml_str(&dbl, std::path::Path::new("m.toml")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_to_device_and_non_utf8_filename() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pkg = dir.path().join("pkg");
+    fs::create_dir_all(&pkg).expect("mkdir");
+    fs::write(pkg.join("manifest.toml"), "id='a'").expect("m");
+    fs::write(pkg.join("init.luau"), "return {}").expect("i");
+    let bad_name = OsStr::from_bytes(b"bad\xff.luau");
+    fs::write(pkg.join(bad_name), "return {}").expect("non-utf8");
+    assert!(compute_package_digest(&pkg).is_err());
+
+    let pkg2 = dir.path().join("pkg2");
+    fs::create_dir_all(&pkg2).expect("mkdir2");
+    fs::write(pkg2.join("manifest.toml"), "id='a'").expect("m2");
+    fs::write(pkg2.join("init.luau"), "return {}").expect("i2");
+    std::os::unix::fs::symlink("/dev/null", pkg2.join("dev.luau")).expect("sym dev");
+    assert!(compute_package_digest(&pkg2).is_err());
+    assert!(DesktopModuleBundle::compile_from_dir("t", &pkg2, "init.luau").is_err());
+}
