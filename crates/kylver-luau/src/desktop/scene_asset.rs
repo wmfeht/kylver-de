@@ -249,19 +249,90 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn has_forbidden_svg_href(lower_svg: &str) -> bool {
+    has_bad_attr_href(lower_svg)
+        || has_bad_css_url(lower_svg)
+        || has_inline_event_handler(lower_svg)
+}
+
+fn has_bad_attr_href(lower_svg: &str) -> bool {
     let mut rest = lower_svg;
-    while let Some(pos) = rest.find("href=") {
-        let after = rest[pos + 5..].trim_start();
-        let val = after
-            .strip_prefix(['"', '\''])
-            .unwrap_or(after)
-            .trim_start();
+    while let Some(pos) = rest.find("href") {
+        let after = rest[pos + 4..].trim_start();
+        let Some(rhs) = after.strip_prefix('=') else {
+            rest = &rest[pos + 4..];
+            continue;
+        };
+        let val = strip_attr_quote(rhs.trim_start());
         if FORBIDDEN_HREF_PREFIXES.iter().any(|p| val.starts_with(p)) {
             return true;
         }
-        rest = &rest[pos + 5..];
+        rest = rhs;
     }
     false
+}
+
+fn has_bad_css_url(lower_svg: &str) -> bool {
+    let mut rest = lower_svg;
+    while let Some(pos) = rest.find("url(") {
+        let val = strip_attr_quote(rest[pos + 4..].trim_start());
+        if FORBIDDEN_HREF_PREFIXES.iter().any(|p| val.starts_with(p)) {
+            return true;
+        }
+        rest = &rest[pos + 4..];
+    }
+    false
+}
+
+fn has_inline_event_handler(lower_svg: &str) -> bool {
+    for tag in lower_svg.split('<').skip(1) {
+        let Some(header) = tag.split('>').next() else {
+            continue;
+        };
+        if header_has_on_attr(header) {
+            return true;
+        }
+    }
+    false
+}
+
+const SVG_EVENT_ATTRS: &[&str] = &[
+    "onactivate",
+    "onanimation",
+    "onbegin",
+    "onblur",
+    "onchange",
+    "onclick",
+    "ondblclick",
+    "onend",
+    "onerror",
+    "onfocus",
+    "oninput",
+    "onkeydown",
+    "onkeypress",
+    "onkeyup",
+    "onload",
+    "onmousedown",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onpointer",
+    "onrepeat",
+    "onsubmit",
+    "ontouch",
+    "ontransition",
+    "onwheel",
+];
+
+fn header_has_on_attr(header: &str) -> bool {
+    header.split_whitespace().skip(1).any(|part| {
+        let name = part.split('=').next().unwrap_or(part);
+        SVG_EVENT_ATTRS.iter().any(|ev| name.starts_with(ev))
+    })
+}
+
+fn strip_attr_quote(raw: &str) -> &str {
+    raw.strip_prefix(['"', '\'']).unwrap_or(raw).trim_start()
 }
 
 pub(super) fn validate_local_asset(

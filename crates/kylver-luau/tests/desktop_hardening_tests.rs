@@ -137,8 +137,31 @@ fn rejects_jpeg_webp_bombs_and_active_svg_content() {
         "<svg><image href=\"https://evil.example/x.png\"/></svg>",
     )
     .expect("svg2");
+    fs::write(
+        root.join("bad_href_ws.svg"),
+        "<svg><image href = \"https://evil.example/x.png\"/></svg>",
+    )
+    .expect("svg3");
+    fs::write(
+        root.join("bad_url.svg"),
+        "<svg><rect style=\"fill:url(https://evil.example/p)\"/></svg>",
+    )
+    .expect("svg4");
+    fs::write(
+        root.join("bad_onclick.svg"),
+        "<svg><rect onclick=\"alert(1)\"/></svg>",
+    )
+    .expect("svg5");
 
-    for name in ["bomb.jpg", "bomb.webp", "bad_script.svg", "bad_href.svg"] {
+    for name in [
+        "bomb.jpg",
+        "bomb.webp",
+        "bad_script.svg",
+        "bad_href.svg",
+        "bad_href_ws.svg",
+        "bad_url.svg",
+        "bad_onclick.svg",
+    ] {
         assert!(
             validate_scene(&scene_with(image_node(name)), Some(&root)).is_err(),
             "expected '{name}' to be rejected"
@@ -303,6 +326,78 @@ timeout_ms = 500
     assert!(ExtensionManifest::from_toml_str(base, std::path::Path::new("m.toml")).is_err());
     let dbl = base.replace("/usr/bin/./uptime", "/usr/bin//uptime");
     assert!(ExtensionManifest::from_toml_str(&dbl, std::path::Path::new("m.toml")).is_err());
+    let nul_arg = base
+        .replace("/usr/bin/./uptime", "/usr/bin/uptime")
+        .replace(
+            "action = \"play-pause\"",
+            "action = \"play-pause\"\nargs = [\"a\\u0000b\"]",
+        );
+    assert!(ExtensionManifest::from_toml_str(&nul_arg, std::path::Path::new("m.toml")).is_err());
+}
+
+#[test]
+fn change_binding_cannot_overwrite_tag_or_mismatch_include() {
+    let slider = DesktopValue::Record(BTreeMap::from([
+        ("kind".into(), DesktopValue::String("slider".into())),
+        ("key".into(), DesktopValue::String("s".into())),
+        ("label".into(), DesktopValue::String("Vol".into())),
+        ("min".into(), DesktopValue::Number(0.0)),
+        ("max".into(), DesktopValue::Number(1.0)),
+        ("value".into(), DesktopValue::Number(0.5)),
+        (
+            "box".into(),
+            DesktopValue::Array(vec![
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(0.0),
+                DesktopValue::Number(50.0),
+                DesktopValue::Number(20.0),
+            ]),
+        ),
+        (
+            "on_change".into(),
+            DesktopValue::Record(BTreeMap::from([
+                ("tag".into(), DesktopValue::String("Vol".into())),
+                ("include".into(), DesktopValue::String("tag".into())),
+            ])),
+        ),
+    ]));
+    assert!(validate_scene(&scene_with(slider), None).is_err());
+
+    let src = r#"
+local function init() return { calls = 0 }, {} end
+local function subscriptions() return {} end
+local function update(m) return { calls = m.calls + 1 }, {} end
+local function view()
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 100, 100 },
+        children = {
+            { kind = "slider", key = "s", label = "Vol", min = 0, max = 1, value = 0.5,
+              box = { 0, 0, 50, 20 }, on_change = { tag = "Vol", include = "gain" } },
+        },
+    }
+end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+    let bundle = DesktopModuleBundle::compile_from_source("test.chg", src).expect("compile");
+    let (mut inst, _) =
+        DesktopWidgetInstance::mount("c1", bundle, test_ctx(0, "0"), 0).expect("mount");
+    inst.dispatch_event(
+        QueuedEvent::Change {
+            node_key: "s".into(),
+            tag: "Vol".into(),
+            include: Some("tag".into()),
+            value: DesktopValue::String("Evil".into()),
+        },
+        10,
+    )
+    .expect("ignored");
+    assert_eq!(
+        inst.model()
+            .as_record()
+            .and_then(|m| m.get("calls"))
+            .and_then(DesktopValue::as_f64),
+        Some(0.0)
+    );
 }
 
 #[cfg(unix)]
@@ -327,4 +422,18 @@ fn rejects_symlink_to_device_and_non_utf8_filename() {
     std::os::unix::fs::symlink("/dev/null", pkg2.join("dev.luau")).expect("sym dev");
     assert!(compute_package_digest(&pkg2).is_err());
     assert!(DesktopModuleBundle::compile_from_dir("t", &pkg2, "init.luau").is_err());
+
+    let pkg3 = dir.path().join("pkg3");
+    fs::create_dir_all(&pkg3).expect("mkdir3");
+    fs::write(pkg3.join("manifest.toml"), "id='a'").expect("m3");
+    fs::write(pkg3.join("init.luau"), "return {}").expect("i3");
+    let fifo = pkg3.join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+    std::os::unix::fs::symlink(&fifo, pkg3.join("pipe.luau")).expect("sym fifo");
+    assert!(compute_package_digest(&pkg3).is_err());
+    assert!(DesktopModuleBundle::compile_from_dir("t3", &pkg3, "init.luau").is_err());
 }

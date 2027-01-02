@@ -93,10 +93,10 @@ impl MsgTag<'_> {
 
     pub(super) fn change(self, payload: ChangePayload<'_>) -> DesktopValue {
         let mut map = self.map();
-        map.insert(
-            payload.include.unwrap_or("value").to_owned(),
-            payload.value.clone(),
-        );
+        let field = payload.include.unwrap_or("value");
+        if field != "tag" {
+            map.insert(field.to_owned(), payload.value.clone());
+        }
         DesktopValue::Record(map)
     }
 

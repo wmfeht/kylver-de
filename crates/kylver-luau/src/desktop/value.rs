@@ -146,7 +146,11 @@ impl DecodeState {
 
     fn charge(&mut self, bytes: usize) -> Result<(), DesktopValueError> {
         self.approx_bytes = self.approx_bytes.saturating_add(bytes);
-        if self.approx_bytes > self.max_bytes.saturating_mul(2).max(self.max_bytes + 64) {
+        let hard_cap = self
+            .max_bytes
+            .saturating_mul(2)
+            .max(self.max_bytes.saturating_add(64));
+        if self.approx_bytes > hard_cap {
             return Err(DesktopValueError::SizeLimitExceeded {
                 limit: self.max_bytes,
                 actual: self.approx_bytes,
@@ -260,18 +264,24 @@ fn classify_table_entry(
     key: Value,
     val: Value,
     path: &str,
+    state: &mut DecodeState,
 ) -> Result<TableEntry, DesktopValueError> {
     match key {
-        Value::Integer(i) => Ok(TableEntry::Array(i, val)),
+        Value::Integer(i) => {
+            state.charge(4)?;
+            Ok(TableEntry::Array(i, val))
+        }
         Value::Number(n) if n.is_finite() && n.fract() == 0.0 => {
+            state.charge(4)?;
             Ok(TableEntry::Array(n as i64, val))
         }
-        Value::String(s) => s
-            .to_str()
-            .map(|text| TableEntry::Record(text.to_owned(), val))
-            .map_err(|_| DesktopValueError::InvalidUtf8 {
+        Value::String(s) => {
+            let text = s.to_str().map_err(|_| DesktopValueError::InvalidUtf8 {
                 path: path.to_owned(),
-            }),
+            })?;
+            state.charge(text.len().saturating_add(3))?;
+            Ok(TableEntry::Record(text.to_owned(), val))
+        }
         _ => Err(DesktopValueError::InvalidKeyType {
             path: path.to_owned(),
         }),
@@ -292,15 +302,9 @@ fn decode_table_entries(
             path: path.to_owned(),
             kind: "table_pair",
         })?;
-        match classify_table_entry(key, val, path)? {
-            TableEntry::Array(i, v) => {
-                state.charge(4)?;
-                array_items.push((i, v));
-            }
-            TableEntry::Record(k, v) => {
-                state.charge(k.len() + 3)?;
-                record_items.push((k, v));
-            }
+        match classify_table_entry(key, val, path, state)? {
+            TableEntry::Array(i, v) => array_items.push((i, v)),
+            TableEntry::Record(k, v) => record_items.push((k, v)),
         }
     }
 

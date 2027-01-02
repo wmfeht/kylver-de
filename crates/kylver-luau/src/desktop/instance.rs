@@ -587,7 +587,11 @@ impl DesktopWidgetInstance {
             return StagedTurn::default();
         };
         let valid = self.scene.hit_rects.iter().any(|h| {
-            h.key == *node_key && !h.disabled && h.on_change.as_ref().is_some_and(|b| b.tag == *tag)
+            h.key == *node_key
+                && !h.disabled
+                && h.on_change
+                    .as_ref()
+                    .is_some_and(|b| b.tag == *tag && b.include == *include)
         });
         let msg = valid.then(|| {
             MsgTag(tag).change(ChangePayload {

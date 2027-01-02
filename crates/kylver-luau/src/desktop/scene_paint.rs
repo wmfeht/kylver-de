@@ -449,9 +449,15 @@ pub(super) fn parse_transform(value: &DesktopValue, path: &str) -> Result<Transf
 
 pub(super) fn parse_binding(value: &DesktopValue, path: &str) -> Result<MessageBinding, String> {
     let rec = RecordView::from_value(value, path)?;
+    let include = rec.opt_str("include")?.map(str::to_owned);
+    if include.as_deref() == Some("tag") {
+        return Err(format!(
+            "{path}.include: cannot overwrite reserved field 'tag'"
+        ));
+    }
     Ok(MessageBinding {
         tag: rec.req_non_empty("tag")?,
-        include: rec.opt_str("include")?.map(str::to_owned),
+        include,
     })
 }
 
