@@ -338,14 +338,18 @@ fn discard_pending_fresh_if_empty(panel: &mut ShellPanelRecord, res: &Result<usi
     }
 }
 
-fn flush_desktop_atlas_resync(panel: &mut ShellPanelRecord, panel_host: &mut MemfdPanelHost) {
+fn flush_desktop_backing_and_atlas(
+    panel: &mut ShellPanelRecord,
+    panel_host: &mut MemfdPanelHost,
+    encoder: &mut wgpu::CommandEncoder,
+) {
     let Some(ref mut desktop) = panel.desktop else {
         return;
     };
-    if !desktop.atlas_resync_pending {
-        return;
+    if desktop.clear_backing_pending && panel_host.clear_panel_backing(panel.id, encoder) {
+        desktop.clear_backing_pending = false;
     }
-    if panel_host.invalidate_panel_atlases(panel.id) {
+    if desktop.atlas_resync_pending && panel_host.invalidate_panel_atlases(panel.id) {
         desktop.atlas_resync_pending = false;
     }
 }
@@ -358,7 +362,10 @@ fn sync_shell_panel_record(
 ) -> Result<(usize, bool), GpuError> {
     // A discarded encoder must never release the previous protected texture.
     panel.protection.finish(false);
-    flush_desktop_atlas_resync(panel, panel_host);
+    flush_desktop_backing_and_atlas(panel, panel_host, encoder);
+    if panel.role == PanelRole::Desktop {
+        return Ok((0, false));
+    }
     if !panel.visible && panel.pending_commit.is_none() {
         if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
             attach_pending_ring(panel, panel_host);
@@ -456,8 +463,9 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: (&mut wgpu::CommandEncoder, Option<OutputId>),
     ) -> Result<usize, GpuError> {
+        let (encoder, desktop_output) = pass;
         let _ = state.rune_surfaces.prune_dead_surfaces();
         self.evict_removed_panels(state, panel_host);
 
@@ -496,38 +504,98 @@ impl StageBSceneHost {
             }
         }
 
-        self.encode_desktop_mesh_panels(state, panel_host, encoder);
+        if let Some(output_id) = desktop_output {
+            dirty_encoded +=
+                self.encode_desktop_mesh_panels(state, panel_host, (encoder, output_id))?;
+        }
         Ok(dirty_encoded)
     }
 
     fn encode_desktop_mesh_panels(
         &mut self,
-        state: &KylverState,
-        panel_host: &MemfdPanelHost,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target: (&mut wgpu::CommandEncoder, OutputId),
+    ) -> Result<usize, GpuError> {
+        let (encoder, output_id) = target;
         self.desktop_mesh.begin_frame();
-        let ctx = panel_host.context();
-        for panel in state.shell.panels() {
+        let mut encoded_count = 0_usize;
+        let mut deferred = Vec::new();
+        let multi_output = state.core.outputs().len() > 1;
+        let core_output = state.core.output(output_id).cloned();
+        for panel in state.shell.panels_mut() {
             if panel.role != PanelRole::Desktop || !panel.visible {
                 continue;
             }
-            let Some(plane) = panel.desktop.as_ref().and_then(|d| d.retained.as_ref()) else {
+            if multi_output && !desktop_panel_on_output(panel, output_id, core_output.as_ref()) {
                 continue;
-            };
-            let Some((view, viewport)) = panel_host.panel_render_view(panel.id) else {
-                continue;
-            };
-            self.desktop_mesh.render_desktop_panel(
-                kylver_gpu::DesktopPanelDrawTarget {
-                    ctx,
-                    encoder,
-                    target_view: view,
-                    viewport,
-                },
-                plane,
-            );
+            }
+            let encoded = encode_single_desktop_panel(
+                panel,
+                (panel_host, &mut self.desktop_mesh),
+                encoder,
+                &mut deferred,
+            )?;
+            encoded_count += usize::from(encoded);
         }
+        queue_deferred_frame_dones(state, deferred, Vec::new());
+        Ok(encoded_count)
+    }
+}
+
+fn desktop_panel_needs_render(panel: &ShellPanelRecord) -> bool {
+    let has_commit = panel.pending_commit.is_some();
+    panel
+        .desktop
+        .as_ref()
+        .is_some_and(|d| d.retained.is_some() && (d.needs_render || has_commit))
+}
+
+fn encode_single_desktop_panel(
+    panel: &mut ShellPanelRecord,
+    hosts: (&mut MemfdPanelHost, &mut kylver_gpu::DesktopMeshHost),
+    encoder: &mut wgpu::CommandEncoder,
+    deferred: &mut Vec<(PanelId, u32, u32)>,
+) -> Result<bool, GpuError> {
+    let (panel_host, mesh_host) = hosts;
+    if !desktop_panel_needs_render(panel) || !ensure_registered_or_resized(panel, panel_host)? {
+        return Ok(false);
+    }
+    attach_pending_ring(panel, panel_host);
+    let commit = panel.pending_commit.take();
+    let superseded = commit
+        .as_ref()
+        .map_or_else(Vec::new, |_| queue_superseded_commits(panel, panel_host));
+    let Some(plane) = panel.desktop.as_ref().and_then(|d| d.retained.as_ref()) else {
+        return Ok(false);
+    };
+    let req = kylver_gpu::DesktopPanelEncodeReq {
+        panel_id: panel.id,
+        commit: commit.as_ref(),
+        plane,
+    };
+    let ok = panel_host.encode_desktop_panel(req, mesh_host, encoder)?;
+    if let Some(ref c) = commit {
+        panel.last_frame_seq = Some(c.frame_seq);
+        ack_commit_batch(panel, &superseded, c, Some(deferred));
+    }
+    if ok && let Some(ref mut desktop) = panel.desktop {
+        desktop.needs_render = false;
+    }
+    Ok(ok)
+}
+
+fn desktop_panel_on_output(
+    panel: &ShellPanelRecord,
+    output_id: OutputId,
+    core_output: Option<&OutputCoreState>,
+) -> bool {
+    if let Some(eid) = panel.effective_output_id() {
+        return eid == output_id;
+    }
+    match panel.output_name.as_deref() {
+        Some(pname) => core_output.is_some_and(|out| out.name == pname),
+        None => true,
     }
 }
 

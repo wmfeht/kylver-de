@@ -14,6 +14,24 @@ pub struct RingRegionSpec {
     pub desktop_region_bytes: u32,
 }
 
+impl RingRegionSpec {
+    #[must_use]
+    pub const fn new(
+        max_instances: u32,
+        atlas_width: u32,
+        atlas_max_height: u32,
+        image_region_bytes: u32,
+    ) -> Self {
+        Self {
+            max_instances,
+            atlas_width,
+            atlas_max_height,
+            image_region_bytes,
+            desktop_region_bytes: 0,
+        }
+    }
+}
+
 pub(super) fn is_supported_ring_version(version: u32) -> bool {
     matches!(
         version,

@@ -350,6 +350,7 @@ fn assert_desktop_role_invariants(
     assert!(!crate::state::shell_panel_contains_input_point(
         rec, 50.0, 50.0
     ));
+    assert!(rec.desktop.as_ref().expect("desktop").atlas_resync_pending);
     assert!(rec.desktop.as_ref().expect("desktop").has_private_widgets());
     assert!(!state.shell.any_wants_next_frame());
     assert_eq!(
@@ -474,6 +475,8 @@ fn desktop_panel_commit_validation_pacing_visibility_and_lock_clearing() {
         .expect("desktop panel");
     let after_desktop = rec_after_lock.desktop.as_ref().expect("desktop");
     assert!(!after_desktop.has_private_widgets());
+    assert!(after_desktop.clear_backing_pending);
+    assert!(!after_desktop.needs_render);
     assert!(after_desktop.last_presented_scene_seq.is_none());
     assert_eq!(after_desktop.last_emitted_completed_mask, 0);
     assert!(after_desktop.last_visibility_key.is_none());
@@ -527,11 +530,17 @@ fn desktop_commit_during_lock_is_rejected_without_retaining_scene() {
     let writer = ShmRingWriter::create("dw989-lock-ring", layout).expect("ring");
     let fd = writer.try_clone_fd().expect("clone fd");
     panel.attach_ring(fd.as_fd(), writer.byte_size_u32());
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
     let payload = encode_scene_revision(&sample_desktop_scene(1, 1, true)).expect("encode");
     writer
         .write_slot_desktop_payload(0, 0, &payload)
         .expect("write");
     state.needs_redraw = false;
+    panel.set_desktop_frame_subscription(1, 30);
     panel.commit_desktop_scene(0, 1, 1, 1, 1, 0, payload.len() as u32, 0, 0, 0, 32, 32);
     pump(
         (&mut display, &mut state),
@@ -549,7 +558,14 @@ fn desktop_commit_during_lock_is_rejected_without_retaining_scene() {
             .and_then(|d| d.retained.as_ref())
             .is_none()
     );
+    assert!(
+        rec.desktop
+            .as_ref()
+            .and_then(|d| d.frame_subscription)
+            .is_none()
+    );
     assert_eq!(client.rejected.len(), 1);
     assert!(client.presented.is_empty());
     assert_eq!(client.frame_dones.len(), 1);
+    assert!(!state.needs_redraw);
 }

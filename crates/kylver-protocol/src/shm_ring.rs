@@ -375,13 +375,7 @@ impl RingLayout {
         atlas_width: u32,
         atlas_max_height: u32,
     ) -> Result<Self, ShmRingError> {
-        Self::from_region_spec(RingRegionSpec {
-            max_instances,
-            atlas_width,
-            atlas_max_height,
-            image_region_bytes: 0,
-            desktop_region_bytes: 0,
-        })
+        Self::with_image_region(max_instances, atlas_width, atlas_max_height, 0)
     }
 
     pub fn with_image_region(
@@ -390,13 +384,12 @@ impl RingLayout {
         atlas_max_height: u32,
         image_region_bytes: u32,
     ) -> Result<Self, ShmRingError> {
-        Self::from_region_spec(RingRegionSpec {
+        Self::from_region_spec(RingRegionSpec::new(
             max_instances,
             atlas_width,
             atlas_max_height,
             image_region_bytes,
-            desktop_region_bytes: 0,
-        })
+        ))
     }
 
     pub fn from_region_spec(spec: RingRegionSpec) -> Result<Self, ShmRingError> {
@@ -961,16 +954,7 @@ impl ShmRingReader {
     ) -> Result<(), ShmRingError> {
         let offset = self.layout.slot_instances_offset(slot_idx)?;
         let expected_len = self.checked_instance_byte_len(instance_count)?;
-        if dst.len() != expected_len {
-            return Err(ShmRingError::DestinationLengthMismatch {
-                expected: expected_len,
-                actual: dst.len(),
-            });
-        }
-        if !dst.is_empty() {
-            self.file.read_exact_at(dst, offset)?;
-        }
-        Ok(())
+        self.read_range_into(offset, expected_len, dst)
     }
 
     pub fn read_slot_atlas_rows(
@@ -997,6 +981,15 @@ impl ShmRingReader {
         let (offset, expected_len) = self
             .layout
             .slot_atlas_rows_range(slot_idx, y_start, y_end)?;
+        self.read_range_into(offset, expected_len, dst)
+    }
+
+    fn read_range_into(
+        &self,
+        offset: u64,
+        expected_len: usize,
+        dst: &mut [u8],
+    ) -> Result<(), ShmRingError> {
         if dst.len() != expected_len {
             return Err(ShmRingError::DestinationLengthMismatch {
                 expected: expected_len,

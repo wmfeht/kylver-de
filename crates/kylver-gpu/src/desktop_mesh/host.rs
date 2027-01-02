@@ -3,10 +3,11 @@
 use kylver_protocol::desktop_widgets::{
     DesktopDrawRangeRecord, DesktopWidgetRecord, DrawRangeKind, WIDGET_FLAG_VISIBLE, WireRect,
 };
+use rune::render::{OFFSCREEN_FORMAT, Renderer};
 
 use super::isolation::{
-    GroupCompositePipeline, GroupDrawContext, GroupDrawParams, IsolatedGroupTargetPool,
-    compute_group_scissor,
+    GroupCompositePipeline, GroupDrawContext, GroupDrawParams, GroupScissorRect,
+    IsolatedGroupTargetPool, compute_group_scissor,
 };
 use super::pipeline::DesktopMeshPipeline;
 use super::retained::{RetainedDesktopPlane, RetainedMeshEntry};
@@ -35,17 +36,24 @@ pub struct DesktopPanelDrawTarget<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub target_view: &'a wgpu::TextureView,
     pub viewport: (u32, u32),
+    pub renderer: Option<&'a Renderer>,
+    pub instance_count: u32,
+    pub clear_root: bool,
 }
 
+#[derive(Clone, Copy)]
 struct GroupFrame {
     slot: usize,
     dst_rect: WireRect,
+    offset: (f32, f32),
+    scissor: Option<GroupScissorRect>,
     opacity: f32,
 }
 
 struct RangeDrawCtx<'a> {
     widget_opacity: f32,
     rec: &'a DesktopDrawRangeRecord,
+    remaining_in_widget: &'a [DesktopDrawRangeRecord],
     meshes: &'a [RetainedMeshEntry],
 }
 
@@ -53,6 +61,7 @@ struct MeshDrawCtx<'a> {
     view: &'a wgpu::TextureView,
     viewport: (u32, u32),
     offset: (f32, f32),
+    scissor: Option<GroupScissorRect>,
     opacity: f32,
     entry: &'a RetainedMeshEntry,
 }
@@ -89,52 +98,27 @@ impl DesktopMeshHost {
         mut target: DesktopPanelDrawTarget<'_>,
         plane: &RetainedDesktopPlane,
     ) {
-        if !can_render_panel(&target, plane) {
+        if target.viewport.0 == 0 || target.viewport.1 == 0 {
             return;
         }
+        if target.clear_root {
+            clear_texture_view(target.encoder, target.target_view, "kylver-desktop-clear");
+        }
         if plane.draw_ranges().is_empty() {
-            self.draw_visible_meshes_flat(&mut target, plane);
+            self.draw_flat_meshes_then_rune(&mut target, plane);
             return;
         }
         let mut stack: Vec<GroupFrame> = Vec::new();
         for widget in plane.widgets() {
-            let range_slice = widget_draw_slice(widget, plane);
-            self.draw_widget_ranges(
-                &mut target,
-                (widget, range_slice, plane.meshes()),
-                &mut stack,
-            );
+            let slice = widget_draw_slice(widget, plane);
+            self.draw_widget_ranges(&mut target, (widget, slice, plane.meshes()), &mut stack);
         }
         while let Some(frame) = stack.pop() {
             self.composite_group_to_parent(&mut target, &stack, frame);
         }
     }
 
-    fn draw_widget_ranges(
-        &mut self,
-        target: &mut DesktopPanelDrawTarget<'_>,
-        args: (
-            &DesktopWidgetRecord,
-            &[DesktopDrawRangeRecord],
-            &[RetainedMeshEntry],
-        ),
-        stack: &mut Vec<GroupFrame>,
-    ) {
-        let (widget, slice, meshes) = args;
-        if (widget.flags & WIDGET_FLAG_VISIBLE) == 0 {
-            return;
-        }
-        for rec in slice {
-            let ctx = RangeDrawCtx {
-                widget_opacity: widget.opacity,
-                rec,
-                meshes,
-            };
-            self.dispatch_draw_range(target, ctx, stack);
-        }
-    }
-
-    fn draw_visible_meshes_flat(
+    fn draw_flat_meshes_then_rune(
         &mut self,
         target: &mut DesktopPanelDrawTarget<'_>,
         plane: &RetainedDesktopPlane,
@@ -152,6 +136,7 @@ impl DesktopMeshHost {
                     view: target.target_view,
                     viewport: target.viewport,
                     offset: (0.0, 0.0),
+                    scissor: None,
                     opacity: entry.record.opacity * widget.opacity,
                     entry,
                 };
@@ -162,6 +147,32 @@ impl DesktopMeshHost {
                     draw_ctx,
                 );
             }
+        }
+        draw_rune_slice(target, target.target_view, None, 0..target.instance_count);
+    }
+
+    fn draw_widget_ranges(
+        &mut self,
+        target: &mut DesktopPanelDrawTarget<'_>,
+        args: (
+            &DesktopWidgetRecord,
+            &[DesktopDrawRangeRecord],
+            &[RetainedMeshEntry],
+        ),
+        stack: &mut Vec<GroupFrame>,
+    ) {
+        let (widget, slice, meshes) = args;
+        if (widget.flags & WIDGET_FLAG_VISIBLE) == 0 {
+            return;
+        }
+        for (idx, rec) in slice.iter().enumerate() {
+            let ctx = RangeDrawCtx {
+                widget_opacity: widget.opacity,
+                rec,
+                remaining_in_widget: &slice[idx + 1..],
+                meshes,
+            };
+            self.dispatch_draw_range(target, ctx, stack);
         }
     }
 
@@ -179,7 +190,7 @@ impl DesktopMeshHost {
                 }
             }
             DrawRangeKind::Mesh => self.draw_mesh_range(target, &ctx, stack),
-            DrawRangeKind::RuneRange => {}
+            DrawRangeKind::RuneRange => self.draw_rune_range(target, &ctx, stack),
         }
     }
 
@@ -192,16 +203,26 @@ impl DesktopMeshHost {
         let Some(scissor) = compute_group_scissor(ctx.rec.clip_rect, target.viewport) else {
             return;
         };
+        let contains_rune = group_contains_rune_range(ctx.remaining_in_widget);
+        let geom = resolve_group_geometry(scissor, target.viewport, contains_rune);
         let Some(slot) =
             self.group_pool
-                .acquire_slot(target.ctx.device(), scissor.width, scissor.height)
+                .acquire_slot(target.ctx.device(), geom.alloc_size.0, geom.alloc_size.1)
         else {
             return;
         };
-        clear_group_slot(target.encoder, &self.group_pool, slot);
+        if let Some(group_target) = self.group_pool.get(slot) {
+            clear_texture_view(
+                target.encoder,
+                &group_target.view,
+                "kylver-desktop-group-clear",
+            );
+        }
         stack.push(GroupFrame {
             slot,
-            dst_rect: ctx.rec.clip_rect,
+            dst_rect: geom.dst_rect,
+            offset: geom.offset,
+            scissor: geom.scissor,
             opacity: ctx.rec.opacity * ctx.widget_opacity,
         });
     }
@@ -222,7 +243,8 @@ impl DesktopMeshHost {
             let draw_ctx = MeshDrawCtx {
                 view: &group_target.view,
                 viewport: (group_target.width, group_target.height),
-                offset: (top.dst_rect.x, top.dst_rect.y),
+                offset: top.offset,
+                scissor: top.scissor,
                 opacity,
                 entry,
             };
@@ -237,6 +259,7 @@ impl DesktopMeshHost {
                 view: target.target_view,
                 viewport: target.viewport,
                 offset: (0.0, 0.0),
+                scissor: None,
                 opacity,
                 entry,
             };
@@ -246,6 +269,24 @@ impl DesktopMeshHost {
                 target.encoder,
                 draw_ctx,
             );
+        }
+    }
+
+    fn draw_rune_range(
+        &self,
+        target: &mut DesktopPanelDrawTarget<'_>,
+        ctx: &RangeDrawCtx<'_>,
+        stack: &[GroupFrame],
+    ) {
+        let Some(range) = clamp_rune_range(ctx.rec, target.instance_count) else {
+            return;
+        };
+        if let Some(top) = stack.last()
+            && let Some(group_target) = self.group_pool.get(top.slot)
+        {
+            draw_rune_slice(target, &group_target.view, top.scissor, range);
+        } else {
+            draw_rune_slice(target, target.target_view, None, range);
         }
     }
 
@@ -286,8 +327,109 @@ impl DesktopMeshHost {
     }
 }
 
-fn can_render_panel(target: &DesktopPanelDrawTarget<'_>, plane: &RetainedDesktopPlane) -> bool {
-    !plane.meshes().is_empty() && target.viewport.0 > 0 && target.viewport.1 > 0
+#[derive(Clone, Copy)]
+struct GroupGeometry {
+    alloc_size: (u32, u32),
+    dst_rect: WireRect,
+    offset: (f32, f32),
+    scissor: Option<GroupScissorRect>,
+}
+
+#[cfg(test)]
+#[must_use]
+pub(super) fn resolve_clamped_group_geometry(
+    clip_rect: WireRect,
+    viewport: (u32, u32),
+    contains_rune: bool,
+) -> Option<(WireRect, (f32, f32), Option<GroupScissorRect>)> {
+    let scissor = compute_group_scissor(clip_rect, viewport)?;
+    let geom = resolve_group_geometry(scissor, viewport, contains_rune);
+    Some((geom.dst_rect, geom.offset, geom.scissor))
+}
+
+fn resolve_group_geometry(
+    scissor: GroupScissorRect,
+    viewport: (u32, u32),
+    contains_rune: bool,
+) -> GroupGeometry {
+    if contains_rune {
+        return GroupGeometry {
+            alloc_size: viewport,
+            dst_rect: WireRect::new(0.0, 0.0, viewport.0 as f32, viewport.1 as f32),
+            offset: (0.0, 0.0),
+            scissor: Some(scissor),
+        };
+    }
+    let clamped = WireRect::new(
+        scissor.x as f32,
+        scissor.y as f32,
+        scissor.width as f32,
+        scissor.height as f32,
+    );
+    GroupGeometry {
+        alloc_size: (scissor.width, scissor.height),
+        dst_rect: clamped,
+        offset: (clamped.x, clamped.y),
+        scissor: None,
+    }
+}
+
+fn group_contains_rune_range(remaining: &[DesktopDrawRangeRecord]) -> bool {
+    let mut depth = 1_usize;
+    for rec in remaining {
+        match rec.kind {
+            DrawRangeKind::GroupPush => depth += 1,
+            DrawRangeKind::GroupPop => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            DrawRangeKind::RuneRange => return true,
+            DrawRangeKind::Mesh => {}
+        }
+    }
+    false
+}
+
+fn clamp_rune_range(
+    rec: &DesktopDrawRangeRecord,
+    instance_count: u32,
+) -> Option<std::ops::Range<u32>> {
+    let start = rec.start_index.min(instance_count);
+    let end = start.saturating_add(rec.count).min(instance_count);
+    (start < end).then_some(start..end)
+}
+
+fn draw_rune_slice(
+    target: &mut DesktopPanelDrawTarget<'_>,
+    view: &wgpu::TextureView,
+    scissor: Option<GroupScissorRect>,
+    range: std::ops::Range<u32>,
+) {
+    let Some(renderer) = target.renderer else {
+        return;
+    };
+    if range.is_empty() {
+        return;
+    }
+    let mut pass = begin_color_pass(
+        target.encoder,
+        view,
+        "kylver-desktop-rune-range",
+        wgpu::LoadOp::Load,
+    );
+    apply_optional_scissor(&mut pass, scissor);
+    renderer.draw_range(&mut pass, OFFSCREEN_FORMAT, range);
+}
+
+fn widget_draw_slice<'a>(
+    widget: &DesktopWidgetRecord,
+    plane: &'a RetainedDesktopPlane,
+) -> &'a [DesktopDrawRangeRecord] {
+    let start = widget.draw_range_start as usize;
+    let end = start.saturating_add(widget.draw_range_len as usize);
+    plane.draw_ranges().get(start..end).unwrap_or(&[])
 }
 
 fn offset_wire_rect(rect: WireRect, offset: (f32, f32)) -> WireRect {
@@ -299,13 +441,10 @@ fn offset_wire_rect(rect: WireRect, offset: (f32, f32)) -> WireRect {
     )
 }
 
-fn widget_draw_slice<'a>(
-    widget: &DesktopWidgetRecord,
-    plane: &'a RetainedDesktopPlane,
-) -> &'a [DesktopDrawRangeRecord] {
-    let start = widget.draw_range_start as usize;
-    let end = start.saturating_add(widget.draw_range_len as usize);
-    plane.draw_ranges().get(start..end).unwrap_or(&[])
+fn apply_optional_scissor(pass: &mut wgpu::RenderPass<'_>, scissor: Option<GroupScissorRect>) {
+    if let Some(s) = scissor {
+        pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+    }
 }
 
 fn encode_mesh_entry(
@@ -328,7 +467,17 @@ fn encode_mesh_entry(
         &draw.entry.grid,
     );
     let slots = pipeline.upload_cells(ctx, &cells);
-    draw_cells_into_view(pipeline, encoder, draw.view, slots);
+    if slots.is_empty() {
+        return;
+    }
+    let mut pass = begin_color_pass(
+        encoder,
+        draw.view,
+        "kylver-desktop-mesh-pass",
+        wgpu::LoadOp::Load,
+    );
+    apply_optional_scissor(&mut pass, draw.scissor);
+    pipeline.draw_range(&mut pass, slots);
 }
 
 fn begin_color_pass<'a>(
@@ -355,35 +504,15 @@ fn begin_color_pass<'a>(
     })
 }
 
-fn clear_group_slot(
-    encoder: &mut wgpu::CommandEncoder,
-    pool: &IsolatedGroupTargetPool,
-    slot: usize,
-) {
-    if let Some(target) = pool.get(slot) {
-        let _pass = begin_color_pass(
-            encoder,
-            &target.view,
-            "kylver-desktop-group-clear",
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-        );
-    }
-}
-
-fn draw_cells_into_view(
-    pipeline: &DesktopMeshPipeline,
+fn clear_texture_view(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    slots: std::ops::Range<usize>,
+    label: &'static str,
 ) {
-    if slots.is_empty() {
-        return;
-    }
-    let mut pass = begin_color_pass(
+    let _pass = begin_color_pass(
         encoder,
         view,
-        "kylver-desktop-mesh-pass",
-        wgpu::LoadOp::Load,
+        label,
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
     );
-    pipeline.draw_range(&mut pass, slots);
 }

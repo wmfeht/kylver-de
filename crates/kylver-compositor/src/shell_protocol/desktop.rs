@@ -70,6 +70,8 @@ pub struct DesktopPanelState {
     pub last_emitted_completed_mask: u64,
     pub last_damage_rects: Vec<WireRect>,
     pub atlas_resync_pending: bool,
+    pub needs_render: bool,
+    pub clear_backing_pending: bool,
     pub suppressed_by_lock: bool,
 }
 
@@ -105,6 +107,8 @@ impl DesktopPanelState {
         self.last_presented_scene_seq = None;
         self.last_emitted_completed_mask = 0;
         self.last_visibility_key = None;
+        self.needs_render = false;
+        self.clear_backing_pending = true;
         self.suppressed_by_lock = true;
     }
 
@@ -122,6 +126,7 @@ impl DesktopPanelState {
 
     fn rebuild_after_gpu_reset(&mut self, panel_id: PanelId) {
         self.atlas_resync_pending = true;
+        self.needs_render = true;
         if let Some(ref mut plane) = self.retained
             && let Err((_, reason)) = plane.notify_gpu_reset()
         {
@@ -365,7 +370,7 @@ pub(super) fn commit_scene(
         }
     };
     desktop.last_damage_rects = rects;
-    desktop.atlas_resync_pending = false;
+    desktop.needs_render = true;
     desktop.suppressed_by_lock = locked;
     finalize_valid_swap(panel, resource, &meta, headless_ack);
     state.needs_redraw = true;
@@ -377,6 +382,7 @@ pub(super) fn set_frame_subscription(
     enabled: bool,
     max_hz: u32,
 ) {
+    let locked = state.core.is_locked();
     let Some(panel) = state.shell.panel_mut(panel_id) else {
         return;
     };
@@ -386,6 +392,9 @@ pub(super) fn set_frame_subscription(
     let desktop = panel.desktop.get_or_insert_with(DesktopPanelState::default);
     if !enabled {
         desktop.frame_subscription = None;
+        return;
+    }
+    if locked || desktop.suppressed_by_lock {
         return;
     }
     let effective_hz = max_hz.clamp(1, DEFAULT_DESKTOP_FRAME_SAMPLE_CAP_HZ);
@@ -410,6 +419,7 @@ fn record_sample_damage(
     if outcome.damage_rects.is_empty() {
         return;
     }
+    desktop.needs_render = true;
     desktop.last_damage_rects = outcome.damage_rects.clone();
     for r in &outcome.damage_rects {
         summary
@@ -560,10 +570,13 @@ impl ShellProtocolState {
 
     pub fn clear_sensitive_desktop_buffers_for_lock(&mut self) {
         for panel in self.panels.values_mut() {
-            if panel.role == PanelRole::Desktop
-                && let Some(ref mut desktop) = panel.desktop
-            {
-                desktop.clear_for_lock();
+            if panel.role == PanelRole::Desktop {
+                panel.pending_commit = None;
+                panel.superseded_atlas_commits.clear();
+                panel.wants_next_frame = false;
+                if let Some(ref mut desktop) = panel.desktop {
+                    desktop.clear_for_lock();
+                }
             }
         }
     }

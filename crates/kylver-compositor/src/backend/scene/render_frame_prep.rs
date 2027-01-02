@@ -85,11 +85,7 @@ pub(super) struct PreparedFrameScene {
     pub(super) active_fades: HashMap<WindowId, ActiveCrossfadeDraw>,
 }
 
-fn update_desktop_planes_for_output(
-    state: &mut KylverState,
-    viewport: &OutputSceneViewport,
-    options: StageBRenderOptions,
-) {
+fn update_desktop_planes_for_output(state: &mut KylverState, viewport: &OutputSceneViewport) {
     let out_name = viewport
         .core_output_snap
         .as_ref()
@@ -106,7 +102,7 @@ fn update_desktop_planes_for_output(
     let has_fullscreen = state
         .core
         .has_fullscreen_on_output(viewport.scene_output_id);
-    let suppressed = has_fullscreen || options.exclude_capture_ui || state.core.is_locked();
+    let suppressed = has_fullscreen || state.core.is_locked();
     let now_ms = state.start_time.elapsed().as_millis() as u64;
     let reports = collect_desktop_visibility_reports(state, out_name, suppressed);
     for report in reports {
@@ -603,6 +599,29 @@ impl StageBSceneHost {
         peak
     }
 
+    fn sync_viewport_and_panels(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        args: (&mut wgpu::CommandEncoder, OutputRenderTargetSpec, bool),
+    ) -> Result<(OutputSceneViewport, usize), GpuError> {
+        let (encoder, spec, is_offscreen) = args;
+        let max_tex_dim = panel_host
+            .context()
+            .device()
+            .limits()
+            .max_texture_dimension_2d
+            .max(1);
+        let viewport = OutputSceneViewport::resolve(state, spec, max_tex_dim);
+        if !is_offscreen {
+            update_desktop_planes_for_output(state, &viewport);
+        }
+        let desktop_output = (!is_offscreen).then_some(viewport.scene_output_id);
+        let dirty =
+            self.sync_and_encode_shell_panels(state, panel_host, (encoder, desktop_output))?;
+        Ok((viewport, dirty))
+    }
+
     pub(super) fn prepare_frame_scene(
         &mut self,
         state: &mut KylverState,
@@ -624,17 +643,9 @@ impl StageBSceneHost {
         );
         self.begin_frame_scene_prep(state, &hdr_ctx, spec.target_encoding);
 
-        let max_tex_dim = panel_host
-            .context()
-            .device()
-            .limits()
-            .max_texture_dimension_2d
-            .max(1);
-        let viewport = OutputSceneViewport::resolve(state, spec, max_tex_dim);
-        update_desktop_planes_for_output(state, &viewport, options);
-
-        let dirty_panels_encoded =
-            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
+        let is_offscreen = is_offscreen_capture || options.exclude_capture_ui;
+        let (viewport, dirty_panels_encoded) =
+            self.sync_viewport_and_panels(state, panel_host, (&mut encoder, spec, is_offscreen))?;
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let ctx = panel_host_ref.context();
 

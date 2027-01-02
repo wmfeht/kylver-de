@@ -10,6 +10,8 @@ mod shader;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use host::resolve_clamped_group_geometry;
 pub use host::{DesktopMeshHost, DesktopPanelDrawTarget};
 
 pub use isolation::{

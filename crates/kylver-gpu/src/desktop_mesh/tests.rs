@@ -296,6 +296,27 @@ fn isolated_target_pool_enforces_budget_and_prevents_aliasing() {
         compute_group_scissor(WireRect::new(-10.0, 5.2, 50.3, 40.4), (100, 100)),
         expected
     );
+    let clamped_mesh =
+        resolve_clamped_group_geometry(WireRect::new(-10.0, 5.2, 50.3, 40.4), (100, 100), false)
+            .expect("clamped mesh group");
+    assert_eq!(clamped_mesh.0, WireRect::new(0.0, 5.0, 41.0, 41.0));
+    assert_eq!(clamped_mesh.1, (0.0, 5.0));
+    assert!(clamped_mesh.2.is_none());
+
+    let clamped_rune =
+        resolve_clamped_group_geometry(WireRect::new(80.0, 10.0, 40.0, 30.0), (100, 100), true)
+            .expect("clamped rune group");
+    assert_eq!(clamped_rune.0, WireRect::new(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(clamped_rune.1, (0.0, 0.0));
+    assert_eq!(
+        clamped_rune.2,
+        Some(GroupScissorRect {
+            x: 80,
+            y: 10,
+            width: 20,
+            height: 30,
+        })
+    );
 
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;

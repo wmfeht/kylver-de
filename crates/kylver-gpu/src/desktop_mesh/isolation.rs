@@ -378,8 +378,6 @@ impl GroupCompositePipeline {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, ctx: GroupDrawContext<'_>) {
-        let uv_x = (ctx.params.dst_rect.width / ctx.src.width.max(1) as f32).clamp(0.0, 1.0);
-        let uv_y = (ctx.params.dst_rect.height / ctx.src.height.max(1) as f32).clamp(0.0, 1.0);
         let uniform = GroupCompositeUniform {
             viewport: [
                 ctx.params.viewport.0 as f32,
@@ -393,7 +391,7 @@ impl GroupCompositePipeline {
                 ctx.params.dst_rect.width,
                 ctx.params.dst_rect.height,
             ],
-            uv_scale: [uv_x, uv_y, ctx.params.opacity.clamp(0.0, 1.0), 0.0],
+            uv_scale: [1.0, 1.0, ctx.params.opacity.clamp(0.0, 1.0), 0.0],
         };
         let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kylver-desktop-group-composite-uniform"),

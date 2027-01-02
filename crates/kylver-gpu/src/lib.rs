@@ -147,8 +147,8 @@ pub use format_table::{
 pub use gradient_ring::GradientRingDraw;
 pub use image_atlas_mirror::MirrorImageAtlas;
 pub use panel_host::{
-    DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
-    PanelTargetMode,
+    DEFAULT_MAX_IDLE_RENDERERS, DesktopPanelEncodeReq, MemfdPanelHost, MemfdPanelSurface,
+    PanelHostMemoryStats, PanelId, PanelTargetMode,
 };
 pub use plasma_border::{BorderFxKind, PlasmaBorderDraw};
 pub use scanout_target::{

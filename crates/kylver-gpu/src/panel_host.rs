@@ -61,6 +61,12 @@ pub enum PanelTargetMode {
     InternalTexture,
 }
 
+pub struct DesktopPanelEncodeReq<'a> {
+    pub panel_id: PanelId,
+    pub commit: Option<&'a FrameCommitMeta>,
+    pub plane: &'a crate::desktop_mesh::RetainedDesktopPlane,
+}
+
 pub struct MemfdPanelSurface {
     id: PanelId,
     key: String,
@@ -384,6 +390,57 @@ impl MemfdPanelHost {
     pub fn panel_render_view(&self, id: PanelId) -> Option<(&wgpu::TextureView, (u32, u32))> {
         let panel = self.panels.get(&id)?;
         Some((panel.target.render_view(), (panel.width, panel.height)))
+    }
+
+    pub fn clear_panel_backing(&mut self, id: PanelId, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let Some(panel) = self.panels.get_mut(&id) else {
+            return false;
+        };
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kylver-panel-clear-backing"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: panel.target.render_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        panel.reset_damage_tracking();
+        panel.last_frame_seq = None;
+        panel.pending_commit = None;
+        panel.needs_rerender = true;
+        true
+    }
+
+    pub fn encode_desktop_panel(
+        &mut self,
+        req: DesktopPanelEncodeReq<'_>,
+        mesh_host: &mut crate::desktop_mesh::DesktopMeshHost,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<bool, GpuError> {
+        if self.ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let panel = self
+            .panels
+            .get_mut(&req.panel_id)
+            .ok_or(GpuError::PanelNotFound(req.panel_id))?;
+        let mut frame = PanelFrame {
+            ctx: &self.ctx,
+            idle_renderers: &mut self.idle_renderers,
+            frame_counter: self.frame_counter,
+        };
+        if let Some(guard) = frame.encode_desktop_interleaved(panel, req, (mesh_host, encoder))? {
+            self.pending_submit_guards.push(guard);
+        }
+        Ok(true)
     }
 
     pub fn resize(&mut self, id: PanelId, width: u32, height: u32) -> Result<(), GpuError> {
