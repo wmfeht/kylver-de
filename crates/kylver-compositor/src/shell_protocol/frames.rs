@@ -84,6 +84,9 @@ pub(super) fn attach(
 
     ack_superseded_and_pending(panel, resource);
     panel.freshness.discard_pending();
+    if let Some(ref mut desktop) = panel.desktop {
+        desktop.atlas_resync_pending = true;
+    }
     state.needs_redraw = true;
     debug!(
         panel = %panel_id,

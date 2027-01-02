@@ -28,6 +28,8 @@ pub(super) struct PanelDrawSpec {
     pub(super) layer: PanelLayer,
     pub(super) rect: Rect,
     pub(super) blur_regions: Vec<BackdropBlurRegion>,
+    pub(super) desktop_sample_rev: u64,
+    pub(super) desktop_damage_rects: Vec<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -510,6 +512,14 @@ fn is_capture_ui_panel(panel: &ShellPanelRecord) -> bool {
     )
 }
 
+fn is_private_desktop_panel(panel: &ShellPanelRecord) -> bool {
+    panel.role == PanelRole::Desktop
+        && panel
+            .desktop
+            .as_ref()
+            .is_some_and(crate::shell_protocol::DesktopPanelState::has_private_widgets)
+}
+
 fn should_skip_panel(
     panel: &ShellPanelRecord,
     state: &KylverState,
@@ -520,11 +530,14 @@ fn should_skip_panel(
     {
         return true;
     }
-    let hidden_by_fullscreen =
-        filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
-    panel.freshness.is_awaiting()
-        || hidden_by_fullscreen
-        || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
+    let hidden_by_fullscreen = filter.has_fullscreen
+        && (panel.role == PanelRole::Desktop
+            || matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top));
+    let hidden_in_capture = filter.exclude_capture_ui
+        && (is_private_desktop_panel(panel)
+            || panel.protection.blocked()
+            || is_capture_ui_panel(panel));
+    panel.freshness.is_awaiting() || hidden_by_fullscreen || hidden_in_capture
 }
 
 pub(super) fn collect_visible_panel_draws_for_output(
@@ -702,36 +715,48 @@ fn resolve_input_region_blur_rects(
         .collect()
 }
 
+fn resolve_custom_blur_rect(
+    panel: &ShellPanelRecord,
+    logical_output_size: (u32, u32),
+    custom: (i32, i32, u32, u32, u32),
+) -> Vec<BlurRectSpec> {
+    let (cx, cy, cw, ch, cr) = custom;
+    if cw == 0 || ch == 0 {
+        return Vec::new();
+    }
+    let local = (
+        cx,
+        cy,
+        i32::try_from(cw).unwrap_or(i32::MAX),
+        i32::try_from(ch).unwrap_or(i32::MAX),
+    );
+    clamp_panel_local_rect(panel, local)
+        .filter(|&rect| {
+            panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
+        })
+        .map(|rect| BlurRectSpec {
+            rect,
+            corner_radius_override: Some(cr as f32),
+        })
+        .into_iter()
+        .collect()
+}
+
 fn resolve_panel_blur_rects(
     panel: &ShellPanelRecord,
     logical_output_size: (u32, u32),
     custom_override: Option<(i32, i32, u32, u32, u32)>,
 ) -> Vec<BlurRectSpec> {
+    if panel.role == PanelRole::Desktop {
+        return Vec::new();
+    }
     let custom = custom_override.or_else(|| {
         panel
             .custom_blur_rect
             .map(|c| (c.x, c.y, c.width, c.height, c.corner_radius_px))
     });
-    if let Some((cx, cy, cw, ch, cr)) = custom {
-        if cw == 0 || ch == 0 {
-            return Vec::new();
-        }
-        let local = (
-            cx,
-            cy,
-            i32::try_from(cw).unwrap_or(i32::MAX),
-            i32::try_from(ch).unwrap_or(i32::MAX),
-        );
-        return clamp_panel_local_rect(panel, local)
-            .filter(|&rect| {
-                panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
-            })
-            .map(|rect| BlurRectSpec {
-                rect,
-                corner_radius_override: Some(cr as f32),
-            })
-            .into_iter()
-            .collect();
+    if let Some(custom) = custom {
+        return resolve_custom_blur_rect(panel, logical_output_size, custom);
     }
 
     match extract_committed_input_region(panel) {
@@ -767,7 +792,7 @@ fn panel_wants_shadow(
     is_full_width_bar: bool,
 ) -> bool {
     // The dock paints the selected window style's shadows into its own frame.
-    if panel.panel_key.starts_with("dock:") {
+    if panel.panel_key.starts_with("dock:") || panel.role == PanelRole::Desktop {
         return false;
     }
     let floating_layer = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay);
@@ -883,11 +908,17 @@ fn build_panel_draw_spec_inner(
         .map(|spec| build_single_blur_region(panel, spec, ctx))
         .collect();
 
+    let (desktop_sample_rev, desktop_damage_rects) = panel
+        .desktop
+        .as_ref()
+        .map_or((0, Vec::new()), |d| (d.sample_revision(), d.damage_rects()));
     PanelDrawSpec {
         panel_id: panel.id,
         layer: panel.paint_layer(),
         rect,
         blur_regions,
+        desktop_sample_rev,
+        desktop_damage_rects,
     }
 }
 

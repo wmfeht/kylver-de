@@ -100,6 +100,7 @@ pub(super) fn emit_panel_layer_items(
         panel_host: ctx.panel_host,
         deco_external_gens: ctx.deco_external_gens,
         deco_content_revs: &ctx.host.deco_content_revs,
+        panel_specs: ctx.panel_specs,
     };
     for panel in ctx.panel_specs.iter().filter(|p| p.layer == layer) {
         let insert_before_item = pending_items.len();

@@ -33,6 +33,7 @@ use crate::{
 
 mod broker;
 mod catalog;
+mod desktop;
 mod dpms;
 mod frames;
 mod hardware;

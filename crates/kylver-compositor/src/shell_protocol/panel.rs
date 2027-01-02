@@ -5,9 +5,9 @@ use std::time::Instant;
 use kylver_core::OutputId;
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    shm_ring::{FrameCommitMeta, PanelGlassSpec},
+    shm_ring::{DesktopCommitMeta, FrameCommitMeta, PanelGlassSpec},
     wayland::server::{
-        kylver_shell_manager_v1::{Edge, KeyboardInteractivity},
+        kylver_shell_manager_v1::{Edge, KeyboardInteractivity, PanelRole},
         kylver_shell_panel_v1::{self, KylverShellPanelV1},
     },
 };
@@ -93,8 +93,58 @@ pub(super) fn request(
                 corner_radius_px,
             },
         ),
+        CommitDesktopScene { .. } | SetDesktopFrameSubscription { .. } => {
+            handle_desktop_request(state, resource, request, panel_id);
+        }
         Destroy => {
             state.remove_shell_panel(panel_id);
+        }
+        _ => {}
+    }
+}
+
+fn handle_desktop_request(
+    state: &mut KylverState,
+    resource: &KylverShellPanelV1,
+    request: kylver_shell_panel_v1::Request,
+    panel_id: PanelId,
+) {
+    use kylver_shell_panel_v1::Request::*;
+    match request {
+        CommitDesktopScene {
+            slot_idx,
+            frame_seq,
+            scene_seq,
+            generation,
+            resource_epoch,
+            payload_offset,
+            payload_bytes,
+            instance_count,
+            atlas_dirty_y_start,
+            atlas_dirty_y_end,
+            atlas_width,
+            atlas_height,
+        } => super::desktop::commit_scene(
+            state,
+            panel_id,
+            resource,
+            DesktopCommitMeta {
+                slot_idx,
+                frame_seq,
+                scene_seq,
+                generation,
+                resource_epoch,
+                payload_offset,
+                payload_bytes,
+                instance_count,
+                atlas_dirty_y_start,
+                atlas_dirty_y_end,
+                atlas_width,
+                atlas_height,
+            },
+        ),
+        SetDesktopFrameSubscription { enabled, max_hz } => {
+            super::desktop::set_frame_subscription(state, panel_id, enabled != 0, max_hz);
         }
         _ => {}
     }
@@ -191,6 +241,11 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
 fn set_zone(state: &mut KylverState, id: PanelId, edge: WEnum<Edge>, size: i32) {
     let edge = edge.into_result().unwrap_or(Edge::None);
     if let Some(panel) = state.shell.panel_mut(id) {
+        if panel.role == PanelRole::Desktop {
+            panel.exclusive_edge = Edge::None;
+            panel.exclusive_size = 0;
+            return;
+        }
         panel.exclusive_edge = edge;
         panel.exclusive_size = size.max(0);
     }
@@ -198,19 +253,32 @@ fn set_zone(state: &mut KylverState, id: PanelId, edge: WEnum<Edge>, size: i32) 
     state.needs_redraw = true;
 }
 
+fn effective_keyboard_mode(
+    panel: &ShellPanelRecord,
+    mode: KeyboardInteractivity,
+) -> KeyboardInteractivity {
+    if panel.role == PanelRole::Desktop {
+        KeyboardInteractivity::None
+    } else {
+        mode
+    }
+}
+
 fn keyboard(state: &mut KylverState, id: PanelId, mode: WEnum<KeyboardInteractivity>) {
     let mode = mode.into_result().unwrap_or(KeyboardInteractivity::None);
     let Some(panel) = state.shell.panel_mut(id) else {
         return;
     };
+    let effective_mode = effective_keyboard_mode(panel, mode);
     let was_exclusive_visible =
         panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive;
-    let owner_changed = panel.visible && panel.keyboard_interactivity != mode;
-    panel.keyboard_interactivity = mode;
-    let became_exclusive_visible =
-        panel.visible && mode == KeyboardInteractivity::Exclusive && !was_exclusive_visible;
-    let hdr_lost_exclusive =
-        panel.panel_key == HDR_POPOVER_PANEL_KEY && mode != KeyboardInteractivity::Exclusive;
+    let owner_changed = panel.visible && panel.keyboard_interactivity != effective_mode;
+    panel.keyboard_interactivity = effective_mode;
+    let became_exclusive_visible = panel.visible
+        && effective_mode == KeyboardInteractivity::Exclusive
+        && !was_exclusive_visible;
+    let hdr_lost_exclusive = panel.panel_key == HDR_POPOVER_PANEL_KEY
+        && effective_mode != KeyboardInteractivity::Exclusive;
     if owner_changed {
         state.bump_structure();
     }

@@ -42,6 +42,7 @@ pub(super) struct BackdropFingerprintCaches<'a> {
     pub(super) panel_host: &'a MemfdPanelHost,
     pub(super) deco_external_gens: &'a [(u64, u64)],
     pub(super) deco_content_revs: &'a HashMap<u64, u64>,
+    pub(super) panel_specs: &'a [super::panels::PanelDrawSpec],
 }
 
 pub(super) struct BackdropFingerprintTarget<'a> {
@@ -386,6 +387,11 @@ fn mix_texture_key(
                 h.mix_u32(panel.last_frame_seq().unwrap_or(u32::MAX));
                 h.mix_u32(panel.width());
                 h.mix_u32(panel.height());
+            }
+            if let Some(spec) = caches.panel_specs.iter().find(|p| p.panel_id == panel_id)
+                && spec.desktop_sample_rev != 0
+            {
+                h.mix_u64(spec.desktop_sample_rev);
             }
         }
         SceneTextureKey::ExternalView(ext_id) => {

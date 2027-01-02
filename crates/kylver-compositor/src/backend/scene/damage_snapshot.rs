@@ -135,6 +135,9 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
     if let Some(surf) = panel_host.panel(panel.panel_id) {
         fnv1a_mix_u64(&mut state_hash, surf.target_generation());
     }
+    if panel.desktop_sample_rev != 0 {
+        fnv1a_mix_u64(&mut state_hash, panel.desktop_sample_rev);
+    }
     state_hash
 }
 
@@ -236,19 +239,29 @@ fn push_panel_layer_elements(
         let surface_commit = surf
             .and_then(MemfdPanelSurface::last_frame_seq)
             .map(u64::from);
-        let committed_damage = input
-            .tracker
-            .prev_surface_commit(key)
-            .zip(surface_commit)
-            .filter(|(prev, cur)| prev != cur)
-            .and_then(|(prev, _)| u32::try_from(prev).ok())
-            .and_then(|prev_seq| project_panel_damage(panel, surf?, prev_seq, proj))
-            .map(|rects| {
-                rects
-                    .into_iter()
-                    .filter_map(|r| clamp_panel_rect(r, visual_bounds))
-                    .collect()
-            });
+        let committed_damage = if !panel.desktop_damage_rects.is_empty() {
+            let rects: Vec<PhysicalRect> = panel
+                .desktop_damage_rects
+                .iter()
+                .filter_map(|&r| proj.project_rect(r))
+                .filter_map(|r| clamp_panel_rect(r, visual_bounds))
+                .collect();
+            (!rects.is_empty()).then_some(rects)
+        } else {
+            input
+                .tracker
+                .prev_surface_commit(key)
+                .zip(surface_commit)
+                .filter(|(prev, cur)| prev != cur)
+                .and_then(|(prev, _)| u32::try_from(prev).ok())
+                .and_then(|prev_seq| project_panel_damage(panel, surf?, prev_seq, proj))
+                .map(|rects| {
+                    rects
+                        .into_iter()
+                        .filter_map(|r| clamp_panel_rect(r, visual_bounds))
+                        .collect()
+                })
+        };
         out.push(TrackedDamageElement {
             key,
             visual_bounds,
@@ -1396,6 +1409,8 @@ mod tests {
             layer: PanelLayer::Bar,
             rect: br.rect,
             blur_regions: vec![br],
+            desktop_sample_rev: 0,
+            desktop_damage_rects: Vec::new(),
         };
         let br_flipped = BackdropBlurRegion {
             shadow_offset: [0.0, -4.0],
@@ -1406,6 +1421,8 @@ mod tests {
             layer: PanelLayer::Bar,
             rect: br.rect,
             blur_regions: vec![br_flipped],
+            desktop_sample_rev: 0,
+            desktop_damage_rects: Vec::new(),
         };
         let ctx = kylver_gpu::VulkanHostContext::new().expect("ctx");
         let panel_host = MemfdPanelHost::new_internal_texture(ctx);
@@ -1453,6 +1470,8 @@ mod layer_shell_tests {
             layer,
             rect: Rect::new(0.0, 0.0, 200.0, 32.0),
             blur_regions: Vec::new(),
+            desktop_sample_rev: 0,
+            desktop_damage_rects: Vec::new(),
         }
     }
 

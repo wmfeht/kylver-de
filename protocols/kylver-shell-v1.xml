@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="21">
+  <interface name="kylver_shell_manager_v1" version="22">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -33,6 +33,7 @@
       <entry name="modal" value="3" summary="centered modal dialog or picker"/>
       <entry name="hud" value="4" summary="non-interactive on-screen display or HUD"/>
       <entry name="notification" value="5" summary="notification toast overlay"/>
+      <entry name="desktop" value="6" since="22" summary="desktop widget plane on bottom layer"/>
     </enum>
 
     <enum name="panel_layer">
@@ -651,9 +652,21 @@
       <arg name="desktop_id" type="string" summary="Desktop entry ID from AppCatalogEntry"/>
       <arg name="target_workspace" type="uint" summary="1-based workspace where the newly mapped window should open"/>
     </event>
+
+    <event name="desktop_capabilities" since="22">
+      <description summary="advertise compositor desktop widget plane capabilities and limits">
+        Emitted on bind to v22+ clients so the shell negotiates supported desktop
+        widget features and bounds before creating a desktop panel.
+      </description>
+      <arg name="feature_bits" type="uint" summary="bitmask of supported desktop widget features"/>
+      <arg name="max_widgets" type="uint" summary="maximum desktop widgets per output"/>
+      <arg name="max_meshes" type="uint" summary="maximum mesh gradients per desktop plane"/>
+      <arg name="max_tracks" type="uint" summary="maximum active animation tracks per desktop plane"/>
+      <arg name="max_payload_bytes" type="uint" summary="maximum desktop scene payload size in bytes"/>
+    </event>
   </interface>
 
-  <interface name="kylver_shell_panel_v1" version="8">
+  <interface name="kylver_shell_panel_v1" version="9">
     <description summary="out-of-process Rune shell panel surface">
       Represents a single shell surface backed by a double-buffered `memfd` ring
       carrying Rune draw instances and incremental R8 glyph atlas rows.
@@ -750,6 +763,35 @@
       <arg name="protected" type="uint" summary="nonzero for sensitive content"/>
     </request>
 
+    <request name="commit_desktop_scene" since="9">
+      <description summary="commit a retained desktop widget scene revision from a v3 ring">
+        Publishes a validated desktop scene payload located in the ring slot's
+        desktop payload region alongside Rune instances and incremental R8 glyph
+        atlas rows.
+      </description>
+      <arg name="slot_idx" type="uint" summary="ring slot index populated for this frame"/>
+      <arg name="frame_seq" type="uint" summary="monotonic frame sequence number"/>
+      <arg name="scene_seq" type="uint" summary="desktop scene revision sequence (low 32 bits)"/>
+      <arg name="generation" type="uint" summary="desktop plane generation (low 32 bits)"/>
+      <arg name="resource_epoch" type="uint" summary="resource/atlas epoch (low 32 bits)"/>
+      <arg name="payload_offset" type="uint" summary="byte offset inside the slot desktop region"/>
+      <arg name="payload_bytes" type="uint" summary="exact byte length of the encoded desktop payload"/>
+      <arg name="instance_count" type="uint" summary="number of 128-byte Rune instances in the slot"/>
+      <arg name="atlas_dirty_y_start" type="uint" summary="first dirty R8 glyph atlas row (inclusive)"/>
+      <arg name="atlas_dirty_y_end" type="uint" summary="last dirty R8 glyph atlas row (exclusive)"/>
+      <arg name="atlas_width" type="uint" summary="glyph atlas width in texels"/>
+      <arg name="atlas_height" type="uint" summary="glyph atlas height in texels"/>
+    </request>
+
+    <request name="set_desktop_frame_subscription" since="9">
+      <description summary="enable or disable capped monotonic frame sample events">
+        Controls whether the compositor sends `desktop_frame_sample` events for
+        this desktop panel and sets the requested maximum delivery rate in Hz.
+      </description>
+      <arg name="enabled" type="uint" summary="non-zero to enable frame samples, zero to disable"/>
+      <arg name="max_hz" type="uint" summary="requested maximum frame sample frequency in Hz"/>
+    </request>
+
     <event name="configure">
       <description summary="deliver target output geometry and scale to the panel">
         Notifies the panel of its assigned output dimensions, fractional scale
@@ -775,6 +817,48 @@
         Sent when the backing output is removed or the compositor tears down
         the panel; the client should destroy the panel object in response.
       </description>
+    </event>
+
+    <event name="desktop_visibility" since="9">
+      <description summary="report coalesced per-widget visibility for a desktop panel">
+        Emitted when per-widget visibility or full occlusion changes on the output.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="generation" type="uint" summary="desktop plane generation (low 32 bits)"/>
+      <arg name="visible_mask_lo" type="uint" summary="low 32 bits of visible widget slot mask"/>
+      <arg name="visible_mask_hi" type="uint" summary="high 32 bits of visible widget slot mask"/>
+      <arg name="fully_occluded" type="uint" summary="non-zero when the entire plane is occluded"/>
+    </event>
+
+    <event name="desktop_frame_sample" since="9">
+      <description summary="deliver a capped monotonic frame sample when subscribed">
+        Sent only while the desktop panel has an active frame subscription and is visible.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="generation" type="uint" summary="desktop plane generation (low 32 bits)"/>
+      <arg name="now_ms" type="uint" summary="monotonic timestamp in milliseconds (low 32 bits)"/>
+      <arg name="dt_ms" type="uint" summary="clamped elapsed delta in milliseconds"/>
+    </event>
+
+    <event name="desktop_presented" since="9">
+      <description summary="acknowledge presentation of a desktop scene revision or completed tracks">
+        Emitted when a new scene revision is presented or finite tracks reach completion.
+      </description>
+      <arg name="scene_seq" type="uint" summary="presented desktop scene sequence (low 32 bits)"/>
+      <arg name="generation" type="uint" summary="desktop plane generation (low 32 bits)"/>
+      <arg name="completed_tracks_mask_lo" type="uint" summary="low 32 bits of completed track mask"/>
+      <arg name="completed_tracks_mask_hi" type="uint" summary="high 32 bits of completed track mask"/>
+    </event>
+
+    <event name="desktop_rejected" since="9">
+      <description summary="report rejection of an invalid desktop scene submission">
+        Emitted when compositor-side validation rejects a desktop scene revision;
+        the last valid scene remains active.
+      </description>
+      <arg name="scene_seq" type="uint" summary="rejected desktop scene sequence (low 32 bits)"/>
+      <arg name="generation" type="uint" summary="desktop plane generation (low 32 bits)"/>
+      <arg name="record_index" type="uint" summary="failing record index"/>
+      <arg name="reason" type="string" summary="human-readable validation failure reason"/>
     </event>
   </interface>
 </protocol>

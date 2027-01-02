@@ -48,6 +48,7 @@ pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShe
     if manager.version() >= 4 && state.core.is_locked() {
         manager.lock_state_changed(1, u32::from(state.is_session_lock_secure()));
     }
+    super::desktop::emit_capabilities(&manager);
 }
 
 pub(super) fn request(

@@ -87,6 +87,13 @@ fn place(state: &KylverState, surface: &WlSurface, output: Option<&WlOutput>) ->
     })
 }
 
+const fn effective_panel_layer(role: PanelRole, layer: PanelLayer) -> PanelLayer {
+    match role {
+        PanelRole::Desktop => PanelLayer::Bottom,
+        _ => layer,
+    }
+}
+
 pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewPanel) {
     let NewPanel {
         legacy_modal,
@@ -126,7 +133,7 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
             resource: panel_resource.clone(),
             client_id: client.id(),
             role,
-            layer,
+            layer: effective_panel_layer(role, layer),
             legacy_modal,
         },
         Placement {
@@ -200,5 +207,6 @@ fn build_panel_record(init: PanelRecordInit, placement: Placement) -> ShellPanel
         last_glass: PanelGlassSpec::default(),
         wants_next_frame: false,
         last_frame_seq: None,
+        desktop: (init.role == PanelRole::Desktop).then(super::desktop::DesktopPanelState::default),
     }
 }

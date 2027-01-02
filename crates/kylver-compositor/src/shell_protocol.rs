@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod create;
+pub mod desktop;
 mod events;
 mod frames;
 mod hdr;
@@ -42,6 +43,11 @@ use smithay::{
 use crate::state::KylverState;
 use outputs::PanelOutput;
 
+pub use desktop::{
+    DESKTOP_MANAGER_VERSION, DESKTOP_PANEL_VERSION, DesktopFrameSubscription, DesktopPanelState,
+    DesktopSampleRequest, DesktopSampleSummary, DesktopVisibilityReport,
+    default_desktop_capabilities,
+};
 #[cfg(test)]
 pub(crate) use panels::CommitFreshness;
 pub(crate) use panels::physical_panel_size;

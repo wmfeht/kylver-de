@@ -9,6 +9,9 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod desktop;
+pub use desktop::{DesktopCommitMeta, DesktopPayloadRange};
+
 pub const INSTANCE_BYTE_SIZE: usize = 128;
 
 pub const RING_SLOTS: usize = 2;
@@ -24,6 +27,10 @@ pub const RING_MAGIC: [u8; 8] = *b"KYLVSHM1";
 pub const RING_VERSION: u32 = 1;
 
 pub const RING_VERSION_IMAGES: u32 = 2;
+
+pub const RING_VERSION_DESKTOP: u32 = 3;
+
+pub const MAX_DESKTOP_REGION_BYTES: u32 = crate::desktop_widgets::MAX_DESKTOP_PAYLOAD_BYTES as u32;
 
 pub const RING_HEADER_SIZE: usize = 64;
 
@@ -77,6 +84,16 @@ pub enum ShmRingError {
     ImagePayloadTooLarge { required: usize, capacity: usize },
     #[error("invalid image atlas payload: {reason}")]
     InvalidImagePayload { reason: String },
+    #[error(
+        "desktop payload range {offset}..+{len} exceeds slot desktop region capacity {capacity} bytes"
+    )]
+    DesktopPayloadOutOfBounds {
+        offset: usize,
+        len: usize,
+        capacity: usize,
+    },
+    #[error("invalid desktop payload: {reason}")]
+    InvalidDesktopPayload { reason: String },
     #[error("failed to create memfd: {0}")]
     MemfdCreate(#[source] std::io::Error),
     #[error("shm ring I/O error: {0}")]
@@ -260,6 +277,7 @@ pub struct RingHeader {
     pub slot_stride_bytes: u64,
     pub total_byte_size: u64,
     pub image_region_bytes: u32,
+    pub desktop_region_bytes: u32,
 }
 
 impl RingHeader {
@@ -275,8 +293,11 @@ impl RingHeader {
         buf[28..32].copy_from_slice(&self.atlas_max_height.to_le_bytes());
         buf[32..40].copy_from_slice(&self.slot_stride_bytes.to_le_bytes());
         buf[40..48].copy_from_slice(&self.total_byte_size.to_le_bytes());
-        if self.version == RING_VERSION_IMAGES {
+        if self.version == RING_VERSION_IMAGES || self.version == RING_VERSION_DESKTOP {
             buf[48..52].copy_from_slice(&self.image_region_bytes.to_le_bytes());
+        }
+        if self.version == RING_VERSION_DESKTOP {
+            buf[52..56].copy_from_slice(&self.desktop_region_bytes.to_le_bytes());
         }
         buf
     }
@@ -291,10 +312,13 @@ impl RingHeader {
         }
 
         let version = read_u32_le(buf, 8);
-        if version != RING_VERSION && version != RING_VERSION_IMAGES {
+        if version != RING_VERSION
+            && version != RING_VERSION_IMAGES
+            && version != RING_VERSION_DESKTOP
+        {
             return Err(ShmRingError::InvalidHeader {
                 reason: format!(
-                    "unsupported ring version {version}, expected {RING_VERSION} or {RING_VERSION_IMAGES}"
+                    "unsupported ring version {version}, expected {RING_VERSION}, {RING_VERSION_IMAGES}, or {RING_VERSION_DESKTOP}"
                 ),
             });
         }
@@ -315,7 +339,7 @@ impl RingHeader {
             });
         }
 
-        let image_region_bytes = Self::decode_image_region(buf, version)?;
+        let (image_region_bytes, desktop_region_bytes) = Self::decode_regions(buf, version)?;
         Ok(Self {
             magic,
             version,
@@ -327,32 +351,60 @@ impl RingHeader {
             slot_stride_bytes: read_u64_le(buf, 32),
             total_byte_size: read_u64_le(buf, 40),
             image_region_bytes,
+            desktop_region_bytes,
         })
     }
 
-    fn decode_image_region(
+    fn decode_regions(
         buf: &[u8; RING_HEADER_SIZE],
         version: u32,
-    ) -> Result<u32, ShmRingError> {
-        let (image_region_bytes, reserved_start) = if version == RING_VERSION_IMAGES {
-            let bytes = read_u32_le(buf, 48);
-            if bytes < IMAGE_PAYLOAD_HEADER_SIZE as u32 || bytes > MAX_IMAGE_REGION_BYTES {
-                return Err(ShmRingError::InvalidHeader {
-                    reason: format!(
-                        "v2 ring image_region_bytes {bytes} must be in {IMAGE_PAYLOAD_HEADER_SIZE}..={MAX_IMAGE_REGION_BYTES}"
-                    ),
-                });
+    ) -> Result<(u32, u32), ShmRingError> {
+        let (image_region_bytes, desktop_region_bytes, reserved_start) = match version {
+            RING_VERSION_IMAGES => {
+                let image = read_u32_le(buf, 48);
+                Self::validate_image_region_field(image, false)?;
+                (image, 0, 52)
             }
-            (bytes, 52)
-        } else {
-            (0, 48)
+            RING_VERSION_DESKTOP => {
+                let image = read_u32_le(buf, 48);
+                let desktop = read_u32_le(buf, 52);
+                Self::validate_image_region_field(image, true)?;
+                Self::validate_desktop_region_field(desktop)?;
+                (image, desktop, 56)
+            }
+            _ => (0, 0, 48),
         };
         if buf[reserved_start..].iter().any(|&b| b != 0) {
             return Err(ShmRingError::InvalidHeader {
                 reason: "non-zero reserved header bytes".to_owned(),
             });
         }
-        Ok(image_region_bytes)
+        Ok((image_region_bytes, desktop_region_bytes))
+    }
+
+    fn validate_image_region_field(bytes: u32, allow_zero: bool) -> Result<(), ShmRingError> {
+        if allow_zero && bytes == 0 {
+            return Ok(());
+        }
+        if bytes < IMAGE_PAYLOAD_HEADER_SIZE as u32 || bytes > MAX_IMAGE_REGION_BYTES {
+            return Err(ShmRingError::InvalidHeader {
+                reason: format!(
+                    "ring image_region_bytes {bytes} must be in {IMAGE_PAYLOAD_HEADER_SIZE}..={MAX_IMAGE_REGION_BYTES}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_desktop_region_field(bytes: u32) -> Result<(), ShmRingError> {
+        if bytes == 0 || bytes > MAX_DESKTOP_REGION_BYTES {
+            return Err(ShmRingError::InvalidHeader {
+                reason: format!(
+                    "v3 ring desktop_region_bytes {bytes} must be in 1..={MAX_DESKTOP_REGION_BYTES}"
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -364,6 +416,7 @@ pub struct RingLayout {
     instances_region_bytes: usize,
     atlas_region_bytes: usize,
     image_region_bytes: usize,
+    desktop_region_bytes: usize,
     slot_stride_bytes: usize,
     total_byte_size: usize,
 }
@@ -380,7 +433,7 @@ impl RingLayout {
         atlas_width: u32,
         atlas_max_height: u32,
     ) -> Result<Self, ShmRingError> {
-        Self::with_image_region(max_instances, atlas_width, atlas_max_height, 0)
+        Self::with_regions(max_instances, atlas_width, atlas_max_height, 0, 0)
     }
 
     pub fn with_image_region(
@@ -388,6 +441,38 @@ impl RingLayout {
         atlas_width: u32,
         atlas_max_height: u32,
         image_region_bytes: u32,
+    ) -> Result<Self, ShmRingError> {
+        Self::with_regions(
+            max_instances,
+            atlas_width,
+            atlas_max_height,
+            image_region_bytes,
+            0,
+        )
+    }
+
+    pub fn with_desktop_region(
+        max_instances: u32,
+        atlas_width: u32,
+        atlas_max_height: u32,
+        image_region_bytes: u32,
+        desktop_region_bytes: u32,
+    ) -> Result<Self, ShmRingError> {
+        Self::with_regions(
+            max_instances,
+            atlas_width,
+            atlas_max_height,
+            image_region_bytes,
+            desktop_region_bytes,
+        )
+    }
+
+    pub fn with_regions(
+        max_instances: u32,
+        atlas_width: u32,
+        atlas_max_height: u32,
+        image_region_bytes: u32,
+        desktop_region_bytes: u32,
     ) -> Result<Self, ShmRingError> {
         if max_instances == 0 {
             return Err(ShmRingError::InvalidDimensions {
@@ -414,6 +499,11 @@ impl RingLayout {
                 reason: "image_region_bytes exceeds MAX_IMAGE_REGION_BYTES",
             });
         }
+        if desktop_region_bytes > MAX_DESKTOP_REGION_BYTES {
+            return Err(ShmRingError::InvalidDimensions {
+                reason: "desktop_region_bytes exceeds MAX_DESKTOP_REGION_BYTES",
+            });
+        }
 
         let max_instances_usize =
             usize::try_from(max_instances).map_err(|_| ShmRingError::Overflow)?;
@@ -422,6 +512,8 @@ impl RingLayout {
             usize::try_from(atlas_max_height).map_err(|_| ShmRingError::Overflow)?;
         let image_region_usize =
             usize::try_from(image_region_bytes).map_err(|_| ShmRingError::Overflow)?;
+        let desktop_region_usize =
+            usize::try_from(desktop_region_bytes).map_err(|_| ShmRingError::Overflow)?;
 
         let instances_region_bytes = max_instances_usize
             .checked_mul(INSTANCE_BYTE_SIZE)
@@ -432,6 +524,7 @@ impl RingLayout {
         let raw_slot_bytes = instances_region_bytes
             .checked_add(atlas_region_bytes)
             .and_then(|v| v.checked_add(image_region_usize))
+            .and_then(|v| v.checked_add(desktop_region_usize))
             .ok_or(ShmRingError::Overflow)?;
         let slot_stride_bytes = align_up(raw_slot_bytes, SLOT_ALIGNMENT)?;
         let slots_total = slot_stride_bytes
@@ -451,6 +544,7 @@ impl RingLayout {
             instances_region_bytes,
             atlas_region_bytes,
             image_region_bytes: image_region_usize,
+            desktop_region_bytes: desktop_region_usize,
             slot_stride_bytes,
             total_byte_size,
         })
@@ -471,17 +565,19 @@ impl RingLayout {
             instances_region_bytes,
             atlas_region_bytes,
             image_region_bytes: 0,
+            desktop_region_bytes: 0,
             slot_stride_bytes,
             total_byte_size,
         }
     }
 
     pub fn from_header(header: &RingHeader) -> Result<Self, ShmRingError> {
-        let layout = Self::with_image_region(
+        let layout = Self::with_regions(
             header.max_instances,
             header.atlas_width,
             header.atlas_max_height,
             header.image_region_bytes,
+            header.desktop_region_bytes,
         )?;
         if header.slot_stride_bytes != layout.slot_stride_bytes as u64 {
             return Err(ShmRingError::InvalidHeader {
@@ -504,7 +600,9 @@ impl RingLayout {
 
     #[must_use]
     pub const fn to_header(&self) -> RingHeader {
-        let version = if self.image_region_bytes > 0 {
+        let version = if self.desktop_region_bytes > 0 {
+            RING_VERSION_DESKTOP
+        } else if self.image_region_bytes > 0 {
             RING_VERSION_IMAGES
         } else {
             RING_VERSION
@@ -520,6 +618,7 @@ impl RingLayout {
             slot_stride_bytes: self.slot_stride_bytes as u64,
             total_byte_size: self.total_byte_size as u64,
             image_region_bytes: self.image_region_bytes as u32,
+            desktop_region_bytes: self.desktop_region_bytes as u32,
         }
     }
 
@@ -556,6 +655,11 @@ impl RingLayout {
     #[must_use]
     pub const fn image_region_bytes(&self) -> usize {
         self.image_region_bytes
+    }
+
+    #[must_use]
+    pub const fn desktop_region_bytes(&self) -> usize {
+        self.desktop_region_bytes
     }
 
     #[must_use]

@@ -252,6 +252,7 @@ pub(super) fn push_planned_client_backdrops(
         panel_host: backdrop_ctx.panel_host,
         deco_external_gens: backdrop_ctx.deco_external_gens,
         deco_content_revs: &backdrop_ctx.host.deco_content_revs,
+        panel_specs: backdrop_ctx.panel_specs,
     };
     let existing_client_backdrops = planned_backdrops
         .iter()
