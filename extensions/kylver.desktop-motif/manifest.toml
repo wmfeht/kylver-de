@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+id = "kylver.desktop-motif"
+name = "Breathing Motif"
+version = "1.0.0"
+description = "Declarative looping ambient motif with zero script activity after mount"
+entry = "init.luau"
+kinds = ["desktop"]
+capabilities = ["ui"]
+
+[desktop]
+api = 1
+preferred_size = [160, 160]
+min_size = [96, 96]
+aspect = "preserve"

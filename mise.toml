@@ -209,15 +209,33 @@ luau-compile --null extensions layouts workflows decorations sync search_provide
 # Each sandbox has its own globals. Resolve sibling imports relative to init.luau.
 analyze() {
   local defs="types/kylver-$1.d.luau"
+  shift
   # luau-lsp can exit successfully when it cannot load a definitions file.
   if [[ ! -r "$defs" || ! -s "$defs" ]]; then
     echo "Missing or empty Luau definitions: $defs" >&2
     return 1
   fi
+  if (( $# == 0 )); then
+    return 0
+  fi
   luau-lsp analyze --platform=standard --settings=luau-lsp.json \
-    --definitions="@kylver=$defs" "$2/"
+    --definitions="@kylver=$defs" "$@"
 }
-analyze shell extensions
+
+shell_exts=()
+desktop_exts=()
+for ext_dir in extensions/*/; do
+  [[ -d "$ext_dir" ]] || continue
+  manifest="${ext_dir}manifest.toml"
+  if [[ -f "$manifest" ]] && grep -Eq '^[[:space:]]*kinds[[:space:]]*=.*"(desktop)"' "$manifest"; then
+    desktop_exts+=("${ext_dir%/}")
+  else
+    shell_exts+=("${ext_dir%/}")
+  fi
+done
+
+analyze shell "${shell_exts[@]}"
+analyze desktop "${desktop_exts[@]}"
 analyze layout layouts
 analyze workflow workflows
 analyze decoration decorations

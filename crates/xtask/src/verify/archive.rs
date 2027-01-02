@@ -354,6 +354,12 @@ impl<'a> Archive<'a> {
             Some("-rw-r--r--"),
             errors,
         );
+        check_archive_regular_file(
+            &self.entries,
+            "usr/share/kylver/types/kylver-desktop.d.luau",
+            Some("-rw-r--r--"),
+            errors,
+        );
         let emojis_member = "usr/share/kylver/emojis/emojis.json";
         if let Some(content) = self.text(emojis_member, Some("-rw-r--r--"), errors) {
             validate_emojis_json(emojis_member, &content, errors);

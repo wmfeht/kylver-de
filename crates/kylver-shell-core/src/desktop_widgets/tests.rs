@@ -44,7 +44,8 @@ fn config_defaults_disabled_atomic_save_and_rejects_duplicates() {
 
     let missing = load_config(&cfg_path).expect("missing loads default");
     assert!(!missing.exists);
-    assert!(!missing.config.enabled);
+    assert!(missing.config.enabled);
+    assert!(missing.config.widgets.is_empty());
     assert_eq!(missing.config.version, 1);
 
     let mut cfg = DesktopWidgetsConfig {

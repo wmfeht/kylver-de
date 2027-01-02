@@ -138,7 +138,7 @@ impl Default for DesktopWidgetsConfig {
     fn default() -> Self {
         Self {
             version: DESKTOP_WIDGETS_CONFIG_VERSION,
-            enabled: false,
+            enabled: true,
             pause_animations: false,
             widgets: Vec::new(),
         }

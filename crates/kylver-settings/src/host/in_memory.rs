@@ -25,6 +25,7 @@ pub(super) mod autostart;
 pub(super) mod bluetooth;
 pub(super) mod config_guard;
 pub(super) mod decorations;
+pub(super) mod desktop_widgets;
 pub(super) mod displays;
 pub(super) mod extensions;
 mod fixtures;
@@ -172,6 +173,7 @@ struct InMemoryInner {
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
     updates_mock: updates::UpdatesMockState,
+    desktop_widgets_mock: desktop_widgets::DesktopWidgetsMockState,
 }
 
 pub struct InMemorySettingsHost {
@@ -204,6 +206,15 @@ impl InMemorySettingsHost {
 
     pub fn set_update_snapshot(&self, snapshot: kylver_tokens::UpdateSnapshot) {
         self.lock().updates_mock.snapshot = snapshot;
+    }
+
+    pub fn set_desktop_widgets_snapshot(&self, snapshot: crate::host::DesktopWidgetsSnapshot) {
+        self.lock().desktop_widgets_mock.snapshot = snapshot;
+    }
+
+    #[must_use]
+    pub fn desktop_widget_commands(&self) -> Vec<(String, Vec<String>)> {
+        self.lock().desktop_widgets_mock.commands.clone()
     }
 
     pub fn set_update_check_override(&self, snapshot: Option<kylver_tokens::UpdateSnapshot>) {

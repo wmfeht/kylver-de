@@ -130,5 +130,6 @@ pub(super) fn initial_state() -> InMemoryInner {
         config_health: ConfigHealth::default(),
         backup_reset_calls: Vec::new(),
         updates_mock: super::updates::UpdatesMockState::default(),
+        desktop_widgets_mock: super::desktop_widgets::DesktopWidgetsMockState::default(),
     }
 }

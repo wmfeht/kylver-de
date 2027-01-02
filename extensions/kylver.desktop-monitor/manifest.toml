@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+
+id = "kylver.desktop-monitor"
+name = "CPU Monitor"
+version = "1.0.0"
+description = "Transparent 60-second aggregate CPU history graph with pause and resume"
+entry = "init.luau"
+kinds = ["desktop"]
+capabilities = ["ui", "system", "config"]
+
+[desktop]
+api = 1
+preferred_size = [320, 140]
+min_size = [240, 120]
+
+[permissions.services]
+read = ["system.cpu"]

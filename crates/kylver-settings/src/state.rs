@@ -20,11 +20,11 @@ use rune::{TextEdit, Tx};
 use crate::controls::{MonitorCanvasState, NumberFieldState, SliderFieldState, settings_bar};
 use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
-    AudioTarget, ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot,
-    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
-    ThemeCatalogEntry,
+    AudioTarget, ConfigFileKind, ConfigHealth, DecorationPackSummary, DesktopWidgetsSnapshot,
+    DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot,
+    KeybindEntry, KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry,
+    NetworkSettingsSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection,
+    SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::pages::power_lock::{IdleStage, SavedIdleDelays};
@@ -46,6 +46,8 @@ pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
 mod color_picker;
 mod color_profile;
+mod desktop_widgets;
+pub use desktop_widgets::DesktopWidgetsUiState;
 mod devices;
 mod diagnostics;
 mod displays;
@@ -310,6 +312,8 @@ pub struct SettingsState {
     pub confirm_reset_bar: bool,
     pub window_styles_ui: WindowStylesUiState,
     pub theme_ownership_ui: ThemeOwnershipUiState,
+    pub desktop_widgets: DesktopWidgetsSnapshot,
+    pub desktop_widgets_ui: DesktopWidgetsUiState,
 
     pub selected_display_connector: Option<String>,
     pub display_draft_outputs: Vec<OutputSummary>,
@@ -458,6 +462,8 @@ impl SettingsState {
             confirm_reset_bar: false,
             window_styles_ui: WindowStylesUiState::default(),
             theme_ownership_ui: ThemeOwnershipUiState::default(),
+            desktop_widgets: host.desktop_widgets_snapshot(),
+            desktop_widgets_ui: DesktopWidgetsUiState::default(),
             selected_display_connector: None,
             display_draft_outputs: Vec::new(),
             display_revert_pending: None,
@@ -801,6 +807,7 @@ impl SettingsState {
         self.workspace_layouts = self.host.workspace_layouts();
         self.refresh_keybinds();
         self.extensions = self.host.list_extensions();
+        self.desktop_widgets = self.host.desktop_widgets_snapshot();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();
         self.refresh_input();

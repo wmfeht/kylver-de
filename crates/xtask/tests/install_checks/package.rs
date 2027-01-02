@@ -40,6 +40,7 @@ pub(crate) fn assets(pkgdir: &Path) {
             assert!(path.is_file(), "missing staged {path:?}");
         }
     }
+    assert_desktop_widgets_staged(pkgdir);
     assert!(
         pkgdir
             .join("usr/share/kylver/types/kylver-shell.d.luau")
@@ -357,4 +358,25 @@ pub(crate) fn install_preview(stdout: &str) {
             "etc/pam.d/kylver-lock",
         ],
     );
+}
+
+fn assert_desktop_widgets_staged(pkgdir: &Path) {
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/types/kylver-desktop.d.luau")
+            .is_file()
+    );
+    for ext in [
+        "kylver.tide",
+        "kylver.desktop-monitor",
+        "kylver.desktop-motif",
+    ] {
+        for file in ["manifest.toml", "init.luau"] {
+            let path = pkgdir
+                .join("usr/share/kylver/extensions")
+                .join(ext)
+                .join(file);
+            assert!(path.is_file(), "missing staged {path:?}");
+        }
+    }
 }

@@ -924,21 +924,31 @@ fn collect_candidates(
     subdirs.sort();
 
     for ext_dir in subdirs {
-        let manifest_path = ext_dir.join("manifest.toml");
-        if !manifest_path.is_file() {
-            continue;
+        collect_candidate_manifest(ext_dir, source, candidates, errors);
+    }
+}
+
+fn collect_candidate_manifest(
+    ext_dir: PathBuf,
+    source: ManifestSource,
+    candidates: &mut BTreeMap<String, (PathBuf, ManifestSource)>,
+    errors: &mut Vec<LuauError>,
+) {
+    let manifest_path = ext_dir.join("manifest.toml");
+    if !manifest_path.is_file() {
+        return;
+    }
+    match ExtensionManifest::from_file(&manifest_path) {
+        Ok(manifest) if manifest.has_kind(ExtensionKind::Desktop) => {}
+        Ok(manifest) => {
+            candidates.insert(manifest.id, (ext_dir, source));
         }
-        match ExtensionManifest::from_file(&manifest_path) {
-            Ok(manifest) => {
-                candidates.insert(manifest.id, (ext_dir, source));
-            }
-            Err(err) => {
-                tracing::error!(
-                    path = %manifest_path.display(),
-                    "failed to parse extension manifest: {err}"
-                );
-                errors.push(err);
-            }
+        Err(err) => {
+            tracing::error!(
+                path = %manifest_path.display(),
+                "failed to parse extension manifest: {err}"
+            );
+            errors.push(err);
         }
     }
 }

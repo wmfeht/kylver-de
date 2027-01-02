@@ -534,6 +534,25 @@ settings_host! {
         fn restart_shell_service(&self) -> Result<(), String>;
         fn open_release_url(&self, url: &str) -> Result<(), String>;
     }
+
+    desktop_widgets {
+        fn desktop_widgets_snapshot(&self) -> super::DesktopWidgetsSnapshot;
+        fn desktop_widgets_open_editor(&self) -> Result<(), String>;
+        fn desktop_widgets_set_pause_animations(&self, paused: bool) -> Result<(), String>;
+        fn desktop_widgets_add(&self, plugin_id: &str) -> Result<(), String>;
+        fn desktop_widgets_set_enabled(&self, placement_id: &str, enabled: bool) -> Result<(), String>;
+        fn desktop_widgets_remove(&self, placement_id: &str) -> Result<(), String>;
+        fn desktop_widgets_move_to_output(&self, placement_id: &str, output: Option<&str>) -> Result<(), String>;
+        fn desktop_widgets_retry(&self, placement_id: &str) -> Result<(), String>;
+        fn desktop_widgets_set_permission(
+            &self,
+            placement_id: &str,
+            rule_id: &str,
+            action: super::DesktopPermissionAction,
+        ) -> Result<(), String>;
+        fn desktop_widgets_export(&self, placement_id: &str) -> Result<String, String>;
+        fn desktop_widgets_import(&self, payload_json: &str, confirm: bool) -> Result<String, String>;
+    }
 }
 
 // Keep input validation identical across backends, before any IPC or state mutation.
