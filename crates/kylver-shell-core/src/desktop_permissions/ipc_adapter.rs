@@ -190,10 +190,15 @@ struct RegisteredEndpoint {
     actions: BTreeMap<String, RegisteredAction>,
 }
 
-#[derive(Default)]
 pub struct InboundIpcRegistry {
     min_interval_ms: u64,
     endpoints: BTreeMap<String, RegisteredEndpoint>,
+}
+
+impl Default for InboundIpcRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_INBOUND_MIN_INTERVAL_MS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

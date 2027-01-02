@@ -19,6 +19,13 @@ pub enum SystemCpuSample {
     Unavailable,
 }
 
+fn parse_optional_counter(fields: &mut std::str::SplitAsciiWhitespace<'_>) -> Option<u64> {
+    match fields.next() {
+        Some(raw) => raw.parse().ok(),
+        None => Some(0),
+    }
+}
+
 #[must_use]
 pub fn parse_proc_stat_cpu(line: &str) -> Option<CpuCounters> {
     let first = line.lines().next()?;
@@ -28,10 +35,10 @@ pub fn parse_proc_stat_cpu(line: &str) -> Option<CpuCounters> {
     let nice: u64 = fields.next()?.parse().ok()?;
     let system: u64 = fields.next()?.parse().ok()?;
     let idle: u64 = fields.next()?.parse().ok()?;
-    let iowait: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let irq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let softirq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let steal: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let iowait = parse_optional_counter(&mut fields)?;
+    let irq = parse_optional_counter(&mut fields)?;
+    let softirq = parse_optional_counter(&mut fields)?;
+    let steal = parse_optional_counter(&mut fields)?;
 
     let total = user
         .saturating_add(nice)
@@ -133,6 +140,15 @@ mod tests {
         assert!(parse_proc_stat_cpu("intr 123 456").is_none());
         assert!(parse_proc_stat_cpu("").is_none());
         assert!(parse_proc_stat_cpu("cpu 10 20 30").is_none());
+        assert!(parse_proc_stat_cpu("cpu 10 20 30 40 bad").is_none());
+        assert!(parse_proc_stat_cpu("cpu 10 20 30 40 50 bad").is_none());
+        assert_eq!(
+            parse_proc_stat_cpu("cpu 10 20 30 40"),
+            Some(CpuCounters {
+                total: 100,
+                idle: 40,
+            })
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kylver_luau::ManifestSource;
+use kylver_services::io_host::read_regular_file_utf8;
 use kylver_services::{
     format_toml_pretty, kylver_config_dir, kylver_state_dir, parse_toml, write_file_atomic_private,
 };
@@ -12,6 +13,7 @@ use thiserror::Error;
 
 pub const GRANTS_FILE_NAME: &str = "desktop-widget-grants.toml";
 pub const GRANTS_SCHEMA_VERSION: u32 = 1;
+pub const MAX_GRANTS_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +122,8 @@ pub enum GrantStoreError {
     UnsupportedVersion(u32),
     #[error("invalid grant store key: {0}")]
     InvalidKey(String),
+    #[error("duplicate grant entry for placement '{0}' rule '{1}'")]
+    DuplicateEntry(String, String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,10 +157,9 @@ impl GrantStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, GrantStoreError> {
-        if !path.exists() {
+        let Some(raw) = read_grants_file(path)? else {
             return Ok(Self::new());
-        }
-        let raw = std::fs::read_to_string(path)?;
+        };
         let file: GrantStoreFile = parse_toml(&raw)?;
         if file.version != GRANTS_SCHEMA_VERSION {
             return Err(GrantStoreError::UnsupportedVersion(file.version));
@@ -164,15 +167,22 @@ impl GrantStore {
         let mut store = Self::new();
         store.next_revision = file.next_revision.max(1);
         for record in file.grants {
-            store.next_revision = store
-                .next_revision
-                .max(record.grant_revision.saturating_add(1));
-            store.entries.insert(
-                (record.placement_id.clone(), record.rule_id.clone()),
-                record,
-            );
+            store.insert_loaded_record(record)?;
         }
         Ok(store)
+    }
+
+    fn insert_loaded_record(&mut self, record: GrantRecord) -> Result<(), GrantStoreError> {
+        validate_record_fields(&record)?;
+        let key = (record.placement_id.clone(), record.rule_id.clone());
+        if self.entries.contains_key(&key) {
+            return Err(GrantStoreError::DuplicateEntry(key.0, key.1));
+        }
+        self.next_revision = self
+            .next_revision
+            .max(record.grant_revision.saturating_add(1));
+        self.entries.insert(key, record);
+        Ok(())
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), GrantStoreError> {
@@ -198,11 +208,7 @@ impl GrantStore {
         binding: GrantBinding,
         decision: GrantDecision,
     ) -> Result<u64, GrantStoreError> {
-        if target.placement_id.trim().is_empty() || target.rule_id.trim().is_empty() {
-            return Err(GrantStoreError::InvalidKey(
-                "placement_id and rule_id must be non-empty".to_owned(),
-            ));
-        }
+        validate_key_and_binding(target, &binding)?;
         let rev = self.bump_revision();
         let record = GrantRecord {
             placement_id: target.placement_id.to_owned(),
@@ -316,6 +322,49 @@ impl GrantStore {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn read_grants_file(path: &Path) -> Result<Option<String>, GrantStoreError> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(GrantStoreError::Io(err)),
+        Ok(meta) if !meta.is_file() => Err(GrantStoreError::InvalidKey(
+            "grant store path must be a regular file".to_owned(),
+        )),
+        Ok(_) => Ok(Some(read_regular_file_utf8(path, MAX_GRANTS_FILE_BYTES)?)),
+    }
+}
+
+fn validate_key_and_binding(
+    target: GrantKey<'_>,
+    binding: &GrantBinding,
+) -> Result<(), GrantStoreError> {
+    if target.placement_id.trim().is_empty() || target.rule_id.trim().is_empty() {
+        return Err(GrantStoreError::InvalidKey(
+            "placement_id and rule_id must be non-empty".to_owned(),
+        ));
+    }
+    if binding.package_digest.trim().is_empty()
+        || binding.normalized_rule_fingerprint.trim().is_empty()
+    {
+        return Err(GrantStoreError::InvalidKey(
+            "package_digest and normalized_rule_fingerprint must be non-empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_record_fields(record: &GrantRecord) -> Result<(), GrantStoreError> {
+    let target = GrantKey {
+        placement_id: &record.placement_id,
+        rule_id: &record.rule_id,
+    };
+    let binding = GrantBinding {
+        origin: record.origin(),
+        package_digest: record.package_digest.clone(),
+        normalized_rule_fingerprint: record.normalized_rule_fingerprint.clone(),
+    };
+    validate_key_and_binding(target, &binding)
 }
 
 #[must_use]

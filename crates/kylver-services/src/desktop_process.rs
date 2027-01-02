@@ -134,10 +134,10 @@ impl BwrapDesktopProcessRunner {
         }
         let profile = lookup_desktop_process_profile(&request.program, &request.args)
             .ok_or("profile_missing")?;
-        if !verify_regular_executable(&self.bwrap_path) {
+        if !verify_canonical_executable(&self.bwrap_path) {
             return Err("sandbox_unavailable");
         }
-        if !verify_target_executable(profile.program) {
+        if !verify_canonical_executable(Path::new(profile.program)) {
             return Err("executable_unverified");
         }
         let timeout_ms = request
@@ -182,18 +182,16 @@ impl DesktopProcessRunner for BwrapDesktopProcessRunner {
 
 #[must_use]
 pub fn build_bwrap_args(profile: &DesktopProcessProfile, usr_root: &Path) -> Vec<String> {
+    let usr_bind = usr_root.to_string_lossy().into_owned();
     let mut args = vec![
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<Vec<_>>();
+        "--unshare-all".to_owned(),
+        "--die-with-parent".to_owned(),
+        "--new-session".to_owned(),
+        "--clearenv".to_owned(),
+        "--ro-bind".to_owned(),
+        usr_bind,
+        "/usr".to_owned(),
+    ];
 
     if usr_root.join("lib").exists() {
         args.extend(["--symlink", "usr/lib", "/lib"].map(str::to_owned));
@@ -231,6 +229,7 @@ fn build_bwrap_command(
     #[cfg(unix)]
     cmd.process_group(0);
     crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
+    crate::parent_death::configure_cloexec_above_stdio(cmd.as_std_mut());
     cmd
 }
 
@@ -260,11 +259,13 @@ fn is_normalized_absolute_path(program: &str) -> bool {
     !program.split('/').any(|seg| matches!(seg, "." | ".."))
 }
 
-fn verify_target_executable(program: &str) -> bool {
-    if !is_normalized_absolute_path(program) {
+fn verify_canonical_executable(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if !is_normalized_absolute_path(raw) {
         return false;
     }
-    let path = Path::new(program);
     if !verify_regular_executable(path) {
         return false;
     }
@@ -275,6 +276,9 @@ fn map_bounded_result(res: BoundedProcessResult) -> DesktopProcessOutcome {
     let output_bytes = res.stdout.len().saturating_add(res.stderr.len());
     match res.reason {
         BoundedExitReason::TimedOut => DesktopProcessOutcome::failure("timeout", res.elapsed_ms),
+        BoundedExitReason::DrainTimedOut => {
+            DesktopProcessOutcome::failure("pipe_drain_timeout", res.elapsed_ms)
+        }
         BoundedExitReason::Overflowed => {
             DesktopProcessOutcome::failure("output_limit_exceeded", res.elapsed_ms)
         }

@@ -77,7 +77,7 @@ pub fn project_power_battery(
             scope: SERVICE_SCOPE_POWER_BATTERY,
         };
     }
-    if !snapshot.available || !snapshot.battery.is_present {
+    if !is_battery_available(snapshot) {
         return ServiceProjection::Unavailable {
             scope: SERVICE_SCOPE_POWER_BATTERY,
         };
@@ -162,6 +162,10 @@ pub fn project_service(
         },
         _ => ServiceProjection::Denied { scope: "unknown" },
     }
+}
+
+fn is_battery_available(snapshot: &PowerSnapshot) -> bool {
+    snapshot.available && snapshot.battery.is_present && snapshot.battery.percentage.is_finite()
 }
 
 fn wrap_freshness(

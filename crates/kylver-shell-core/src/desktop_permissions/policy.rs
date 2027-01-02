@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use thiserror::Error;
 use tokio::sync::watch;
@@ -156,8 +156,8 @@ pub struct PolicyEnforcer {
     locked: bool,
     next_id: u64,
     active_placements: BTreeMap<String, ActivePlacement>,
-    activation_nonces: BTreeSet<u64>,
-    timer_nonces: BTreeSet<u64>,
+    activation_nonces: BTreeMap<u64, (String, u64)>,
+    timer_nonces: BTreeMap<u64, (String, u64)>,
     cooldowns: BTreeMap<(String, String), u64>,
     in_flight: BTreeMap<(String, String), InFlightEntry>,
     audit: AuditLog,
@@ -178,8 +178,8 @@ impl PolicyEnforcer {
             locked: false,
             next_id: 1,
             active_placements: BTreeMap::new(),
-            activation_nonces: BTreeSet::new(),
-            timer_nonces: BTreeSet::new(),
+            activation_nonces: BTreeMap::new(),
+            timer_nonces: BTreeMap::new(),
             cooldowns: BTreeMap::new(),
             in_flight: BTreeMap::new(),
         }
@@ -234,6 +234,9 @@ impl PolicyEnforcer {
     }
 
     fn cancel_placement(&mut self, placement_id: &str) {
+        self.activation_nonces
+            .retain(|_, (pid, _)| pid != placement_id);
+        self.timer_nonces.retain(|_, (pid, _)| pid != placement_id);
         self.in_flight.retain(|(pid, _), entry| {
             let cancel = pid == placement_id;
             if cancel {
@@ -257,7 +260,8 @@ impl PolicyEnforcer {
             return None;
         }
         let nonce = self.alloc_id();
-        self.activation_nonces.insert(nonce);
+        self.activation_nonces
+            .insert(nonce, (placement_id.to_owned(), generation));
         Some(ActivationToken {
             nonce,
             placement_id: placement_id.to_owned(),
@@ -278,7 +282,8 @@ impl PolicyEnforcer {
             return None;
         }
         let nonce = self.alloc_id();
-        self.timer_nonces.insert(nonce);
+        self.timer_nonces
+            .insert(nonce, (params.placement_id.to_owned(), params.generation));
         Some(TimerDeliveryToken {
             nonce,
             placement_id: params.placement_id.to_owned(),
@@ -330,10 +335,12 @@ impl PolicyEnforcer {
     }
 
     fn consume_activation(&mut self, req: &DispatchRequest, tok: ActivationToken) -> bool {
-        if !self.activation_nonces.remove(&tok.nonce) {
+        let Some((pid, generation)) = self.activation_nonces.remove(&tok.nonce) else {
             return false;
-        }
-        tok.placement_id == req.placement_id
+        };
+        pid == tok.placement_id
+            && generation == tok.generation
+            && tok.placement_id == req.placement_id
             && tok.generation == req.generation
             && req.node_key.as_deref() == Some(tok.node_key.as_str())
     }
@@ -344,13 +351,13 @@ impl PolicyEnforcer {
         timer_key: &str,
         tok: TimerDeliveryToken,
     ) -> bool {
-        if !self.timer_nonces.remove(&tok.nonce) {
+        let Some((pid, generation)) = self.timer_nonces.remove(&tok.nonce) else {
             return false;
-        }
-        let rev_ok = req
-            .timer_revision
-            .is_none_or(|expected| expected == tok.revision);
-        tok.placement_id == req.placement_id
+        };
+        let rev_ok = req.timer_revision == Some(tok.revision);
+        pid == tok.placement_id
+            && generation == tok.generation
+            && tok.placement_id == req.placement_id
             && tok.generation == req.generation
             && tok.timer_key == timer_key
             && rev_ok
@@ -498,5 +505,10 @@ impl PolicyEnforcer {
     #[must_use]
     pub fn audit_log(&self) -> &AuditLog {
         &self.audit
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_token_counts(&self) -> (usize, usize) {
+        (self.activation_nonces.len(), self.timer_nonces.len())
     }
 }

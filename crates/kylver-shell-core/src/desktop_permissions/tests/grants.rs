@@ -6,7 +6,8 @@ use std::path::Path;
 use kylver_luau::ManifestSource;
 
 use crate::desktop_permissions::{
-    GRANTS_FILE_NAME, GrantBinding, GrantDecision, GrantKey, GrantStore, resolve_grants_store_path,
+    GRANTS_FILE_NAME, GrantBinding, GrantDecision, GrantKey, GrantStore, MAX_GRANTS_FILE_BYTES,
+    resolve_grants_store_path,
 };
 
 fn sample_binding(origin: ManifestSource, digest: &str, fp: &str) -> GrantBinding {
@@ -130,4 +131,69 @@ fn corrupt_grant_file_fails_closed() {
 
     fs::write(&path, "version = 99\nnext_revision = 1\ngrants = []\n").expect("write");
     assert!(GrantStore::load_from_path(&path).is_err());
+
+    let dup = "\
+version = 1
+next_revision = 3
+[[grants]]
+placement_id = \"p1\"
+rule_id = \"r1\"
+origin = \"user\"
+package_digest = \"d1\"
+normalized_rule_fingerprint = \"f1\"
+grant_revision = 1
+decision = \"granted\"
+[[grants]]
+placement_id = \"p1\"
+rule_id = \"r1\"
+origin = \"user\"
+package_digest = \"d1\"
+normalized_rule_fingerprint = \"f1\"
+grant_revision = 2
+decision = \"denied\"
+";
+    fs::write(&path, dup).expect("write dup");
+    assert!(GrantStore::load_from_path(&path).is_err());
+}
+
+#[test]
+fn rejects_symlinks_oversized_files_and_empty_bindings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target = tmp.path().join("real.toml");
+    fs::write(&target, "version = 1\nnext_revision = 1\ngrants = []\n").expect("write");
+    let link = tmp.path().join("link.toml");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(GrantStore::load_from_path(&link).is_err());
+    }
+
+    let huge = tmp.path().join("huge.toml");
+    let f = fs::File::create(&huge).expect("create");
+    f.set_len(MAX_GRANTS_FILE_BYTES + 1).expect("set_len");
+    assert!(GrantStore::load_from_path(&huge).is_err());
+
+    let mut store = GrantStore::new();
+    let key = GrantKey {
+        placement_id: "p1",
+        rule_id: "r1",
+    };
+    assert!(
+        store
+            .set_decision(
+                key,
+                sample_binding(ManifestSource::User, "  ", "fp"),
+                GrantDecision::Granted
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .set_decision(
+                key,
+                sample_binding(ManifestSource::User, "digest", ""),
+                GrantDecision::Granted
+            )
+            .is_err()
+    );
 }

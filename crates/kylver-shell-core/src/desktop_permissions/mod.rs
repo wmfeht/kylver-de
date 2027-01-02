@@ -9,8 +9,8 @@ pub mod services;
 pub use audit::{AuditEntry, AuditLog, AuditOutcome, DEFAULT_AUDIT_CAPACITY};
 pub use grants::{
     EffectivePermission, GRANTS_FILE_NAME, GRANTS_SCHEMA_VERSION, GrantBinding, GrantDecision,
-    GrantKey, GrantRecord, GrantStore, GrantStoreError, default_grants_store_path,
-    resolve_grants_store_path,
+    GrantKey, GrantRecord, GrantStore, GrantStoreError, MAX_GRANTS_FILE_BYTES,
+    default_grants_store_path, resolve_grants_store_path,
 };
 pub use ipc_adapter::{
     BUILTIN_OUTBOUND_ALLOWLIST, DEFAULT_INBOUND_MIN_INTERVAL_MS, InboundAck, InboundCallRequest,

@@ -38,8 +38,48 @@ pub(crate) fn configure_parent_death_signal(cmd: &mut std::process::Command) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "close_range syscall marks inherited descriptors above stdio CLOEXEC after fork"
+)]
+fn apply_cloexec_above_stdio() -> std::io::Result<()> {
+    // SAFETY: `SYS_close_range` with `CLOSE_RANGE_CLOEXEC` takes only integer arguments and
+    // performs no allocations, locks, or pointer dereferences.
+    let res = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if res != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "CommandExt::pre_exec is unsafe because it runs after fork; apply_cloexec_above_stdio is async-signal-safe"
+)]
+pub(crate) fn configure_cloexec_above_stdio(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `apply_cloexec_above_stdio` allocates nothing, takes no locks, and invokes only
+    // the async-signal-safe `close_range` syscall.
+    unsafe {
+        cmd.pre_exec(apply_cloexec_above_stdio);
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_parent_death_signal(_cmd: &mut std::process::Command) {}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_cloexec_above_stdio(_cmd: &mut std::process::Command) {}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -111,5 +151,13 @@ mod tests {
             .status()
             .expect("spawn mismatch child");
         assert!(status.success(), "mismatch child failed: {status}");
+    }
+
+    #[test]
+    fn cloexec_above_stdio_succeeds_in_child() {
+        let mut cmd = Command::new("/usr/bin/true");
+        super::configure_cloexec_above_stdio(&mut cmd);
+        let status = cmd.status().expect("spawn true with cloexec");
+        assert!(status.success(), "child failed: {status}");
     }
 }

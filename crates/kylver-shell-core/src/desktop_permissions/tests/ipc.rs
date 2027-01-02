@@ -4,9 +4,10 @@ use kylver_luau::{ArgSchema, IpcReceiveRule};
 use serde_json::json;
 
 use crate::desktop_permissions::{
-    InboundAck, InboundCallRequest, InboundIpcRegistry, InboundRegistration, IpcPolicyError,
-    MAX_INBOUND_PAYLOAD_BYTES, MAX_OUTBOUND_ERROR_BYTES, OutboundCall, OutboundIpcAdapter,
-    PEER_AUTH_CHANNEL_NAME, PlacementInteractionState, ReplyProjection, project_outbound_reply,
+    DEFAULT_INBOUND_MIN_INTERVAL_MS, InboundAck, InboundCallRequest, InboundIpcRegistry,
+    InboundRegistration, IpcPolicyError, MAX_INBOUND_PAYLOAD_BYTES, MAX_OUTBOUND_ERROR_BYTES,
+    OutboundCall, OutboundIpcAdapter, PEER_AUTH_CHANNEL_NAME, PlacementInteractionState,
+    ReplyProjection, project_outbound_reply,
 };
 
 fn units_rule() -> IpcReceiveRule {
@@ -198,6 +199,36 @@ fn inbound_registry_validates_auth_schema_rate_and_state() {
     reg.set_placement_state("desk-1", PlacementInteractionState::Active);
     assert_eq!(
         reg.submit(&inbound_call(&endpoint, vec!["long"], 4_000)),
+        InboundAck::Accepted
+    );
+}
+
+#[test]
+fn inbound_registry_default_enforces_rate_limit() {
+    let mut reg = InboundIpcRegistry::default();
+    let endpoint = reg
+        .register_action(registration("desk-1", true, true))
+        .expect("register");
+    assert_eq!(
+        reg.submit(&inbound_call(&endpoint, vec!["short"], 1_000)),
+        InboundAck::Accepted
+    );
+    assert_eq!(
+        reg.submit(&inbound_call(
+            &endpoint,
+            vec!["short"],
+            1_000 + DEFAULT_INBOUND_MIN_INTERVAL_MS - 1
+        )),
+        InboundAck::Denied {
+            reason: IpcPolicyError::RateLimited
+        }
+    );
+    assert_eq!(
+        reg.submit(&inbound_call(
+            &endpoint,
+            vec!["short"],
+            1_000 + DEFAULT_INBOUND_MIN_INTERVAL_MS
+        )),
         InboundAck::Accepted
     );
 }

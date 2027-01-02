@@ -158,6 +158,18 @@ fn timer_token_checks_key_and_revision_and_preserves_cooldown_across_reload() {
         .expect("allowed");
     assert!(enforcer.accept_result(&ticket, result_meta(4, 100_050, 50, 24)));
 
+    let missing_rev_req = DispatchRequest {
+        timer_revision: None,
+        ..timer_req(1)
+    };
+    let missing_rev_tok = issue_timer(&mut enforcer, p1_timer(1, "refresh", 7));
+    assert_eq!(
+        enforcer
+            .authorize_dispatch(&missing_rev_req, missing_rev_tok, 110_000)
+            .err(),
+        Some(PolicyError::InvalidProvenance)
+    );
+
     enforcer.replace_placement("p1", 2);
     let after_reload = issue_timer(&mut enforcer, p1_timer(2, "refresh", 7));
     assert_eq!(
@@ -166,6 +178,47 @@ fn timer_token_checks_key_and_revision_and_preserves_cooldown_across_reload() {
             .err(),
         Some(PolicyError::Cooldown)
     );
+}
+
+#[test]
+fn lifecycle_transitions_prune_pending_tokens_and_prevent_resurrection() {
+    let mut enforcer = PolicyEnforcer::default();
+    enforcer.activate_placement("p1", 1);
+    let stale_act = enforcer
+        .issue_activation_token("p1", 1, "play-btn")
+        .expect("act");
+    let stale_timer = issue_timer(&mut enforcer, p1_timer(1, "refresh", 7));
+    assert_eq!(enforcer.pending_token_counts(), (1, 1));
+
+    enforcer.disable_placement("p1");
+    assert_eq!(enforcer.pending_token_counts(), (0, 0));
+
+    enforcer.activate_placement("p1", 1);
+    assert_eq!(
+        enforcer
+            .authorize_dispatch(
+                &base_req("p1", 1, "k1"),
+                DispatchProvenance::Activation(stale_act),
+                1_000
+            )
+            .err(),
+        Some(PolicyError::InvalidProvenance)
+    );
+    assert_eq!(
+        enforcer
+            .authorize_dispatch(&timer_req(1), stale_timer, 1_000)
+            .err(),
+        Some(PolicyError::InvalidProvenance)
+    );
+
+    let _ = enforcer.issue_activation_token("p1", 1, "play-btn");
+    let _ = issue_timer(&mut enforcer, p1_timer(1, "refresh", 7));
+    enforcer.replace_placement("p1", 2);
+    assert_eq!(enforcer.pending_token_counts(), (0, 0));
+
+    let _ = enforcer.issue_activation_token("p1", 2, "play-btn");
+    enforcer.remove_placement("p1");
+    assert_eq!(enforcer.pending_token_counts(), (0, 0));
 }
 
 #[test]

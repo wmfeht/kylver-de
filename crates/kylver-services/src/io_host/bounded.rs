@@ -18,6 +18,7 @@ const CHUNK_BYTES: usize = 4096;
 pub(crate) enum BoundedExitReason {
     Exited,
     TimedOut,
+    DrainTimedOut,
     Overflowed,
     Cancelled,
 }
@@ -127,7 +128,7 @@ impl PumpState {
 
     fn on_deadline(&mut self) {
         self.reason = if self.exited {
-            BoundedExitReason::Exited
+            BoundedExitReason::DrainTimedOut
         } else {
             BoundedExitReason::TimedOut
         };

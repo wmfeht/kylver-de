@@ -35,12 +35,14 @@ fn bwrap_args_enforce_isolation_and_optional_proc() {
     fs::create_dir(tmp.path().join("lib")).expect("lib");
     fs::create_dir(tmp.path().join("bin")).expect("bin");
     let args = build_bwrap_args(profile, tmp.path());
+    let usr_bind = tmp.path().to_string_lossy().into_owned();
     for flag in [
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
         "--clearenv",
         "--ro-bind",
+        usr_bind.as_str(),
         "--tmpfs",
         "--dev",
         "--proc",
@@ -100,7 +102,13 @@ async fn runner_fails_closed_for_missing_profile_and_invalid_bwrap() {
     let link = tmp.path().join("bwrap-link");
     std::os::unix::fs::symlink(BWRAP_PATH, &link).expect("symlink");
     let link_runner = BwrapDesktopProcessRunner::with_paths(link, Path::new("/usr").into());
-    let out = link_runner.run(uptime_request(), rx).await;
+    let out = link_runner.run(uptime_request(), rx.clone()).await;
+    assert!(!out.ok);
+    assert_eq!(out.error.as_deref(), Some("sandbox_unavailable"));
+
+    let non_canonical = std::path::PathBuf::from("/usr/bin/./bwrap");
+    let nc_runner = BwrapDesktopProcessRunner::with_paths(non_canonical, Path::new("/usr").into());
+    let out = nc_runner.run(uptime_request(), rx).await;
     assert!(!out.ok);
     assert_eq!(out.error.as_deref(), Some("sandbox_unavailable"));
 }
@@ -179,6 +187,23 @@ async fn bounded_process_enforces_cancel_and_nonzero_exit() {
     .expect("nonzero run");
     assert_eq!(failed.reason, BoundedExitReason::Exited);
     assert_eq!(failed.exit_code, Some(7));
+}
+
+#[tokio::test]
+async fn bounded_process_reports_drain_timeout_when_pipe_stays_open() {
+    let (_tx, rx) = watch::channel(false);
+    let done = run_bounded_process(BoundedProcessSpec {
+        command: sh_command("printf 'partial'; (sleep 2) & exit 0"),
+        timeout: Duration::from_secs(2),
+        max_output_bytes: 1_024,
+        cancel: rx,
+    })
+    .await
+    .expect("drain timeout run");
+    assert_eq!(done.reason, BoundedExitReason::DrainTimedOut);
+    assert_eq!(done.exit_code, None);
+    assert!(done.stdout.is_empty());
+    assert!(done.stderr.is_empty());
 }
 
 #[tokio::test]

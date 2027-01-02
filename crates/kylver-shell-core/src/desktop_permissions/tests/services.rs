@@ -145,4 +145,24 @@ fn media_now_playing_is_read_only_and_handles_unavailable_or_unknown() {
         project_service("unknown.scope", &sources, GrantDecision::Granted),
         ServiceProjection::Denied { scope: "unknown" }
     );
+
+    for bad_pct in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut power = sample_power();
+        power.battery.percentage = bad_pct;
+        let bad_sources = ServiceSources {
+            power: Some(&power),
+            sample_ms: 500,
+            ..ServiceSources::default()
+        };
+        assert_eq!(
+            project_service(
+                SERVICE_SCOPE_POWER_BATTERY,
+                &bad_sources,
+                GrantDecision::Granted
+            ),
+            ServiceProjection::Unavailable {
+                scope: SERVICE_SCOPE_POWER_BATTERY
+            }
+        );
+    }
 }
