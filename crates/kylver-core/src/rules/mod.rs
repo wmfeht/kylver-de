@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_tokens::rules::{
-    HdrRuleSection, PlacementRuleSection, TransparencyRuleSection, WindowRule, WindowRuleMatch,
+    HdrRuleSection, PlacementRuleSection, RuleSourceLayer, TransparencyRuleSection, WindowRule,
+    WindowRuleMatch,
 };
 
 use crate::{
@@ -9,6 +10,8 @@ use crate::{
     hdr::match_pattern,
 };
 
+#[cfg(test)]
+mod precedence_tests;
 #[cfg(test)]
 mod tests;
 mod transparency;
@@ -30,12 +33,14 @@ pub struct WindowRuleInput<'a> {
     pub is_modal: bool,
 }
 
+// Derived `Ord` compares fields in declaration order, which defines rule precedence.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnifiedRuleRank {
+    pub source_layer: RuleSourceLayer,
+    pub priority: i32,
     pub tag_tier: u8,
     pub tier: u8,
     pub output_scoped: bool,
-    pub priority: i32,
     pub filename: String,
 }
 
@@ -106,10 +111,11 @@ pub fn match_window_rule(rule: &WindowRule, input: WindowRuleInput<'_>) -> Optio
         return None;
     }
     Some(UnifiedRuleRank {
+        source_layer: rule.layer,
+        priority: rule.priority(),
         tag_tier: matcher.tag_specificity_tier(),
         tier: matcher.specificity_tier(),
         output_scoped,
-        priority: rule.priority(),
         filename: rule.filename.clone(),
     })
 }
