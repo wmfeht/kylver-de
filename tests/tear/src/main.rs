@@ -6,6 +6,7 @@ mod compositor_core;
 mod config_theme_tz;
 mod core_decorations;
 mod core_overview;
+mod desktop_luau_elm;
 mod desktop_mesh_wire;
 mod external_sync_hardware;
 mod keybinds;
@@ -46,6 +47,7 @@ fn main() {
         Box::new(tokens_loader::TokensLoaderTest),
         Box::new(core_decorations::CoreDecorationsTest),
         Box::new(core_overview::CoreOverviewTest),
+        Box::new(desktop_luau_elm::DesktopLuauElmTest),
         Box::new(desktop_mesh_wire::DesktopMeshWireTest),
         Box::new(protocol_ipc::ProtocolIpcTest),
         Box::new(luau_other_layouts::LuauOtherLayoutsTest),
