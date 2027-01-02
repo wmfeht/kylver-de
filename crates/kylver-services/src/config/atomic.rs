@@ -11,8 +11,16 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Service
     write_file_atomic_inner(path, bytes, false)
 }
 
-pub(crate) fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+pub fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     write_file_atomic_inner(path, bytes, true)
+}
+
+pub fn parse_toml<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, ServiceError> {
+    toml::from_str(raw).map_err(ServiceError::Toml)
+}
+
+pub fn format_toml_pretty<T: serde::Serialize>(value: &T) -> Result<String, ServiceError> {
+    toml::to_string_pretty(value).map_err(ServiceError::TomlSerialize)
 }
 
 #[cfg(unix)]

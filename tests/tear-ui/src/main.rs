@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod desktop_permissions;
 mod kit_scrollbar;
 mod local_box;
 mod settings_state;
@@ -18,6 +19,7 @@ fn main() {
         Box::new(shell_core::ShellCoreTest),
         Box::new(shell_overlays::ShellOverlaysTest),
         Box::new(kit_scrollbar::KitScrollbarTest),
+        Box::new(desktop_permissions::DesktopPermissionsTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-ui host error: {err}");

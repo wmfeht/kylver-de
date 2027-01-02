@@ -14,8 +14,8 @@ use crate::ServiceError;
 pub const DEFAULT_PROCESS_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_PROCESS_TIMEOUT_MS: u64 = 30_000;
 const MAX_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
-const POST_KILL_WAIT_GRACE: Duration = Duration::from_millis(500);
+pub(super) const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+pub(super) const POST_KILL_WAIT_GRACE: Duration = Duration::from_millis(500);
 
 #[must_use]
 pub(super) fn clamped_process_timeout(timeout_ms: Option<u64>) -> Duration {
@@ -34,31 +34,36 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct ProcessGroupGuard {
+pub(super) struct ProcessGroupGuard {
     pgid: Option<i32>,
     armed: bool,
 }
 
 impl ProcessGroupGuard {
-    fn new(child: &tokio::process::Child) -> Self {
+    pub(super) fn new(child: &tokio::process::Child) -> Self {
         Self {
             pgid: child.id().and_then(|id| i32::try_from(id).ok()),
             armed: true,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn kill(&mut self) {
+        if self.armed
+            && let Some(raw_pid) = self.pgid
+        {
+            kill_process_group_id(raw_pid);
+        }
+        self.armed = false;
+    }
+
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(raw_pid) = self.pgid
-        {
-            kill_process_group_id(raw_pid);
-        }
+        self.kill();
     }
 }
 
@@ -223,7 +228,7 @@ fn kill_process_group_id(raw_pid: i32) {
 #[cfg(not(unix))]
 fn kill_process_group_id(_raw_pid: i32) {}
 
-fn kill_process_tree(child: &tokio::process::Child) {
+pub(super) fn kill_process_tree(child: &tokio::process::Child) {
     if let Some(raw_pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
         kill_process_group_id(raw_pid);
     }
