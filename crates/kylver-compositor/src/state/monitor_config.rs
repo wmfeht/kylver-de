@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::KylverState;
-use super::display_transaction::{pending_change_from_summary, topology_from_summary};
+use super::display_transaction::pending_change_from_summary;
 
 pub type HdrCapabilityResolver = Box<dyn Fn(OutputId, &OutputSummary, bool) -> bool>;
 
@@ -575,8 +575,7 @@ impl KylverState {
             if let Some(managed) = self.outputs.get_mut(id) {
                 managed.pending_change = Some(pending_change_from_summary(&updated));
             }
-            let topology = topology_from_summary(&updated);
-            self.persist_display_output(id, &topology, HdrPersistence::Save(false));
+            self.persist_observed_display_output(id, &updated, HdrPersistence::Save(false));
         }
         self.set_output_hdr_active(id, false);
         self.notify_color_management_output_changed(id);

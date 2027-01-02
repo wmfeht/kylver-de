@@ -14,8 +14,8 @@ use std::time::Instant;
 pub use apply::{DisplayApply, DisplayEdit, HdrPersistence};
 pub use countdown::{ConfirmationCountdown, DISPLAY_CONFIRMATION_TIMEOUT};
 pub use popover::{
-    HdrPopoverCoordinator, HdrPopoverEvent, HdrPopoverRequest, HdrPopoverTarget, HdrPopoverVerb,
-    HdrPromptStatus,
+    HdrNoticePlacement, HdrPopoverCoordinator, HdrPopoverEvent, HdrPopoverRequest,
+    HdrPopoverTarget, HdrPopoverVerb, HdrPromptStatus,
 };
 pub use topology::{DisplayMode, DisplayTopology, OutputDiff, OutputTopology};
 
@@ -123,6 +123,7 @@ pub struct DisplayTransaction<P> {
     settled_siblings: Option<SettledSiblings>,
     session_active: bool,
     revision: u64,
+    rollbacks: u64,
     prompt_generation: u64,
 }
 
@@ -135,6 +136,7 @@ impl<P> Default for DisplayTransaction<P> {
             settled_siblings: None,
             session_active: true,
             revision: 0,
+            rollbacks: 0,
             prompt_generation: 0,
         }
     }
@@ -184,6 +186,11 @@ impl<P: Clone + PartialEq> DisplayTransaction<P> {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    #[must_use]
+    pub const fn rollback_count(&self) -> u64 {
+        self.rollbacks
     }
 
     #[must_use]
@@ -240,6 +247,11 @@ impl<P: Clone + PartialEq> DisplayTransaction<P> {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn record_rollback(&mut self) {
+        self.bump();
+        self.rollbacks = self.rollbacks.wrapping_add(1);
+    }
+
     fn participants(&self) -> BTreeSet<OutputId> {
         let Some(staged) = &self.staged else {
             return BTreeSet::new();
@@ -288,7 +300,8 @@ impl<P: Clone + PartialEq> DisplayTransaction<P> {
         };
         let outputs = named_outputs(&staged.topology, &staged.awaiting);
         let persisted = persist_list(&staged.topology, &staged.touched, &BTreeSet::new());
-        self.commit(staged.topology, staged.touched);
+        self.committed = staged.topology;
+        self.in_flight = None;
         self.bump();
         vec![
             DisplayEffect::Persist(persisted),
@@ -327,7 +340,7 @@ impl<P: Clone + PartialEq> DisplayTransaction<P> {
         );
         let diff = staged.topology.diff(&self.committed, &staged.awaiting);
         let persisted = persist_list(&self.committed, &touched, &staged.awaiting);
-        self.bump();
+        self.record_rollback();
         vec![
             DisplayEffect::ApplyToBackend(diff),
             DisplayEffect::Persist(persisted),
@@ -393,7 +406,7 @@ impl<P: Clone + PartialEq> DisplayTransaction<P> {
             .diff(&batch.previous, &BTreeSet::from([output]));
         self.committed = batch.previous;
         let persisted = persist_list(&self.committed, &batch.touched, &BTreeSet::new());
-        self.bump();
+        self.record_rollback();
         vec![
             DisplayEffect::ApplyToBackend(diff),
             DisplayEffect::Persist(persisted),

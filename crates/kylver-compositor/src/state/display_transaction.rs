@@ -226,10 +226,13 @@ impl KylverState {
                 }
             )
         });
+        // The coordinator must hold any rollback notice before the diff can disable its output.
+        for effect in &effects {
+            self.display.popover.observe(effect);
+        }
         let mut outcome = DisplayOutcome::default();
         let mut announce = false;
         for effect in effects {
-            self.display.popover.observe(&effect);
             match effect {
                 DisplayEffect::ApplyToBackend(diff) => self.apply_display_diff(&diff, rollback),
                 DisplayEffect::Persist(saved) => self.persist_display_outputs(saved, rollback),
@@ -311,6 +314,30 @@ impl KylverState {
                 topology_from_summary(live)
             }
         }
+    }
+
+    pub(crate) fn persistable_display_summary(
+        &self,
+        id: OutputId,
+        live: &OutputSummary,
+        was_staged: bool,
+    ) -> OutputSummary {
+        let committed = self.display.transaction.committed().get(id);
+        match committed.filter(|_| was_staged) {
+            Some(topology) => summary_with_topology(live, topology),
+            None => live.clone(),
+        }
+    }
+
+    pub(super) fn persist_observed_display_output(
+        &mut self,
+        id: OutputId,
+        live: &OutputSummary,
+        hdr: HdrPersistence,
+    ) {
+        let was_staged = self.display.transaction.staged().is_some();
+        let summary = self.persistable_display_summary(id, live, was_staged);
+        self.persist_display_output(id, &topology_from_summary(&summary), hdr);
     }
 
     fn persist_display_outputs(

@@ -1083,6 +1083,7 @@ pub(super) struct DrmRuntime {
     pub(super) late_latch_timer: LateLatchTimer,
     pub(super) crtc_to_output: HashMap<(DrmNode, crtc::Handle), OutputId>,
     pub(super) overflow_connectors: BTreeMap<OutputId, (DrmNode, DiscoveredConnector)>,
+    pub(super) connector_identities: super::display_batch::ConnectorIdentities,
 
     // Load-bearing drop order: `deferred_pin_releaser`, `outputs`, `explicit_sync`, `scene`,
     // `panel_host`, and `validator_snapshot` MUST all be declared BEFORE `gpus` so every GPU pin,

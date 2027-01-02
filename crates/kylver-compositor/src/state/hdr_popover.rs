@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use kylver_core::display_transaction::HdrPopoverTarget;
+use kylver_core::display_transaction::{HdrNoticePlacement, HdrPopoverTarget};
 use kylver_core::{OutputId, WindowId};
 use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
@@ -13,6 +13,10 @@ pub(crate) const HDR_POPOVER_PIN_OPEN_DEADLINE: Duration = Duration::from_millis
 impl KylverState {
     pub(crate) fn clear_active_hdr_popover_target(&mut self) {
         self.display.popover.dismissed();
+    }
+
+    pub(crate) fn absorb_stale_hdr_popover_hide(&mut self) -> bool {
+        self.display.popover.absorb_stale_hide(Instant::now())
     }
 
     pub(crate) fn invalidate_hdr_popover(&mut self) {
@@ -72,7 +76,8 @@ impl KylverState {
         for wid in cleared_ab {
             self.notify_window_hdr_changed(wid);
         }
-        if has_unclosed_panel || self.display.popover.target().is_some() || had_ab {
+        let popover = &self.display.popover;
+        if has_unclosed_panel || popover.target().is_some() || popover.is_displaced() || had_ab {
             self.close_hdr_popover();
         }
     }
@@ -91,11 +96,17 @@ impl KylverState {
             return;
         }
         self.clear_hdr_ab_compare_and_notify();
-        self.display.popover.closed();
         if let Some(panel) = self.shell.hdr_popover_panel_mut() {
             panel.pinned_output_override = None;
             panel.pinned_open_deadline = None;
         }
+        if self.display.popover.displace() {
+            if self.shell.is_hdr_popover_visible() {
+                self.display.popover.expect_stale_hide(Instant::now());
+            }
+            return;
+        }
+        self.display.popover.closed();
         self.shell.send_hdr_popover_command("close", None, "");
     }
 
@@ -228,6 +239,7 @@ impl KylverState {
                 .flatten();
             self.dispatch_hdr_popover_command(&action, window_id_opt.map(WindowId), output_id);
         }
+        self.present_display_notice();
         let revision = self.display.transaction.revision();
         if self.display.popover.needs_snapshot(revision) && self.shell.is_hdr_popover_visible() {
             self.display.popover.snapshot_published(revision);
@@ -241,6 +253,40 @@ impl KylverState {
                 None => (None, self.focused_output().map(|out| out.info.name.clone())),
             };
             self.push_hdr_state_snapshot_for(target_win, output_name.as_deref());
+        }
+    }
+
+    // Deferred to the flush because DRM rolls back before it removes disconnected outputs.
+    fn present_display_notice(&mut self) {
+        if !self.display.popover.awaits_notice_placement() {
+            return;
+        }
+        if !self.shell.is_connected() {
+            self.abandon_display_notice();
+            return;
+        }
+        self.observe_display_topology();
+        let placement = self.display.popover.place_notice(
+            &self.display.transaction,
+            self.core.power(),
+            self.core.focused_output(),
+        );
+        match placement {
+            HdrNoticePlacement::Unchanged => {}
+            HdrNoticePlacement::Close => self.close_hdr_popover(),
+            HdrNoticePlacement::Open(output) => {
+                self.open_or_toggle_hdr_popover("open", None, Some(output));
+                if self.display.popover.target().is_none() {
+                    self.abandon_display_notice();
+                }
+            }
+        }
+    }
+
+    fn abandon_display_notice(&mut self) {
+        self.display.popover.discard_notice();
+        if self.display.popover.is_displaced() {
+            self.close_hdr_popover();
         }
     }
 

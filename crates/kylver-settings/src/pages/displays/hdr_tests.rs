@@ -413,6 +413,33 @@ fn shared_countdown_waits_for_paused_compositor_and_reports_hotplug_rollback() {
 }
 
 #[test]
+fn hotplug_banner_covers_swaps_and_leftover_differences_but_not_empty_polls() {
+    let banner_after = |mutate: fn(&mut Vec<OutputSummary>)| {
+        let (host, mut state) = new_host_and_state();
+        let baseline = host.load_displays().outputs;
+        state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
+        state.update_display_draft("eDP-1", |o| o.transform = 1);
+        state.apply_display_draft();
+        host.mutate_displays(|d| {
+            d.outputs = baseline;
+            mutate(&mut d.outputs);
+        });
+        let _ = state.poll_displays();
+        state
+            .status_banner
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with("Displays changed"))
+    };
+    assert!(!banner_after(Vec::clear));
+    assert!(banner_after(|outputs| {
+        for out in outputs.iter_mut().filter(|o| o.name == "eDP-1") {
+            out.serial = "swapped".to_owned();
+            out.transform = 2;
+        }
+    }));
+}
+
+#[test]
 fn apply_display_draft_recomputes_pre_hdr_and_surfaces_partial_failure() {
     let (host, mut state) = new_host_and_state();
 

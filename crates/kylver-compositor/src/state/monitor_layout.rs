@@ -702,6 +702,22 @@ mod tests {
     }
 
     #[test]
+    fn capability_loss_mid_countdown_persists_committed_fields() {
+        let (_tmp, _display, mut state, edp, _dp) = make_state_with_pair();
+        let _ = state
+            .apply_monitor_layout(&[MonitorLayoutEntry {
+                confirm: true,
+                ..rotation_entry("eDP-1", 0, Some(true))
+            }])
+            .expect("confirmed HDR");
+        stage_mixed_batch(&mut state);
+        assert!(state.set_output_hdr_capable(edp, false));
+        assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 1);
+        let saved = state.monitor_store.get("eDP-1").expect("saved");
+        assert_eq!((saved.transform, saved.hdr), (Some(0), false));
+    }
+
+    #[test]
     fn inactive_session_holds_the_countdown() {
         let (_tmp, _display, mut state, _edp, dp) = make_state_with_pair();
         stage_mixed_batch(&mut state);

@@ -129,20 +129,43 @@ fn commit_plan(
     resource: &ZwlrOutputConfigurationV1,
     planned: &mut [PlannedHeadUpdate],
 ) {
-    let Ok(rollback) = apply_planned_outputs(state, planned) else {
-        state.observe_display_topology();
+    if apply_and_persist(state, planned).is_err() {
         resource.failed();
         return;
-    };
-    for item in planned {
-        let previous = rollback.iter().find(|(id, _)| *id == item.output_id);
-        if previous.is_none_or(|(_, prev)| configuration_changed(prev, &item.next_summary)) {
-            persist_update(state, item);
-        }
     }
-    state.observe_display_topology();
     resource.succeeded();
     sync_outputs(state);
+}
+
+pub(super) fn apply_and_persist(
+    state: &mut KylverState,
+    planned: &mut [PlannedHeadUpdate],
+) -> Result<(), String> {
+    let was_staged = state.display_transaction().staged().is_some();
+    let applied = apply_planned_outputs(state, planned);
+    let rollback = match applied {
+        Ok(rollback) => rollback,
+        Err(err) => {
+            state.observe_display_topology();
+            return Err(err);
+        }
+    };
+    let changed: Vec<&PlannedHeadUpdate> = planned
+        .iter()
+        .filter(|item| {
+            let previous = rollback.iter().find(|(id, _)| *id == item.output_id);
+            previous.is_none_or(|(_, prev)| configuration_changed(prev, &item.next_summary))
+        })
+        .collect();
+    // Queue before observing so a rollback triggered by this batch supersedes these changes.
+    for item in &changed {
+        queue_update(state, item);
+    }
+    state.observe_display_topology();
+    for item in changed {
+        persist_update(state, item, was_staged);
+    }
+    Ok(())
 }
 
 fn configuration_changed(prev: &OutputSummary, next: &OutputSummary) -> bool {
@@ -184,9 +207,8 @@ fn preserved_hdr(state: &KylverState, next: &OutputSummary) -> bool {
         .is_some_and(|cfg| cfg.hdr)
 }
 
-fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
+fn queue_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
     let preserved_tearing = preserved_tearing(state, &item.next_summary);
-    let saved_hdr = preserved_hdr(state, &item.next_summary);
     if let Some(managed) = state.outputs.get_mut(item.output_id) {
         let mut pending = item.pending_change.clone();
         pending.tearing = preserved_tearing;
@@ -195,23 +217,26 @@ fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
         managed.info.tearing = preserved_tearing;
         managed.pending_change = Some(pending);
     }
+}
+
+fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate, was_staged: bool) {
+    let next = state.persistable_display_summary(item.output_id, &item.next_summary, was_staged);
     let saved = SavedMonitorConfig {
-        name: item.next_summary.name.clone(),
+        name: next.name.clone(),
         id: None,
-        width: Some(item.next_summary.width),
-        height: Some(item.next_summary.height),
-        refresh_mhz: Some(item.next_summary.refresh_mhz),
-        scale_120: Some(item.next_summary.scale_120),
-        transform: Some(item.next_summary.transform),
-        x: Some(item.next_summary.x),
-        y: Some(item.next_summary.y),
-        mirror_of: item.next_summary.mirror_of.clone(),
-        enabled: Some(item.next_summary.enabled),
-        serial: (!item.next_summary.serial.trim().is_empty())
-            .then(|| item.next_summary.serial.clone()),
-        tearing: preserved_tearing,
-        vrr: item.next_summary.vrr,
-        hdr: saved_hdr,
+        width: Some(next.width),
+        height: Some(next.height),
+        refresh_mhz: Some(next.refresh_mhz),
+        scale_120: Some(next.scale_120),
+        transform: Some(next.transform),
+        x: Some(next.x),
+        y: Some(next.y),
+        mirror_of: next.mirror_of.clone(),
+        enabled: Some(next.enabled),
+        serial: (!next.serial.trim().is_empty()).then(|| next.serial.clone()),
+        tearing: preserved_tearing(state, &next),
+        vrr: next.vrr,
+        hdr: preserved_hdr(state, &next),
     };
     if let Err(err) = state.monitor_store.upsert_and_save(saved) {
         warn!(error = %err, "failed to persist monitors.toml during zwlr_output_management apply");

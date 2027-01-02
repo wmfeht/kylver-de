@@ -327,6 +327,17 @@ fn backend_failure_rolls_back_in_flight_batch_until_settled() {
 }
 
 #[test]
+fn confirmed_batch_is_not_undone_by_a_later_failure() {
+    let (mut tx, now) = fixture();
+    let _ = stage_batch(&mut tx, now);
+    let staged = tx.effective().clone();
+    let _ = tx.reduce(DisplayAction::Confirm { output: DP });
+    assert!(tx.reduce(failure(HDMI)).is_empty());
+    assert_eq!(tx.committed(), &staged);
+    assert_eq!(tx.rollback_count(), 0);
+}
+
+#[test]
 fn normalized_mode_does_not_disturb_committed_mode() {
     let (mut tx, now) = fixture();
     let _ = apply(
@@ -581,6 +592,14 @@ impl Prompt {
         self.popover.opened(target, self.tx.revision());
     }
 
+    fn place(&mut self) -> HdrNoticePlacement {
+        self.popover.place_notice(&self.tx, &PowerState::new(), EDP)
+    }
+
+    fn notice_on(&self, output: OutputId) -> Option<String> {
+        self.popover.status(&self.tx, output, self.now)?.notice
+    }
+
     fn requested(&mut self) -> Vec<String> {
         self.popover
             .take_requests()
@@ -680,6 +699,68 @@ fn suppressed_prompt_only_emits_events() {
     p.feed(&effects);
     assert!(p.requested().is_empty());
     assert_eq!(p.popover.take_events().len(), 1);
+    p.run(DisplayAction::Hotplug {
+        disconnected: vec![DP],
+    });
+    assert!(!p.popover.awaits_notice_placement());
+}
+
+#[test]
+fn notice_moves_to_a_survivor_when_the_prompted_output_is_lost() {
+    let mut p = Prompt::new();
+    p.arm_both();
+    p.open(DP);
+    assert!(!p.popover.displace());
+    p.run(DisplayAction::Hotplug {
+        disconnected: vec![DP],
+    });
+    assert!(p.popover.displace());
+    p.popover.expect_stale_hide(p.now);
+    assert_eq!(p.place(), HdrNoticePlacement::Open(EDP));
+    p.open(EDP);
+    assert!(p.popover.absorb_stale_hide(p.now));
+    assert!(!p.popover.absorb_stale_hide(p.now));
+    p.popover.expect_stale_hide(p.now);
+    assert!(!p.popover.absorb_stale_hide(p.now + secs(5)));
+    assert!(!p.popover.awaits_notice_placement());
+    assert!(p.notice_on(EDP).is_some());
+    p.popover.closed();
+    assert!(p.notice_on(EDP).is_none());
+}
+
+#[test]
+fn notice_waits_for_the_session_and_for_a_survivor() {
+    let mut p = Prompt::new();
+    p.arm_both();
+    p.open(DP);
+    p.popover.closed();
+    let now = p.now;
+    p.run(DisplayAction::SessionPaused { now });
+    p.run(DisplayAction::Hotplug {
+        disconnected: vec![EDP, DP, HDMI],
+    });
+    p.popover.dismissed();
+    assert_eq!(p.place(), HdrNoticePlacement::Unchanged);
+    p.run(DisplayAction::SessionResumed { now });
+    assert_eq!(p.place(), HdrNoticePlacement::Unchanged);
+    assert!(p.popover.awaits_notice_placement());
+
+    let back = OutputId(9);
+    p.run(DisplayAction::Observe(
+        [(back, output("DP-1", 0))].into_iter().collect(),
+    ));
+    assert_eq!(p.place(), HdrNoticePlacement::Open(back));
+}
+
+#[test]
+fn displaced_popover_closes_when_its_notice_is_dropped() {
+    let mut p = Prompt::new();
+    p.arm_both();
+    p.open(DP);
+    p.run(failure(DP));
+    assert!(p.popover.displace());
+    p.popover.discard_notice();
+    assert_eq!(p.place(), HdrNoticePlacement::Close);
 }
 
 #[test]

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{DisplayEffect, DisplayTransaction};
+use super::{DisplayEffect, DisplayTopology, DisplayTransaction, OutputTopology, RollbackReason};
 use crate::geometry::WindowId;
 use crate::output::OutputId;
 use crate::power::PowerState;
+
+const STALE_HIDE_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HdrPopoverTarget {
@@ -41,12 +43,27 @@ pub struct HdrPromptStatus {
     pub notice: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrNoticePlacement {
+    Unchanged,
+    Open(OutputId),
+    Close,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum PopoverPhase {
     #[default]
     Idle,
     Open(HdrPopoverTarget),
+    Displaced,
     Closing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RollbackNotice {
+    message: String,
+    preferred: OutputId,
+    shown: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,7 +73,9 @@ pub struct HdrPopoverCoordinator {
     requests: Vec<HdrPopoverRequest>,
     announced_prompt: u64,
     prompted_output: Option<OutputId>,
-    notice: Option<String>,
+    prompt_owner: Option<OutputId>,
+    notice: Option<RollbackNotice>,
+    stale_hide_until: Option<Instant>,
     content_revision: u64,
     published: Option<(u64, u64)>,
 }
@@ -66,7 +85,7 @@ impl HdrPopoverCoordinator {
     pub const fn target(&self) -> Option<HdrPopoverTarget> {
         match self.phase {
             PopoverPhase::Open(target) => Some(target),
-            PopoverPhase::Idle | PopoverPhase::Closing => None,
+            PopoverPhase::Idle | PopoverPhase::Displaced | PopoverPhase::Closing => None,
         }
     }
 
@@ -77,20 +96,86 @@ impl HdrPopoverCoordinator {
 
     pub fn opened(&mut self, target: HdrPopoverTarget, transaction_revision: u64) {
         self.phase = PopoverPhase::Open(target);
-        self.notice = None;
+        self.drop_shown_notice();
+        if let Some(notice) = self.notice.as_mut() {
+            notice.shown = true;
+        }
         self.published = Some((transaction_revision, self.content_revision));
     }
 
     pub fn closed(&mut self) {
         self.phase = PopoverPhase::Closing;
-        self.notice = None;
+        self.stale_hide_until = None;
+        self.drop_shown_notice();
     }
 
     pub fn dismissed(&mut self) {
-        self.notice = None;
+        self.stale_hide_until = None;
+        self.drop_shown_notice();
         if matches!(self.phase, PopoverPhase::Open(_)) {
             self.phase = PopoverPhase::Idle;
         }
+    }
+
+    fn drop_shown_notice(&mut self) {
+        let _ = self.notice.take_if(|notice| notice.shown);
+    }
+
+    pub fn discard_notice(&mut self) {
+        self.notice = None;
+    }
+
+    #[must_use]
+    pub fn is_displaced(&self) -> bool {
+        self.phase == PopoverPhase::Displaced
+    }
+
+    // Closing now would race the reopen: the shell's hide acknowledgement would clear the new pin.
+    pub fn displace(&mut self) -> bool {
+        let Some(notice) = self.notice.as_mut() else {
+            return false;
+        };
+        notice.shown = false;
+        self.phase = PopoverPhase::Displaced;
+        true
+    }
+
+    // The shell hides the popover itself when its wl_output goes away, and that hide can
+    // arrive after the popover has already been reopened elsewhere.
+    pub fn expect_stale_hide(&mut self, now: Instant) {
+        self.stale_hide_until = Some(now + STALE_HIDE_WINDOW);
+    }
+
+    pub fn absorb_stale_hide(&mut self, now: Instant) -> bool {
+        self.stale_hide_until
+            .take()
+            .is_some_and(|deadline| now < deadline)
+    }
+
+    #[must_use]
+    pub fn awaits_notice_placement(&self) -> bool {
+        self.is_displaced() || self.notice.as_ref().is_some_and(|notice| !notice.shown)
+    }
+
+    pub fn place_notice<P: Clone + PartialEq>(
+        &mut self,
+        transaction: &DisplayTransaction<P>,
+        power: &PowerState,
+        fallback: OutputId,
+    ) -> HdrNoticePlacement {
+        let idle = if self.is_displaced() {
+            HdrNoticePlacement::Close
+        } else {
+            HdrNoticePlacement::Unchanged
+        };
+        let Some(notice) = self.notice.as_ref().filter(|notice| !notice.shown) else {
+            return idle;
+        };
+        if !transaction.is_session_active() {
+            return idle;
+        }
+        notice_target(transaction.committed(), power, [notice.preferred, fallback])
+            .map_or(idle, HdrNoticePlacement::Open)
     }
 
     pub fn shown(&mut self) {
@@ -164,16 +249,25 @@ impl HdrPopoverCoordinator {
                 self.push_events(outputs, *remaining_secs, "");
             }
             DisplayEffect::Settled { outputs, rollback } => {
-                let notice = rollback.as_ref().and_then(|r| r.notice());
-                self.notice = notice
-                    .filter(|_| self.target().is_some())
-                    .map(str::to_owned);
+                let notice = rollback.as_ref().and_then(RollbackReason::notice);
+                self.retain_notice(notice);
                 self.push_events(outputs, 0, notice.unwrap_or_default());
             }
             DisplayEffect::ApplyToBackend(_)
             | DisplayEffect::Persist(_)
             | DisplayEffect::Rejected(_) => {}
         }
+    }
+
+    fn retain_notice(&mut self, message: Option<&str>) {
+        let open = self.target().map(|target| target.output);
+        self.notice = message
+            .zip(open.or(self.prompt_owner))
+            .map(|(message, preferred)| RollbackNotice {
+                message: message.to_owned(),
+                preferred,
+                shown: open.is_some(),
+            });
     }
 
     fn push_events(&mut self, outputs: &[(OutputId, String)], remaining_secs: u8, error: &str) {
@@ -195,11 +289,13 @@ impl HdrPopoverCoordinator {
     ) {
         let Some(staged) = transaction.staged() else {
             self.prompted_output = None;
+            self.prompt_owner = None;
             return;
         };
         let (Some(prompt), Some(target)) = (staged.prompt, transaction.prompt_target(power)) else {
             return;
         };
+        self.prompt_owner = Some(target);
         let retarget = self
             .prompted_output
             .is_some_and(|id| !staged.awaiting.contains(&id));
@@ -248,11 +344,15 @@ impl HdrPopoverCoordinator {
         now: Instant,
     ) -> Option<HdrPromptStatus> {
         let Some(staged) = transaction.staged() else {
-            let notice = self.notice.clone()?;
+            let notice = self.notice.as_ref().filter(|notice| notice.shown)?;
             return Some(HdrPromptStatus {
-                output_name: transaction.committed().get(output)?.name.clone(),
+                output_name: transaction
+                    .committed()
+                    .get(output)
+                    .map(|out| out.name.clone())
+                    .unwrap_or_default(),
                 remaining_secs: 0,
-                notice: Some(notice),
+                notice: Some(notice.message.clone()),
             });
         };
         let shown = if staged.awaiting.contains(&output) {
@@ -266,6 +366,27 @@ impl HdrPopoverCoordinator {
             notice: None,
         })
     }
+}
+
+fn notice_target<P: Clone + PartialEq>(
+    topology: &DisplayTopology<P>,
+    power: &PowerState,
+    preferred: [OutputId; 2],
+) -> Option<OutputId> {
+    let candidates: Vec<OutputId> = preferred
+        .into_iter()
+        .chain(topology.iter().map(|(id, _)| id))
+        .filter(|&id| topology.get(id).is_some_and(OutputTopology::is_independent))
+        .collect();
+    candidates
+        .iter()
+        .find(|&&id| {
+            topology
+                .desired_power(id, power)
+                .is_some_and(|desired| !desired.is_clamshell_disabled())
+        })
+        .or_else(|| candidates.first())
+        .copied()
 }
 
 impl HdrPopoverVerb {

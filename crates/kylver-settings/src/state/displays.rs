@@ -433,17 +433,18 @@ impl SettingsState {
         changed |= sync_pending_countdown(pending, max_hdr_secs);
         changed |= recompute_local_non_hdr_flag(pending, &self.displays.outputs);
 
-        if pending.compositor_hdr_outputs.is_empty() && !pending.has_local_non_hdr_changes {
+        let settled = pending.compositor_hdr_outputs.is_empty();
+        let finished = settled && !pending.has_local_non_hdr_changes;
+        if finished {
             self.display_revert_pending = None;
-            if hotplug_rolled_back(&prev_compositor, prev_live, &self.displays.outputs) {
-                self.set_status_banner_for_page(
-                    "Displays changed; unconfirmed display settings were reverted".to_owned(),
-                    super::SettingsPage::Displays,
-                );
-            }
-            return true;
         }
-        changed
+        if settled && hotplug_rolled_back(&prev_compositor, prev_live, &self.displays.outputs) {
+            self.set_status_banner_for_page(
+                "Displays changed; unconfirmed display settings were reverted".to_owned(),
+                super::SettingsPage::Displays,
+            );
+        }
+        changed || finished
     }
 
     fn record_entering_hdr_outputs(
@@ -990,11 +991,16 @@ fn hotplug_rolled_back(
     prev_live: &[OutputSummary],
     live: &[OutputSummary],
 ) -> bool {
-    let names = |outputs: &[OutputSummary]| -> BTreeSet<String> {
-        outputs.iter().map(|o| o.name.clone()).collect()
+    let identities = |outputs: &[OutputSummary]| -> BTreeSet<[String; 4]> {
+        outputs
+            .iter()
+            .map(|o| [&o.name, &o.make, &o.model, &o.serial].map(String::clone))
+            .collect()
     };
+    // A failed IPC poll also yields an empty list.
     !settled.is_empty()
-        && names(prev_live) != names(live)
+        && !live.is_empty()
+        && identities(prev_live) != identities(live)
         && !live
             .iter()
             .any(|o| settled.contains(&o.name) && o.hdr_enabled)
