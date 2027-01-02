@@ -397,6 +397,15 @@ fn isolated_target_pool_requires_exact_size_and_evicts_unused_under_budget() {
     assert!(tight_pool.allocated_bytes() <= tight_pool.budget_bytes());
 }
 
+fn sample_summary(outcome: &DesktopTrackSampleOutcome) -> (bool, u64, &[u16], &[WireRect]) {
+    (
+        outcome.has_active_tracks,
+        outcome.completed_tracks_mask,
+        &outcome.damaged_widgets,
+        &outcome.damage_rects,
+    )
+}
+
 #[test]
 fn retained_plane_tracks_damage_privacy_and_gpu_reset() {
     let rect = WireRect::new(10.0, 20.0, 200.0, 200.0);
@@ -406,19 +415,14 @@ fn retained_plane_tracks_damage_privacy_and_gpu_reset() {
     assert_eq!(plane.visible_widget_mask(), 1);
 
     let mid = plane.sample_tracks(600, 1, false);
-    assert!(mid.has_active_tracks);
-    assert_eq!(mid.completed_tracks_mask, 0);
-    assert_eq!(mid.damage_rects, vec![rect]);
+    assert_eq!(sample_summary(&mid), (true, 0, &[0][..], &[rect][..]));
     assert!((mid.sampled_values[0] - 0.5).abs() < 1e-3);
 
     let done = plane.sample_tracks(1200, 1, false);
-    assert!(!done.has_active_tracks);
-    assert_eq!(done.completed_tracks_mask, 1);
-    assert_eq!(done.damage_rects, vec![rect]);
+    assert_eq!(sample_summary(&done), (false, 1, &[0][..], &[rect][..]));
 
     let idle = plane.sample_tracks(1300, 1, false);
-    assert!(!idle.has_active_tracks);
-    assert!(idle.damage_rects.is_empty());
+    assert_eq!(sample_summary(&idle), (false, 1, &[][..], &[][..]));
 
     let mut rev2 = rev;
     rev2.header.scene_seq = 2;
@@ -434,6 +438,22 @@ fn retained_plane_tracks_damage_privacy_and_gpu_reset() {
     plane.clear_sensitive_for_lock();
     assert!(!plane.has_private_widgets());
     assert!(plane.widgets().is_empty());
+}
+
+#[test]
+fn hidden_widget_track_completion_defers_damage_and_completion_until_reveal() {
+    let rect = WireRect::new(10.0, 20.0, 200.0, 200.0);
+    let mut plane = RetainedDesktopPlane::from_revision(sample_revision(rect)).expect("plane");
+
+    let hidden_done = plane.sample_tracks(1200, 0, false);
+    assert_eq!(sample_summary(&hidden_done), (false, 0, &[][..], &[][..]));
+
+    let revealed = plane.sample_tracks(1300, 1, false);
+    assert_eq!(sample_summary(&revealed), (false, 1, &[0][..], &[rect][..]));
+    assert!((revealed.sampled_values[0] - 1.0).abs() < 1e-3);
+
+    let settled = plane.sample_tracks(1400, 1, false);
+    assert_eq!(sample_summary(&settled), (false, 1, &[][..], &[][..]));
 }
 
 fn render_mesh_target(

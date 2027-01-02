@@ -98,7 +98,10 @@ pub(super) fn attach(
     );
 }
 
-fn ack_superseded_and_pending(panel: &mut ShellPanelRecord, resource: &KylverShellPanelV1) {
+pub(super) fn ack_superseded_and_pending(
+    panel: &mut ShellPanelRecord,
+    resource: &KylverShellPanelV1,
+) {
     for old in panel.superseded_atlas_commits.drain(..) {
         if resource.is_alive() {
             resource.frame_done(old.slot_idx, old.frame_seq);

@@ -208,6 +208,11 @@ impl RetainedDesktopPlane {
             sampled_values: Vec::with_capacity(self.tracks.len()),
         };
         for (idx, track) in self.tracks.iter().enumerate() {
+            if !slot_is_visible(visible_mask, track.widget_slot) {
+                let cached = self.last_track_values.get(idx).copied().unwrap_or(f32::NAN);
+                outcome.sampled_values.push(cached);
+                continue;
+            }
             let sample = eval_wire_track(track, now_ms, reduced_motion);
             let value_changed = update_cached_value(&mut self.last_track_values, idx, sample.value);
             outcome.sampled_values.push(sample.value);
@@ -215,10 +220,9 @@ impl RetainedDesktopPlane {
                 mark_completed_bit(&mut outcome.completed_tracks_mask, idx, sample.completed);
             apply_visible_track_sample(
                 &self.widgets,
-                TrackVisibilityCtx {
+                TrackDamageCtx {
                     widget_slot: track.widget_slot,
-                    visible_mask,
-                    sample,
+                    active: sample.active,
                     dirty: sample.active || value_changed || newly_completed,
                 },
                 &mut outcome,
@@ -365,22 +369,18 @@ fn slot_is_visible(visible_mask: u64, widget_slot: u16) -> bool {
     widget_slot < 64 && (visible_mask & (1_u64 << widget_slot)) != 0
 }
 
-struct TrackVisibilityCtx {
+struct TrackDamageCtx {
     widget_slot: u16,
-    visible_mask: u64,
-    sample: TrackSample,
+    active: bool,
     dirty: bool,
 }
 
 fn apply_visible_track_sample(
     widgets: &[DesktopWidgetRecord],
-    ctx: TrackVisibilityCtx,
+    ctx: TrackDamageCtx,
     outcome: &mut DesktopTrackSampleOutcome,
 ) {
-    if !slot_is_visible(ctx.visible_mask, ctx.widget_slot) {
-        return;
-    }
-    outcome.has_active_tracks |= ctx.sample.active;
+    outcome.has_active_tracks |= ctx.active;
     if !ctx.dirty || outcome.damaged_widgets.contains(&ctx.widget_slot) {
         return;
     }

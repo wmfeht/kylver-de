@@ -571,8 +571,8 @@ impl ShellProtocolState {
     pub fn clear_sensitive_desktop_buffers_for_lock(&mut self) {
         for panel in self.panels.values_mut() {
             if panel.role == PanelRole::Desktop {
-                panel.pending_commit = None;
-                panel.superseded_atlas_commits.clear();
+                let resource = panel.resource.clone();
+                super::frames::ack_superseded_and_pending(panel, &resource);
                 panel.wants_next_frame = false;
                 if let Some(ref mut desktop) = panel.desktop {
                     desktop.clear_for_lock();

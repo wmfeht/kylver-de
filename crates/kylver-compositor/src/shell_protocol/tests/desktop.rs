@@ -569,3 +569,69 @@ fn desktop_commit_during_lock_is_rejected_without_retaining_scene() {
     assert_eq!(client.frame_dones.len(), 1);
     assert!(!state.needs_redraw);
 }
+
+#[test]
+fn session_lock_acks_pending_and_superseded_desktop_commits() {
+    let (mut display, mut state, conn, mut queue, mut client) = setup_desktop_session(22);
+    state.track_renderer_buffers = true;
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("compositor");
+    let mgr = client.manager.clone().expect("manager");
+    let surface = comp.create_surface(&qh, ());
+    let panel = mgr.create_panel(
+        &surface,
+        None,
+        ClientRole::Desktop,
+        ClientLayer::Bottom,
+        "lock-ack-desktop".to_owned(),
+        &qh,
+        (),
+    );
+    let layout = RingLayout::from_region_spec(RingRegionSpec {
+        max_instances: 8,
+        atlas_width: 32,
+        atlas_max_height: 32,
+        image_region_bytes: 0,
+        desktop_region_bytes: 8192,
+    })
+    .expect("v3 layout");
+    let writer = ShmRingWriter::create("dw989-lock-ack-ring", layout).expect("ring");
+    let fd = writer.try_clone_fd().expect("clone fd");
+    panel.attach_ring(fd.as_fd(), writer.byte_size_u32());
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    let payload = encode_scene_revision(&sample_desktop_scene(1, 1, false)).expect("encode");
+    let payload2 = encode_scene_revision(&sample_desktop_scene(2, 1, false)).expect("encode 2");
+    writer
+        .write_slot_desktop_payload(0, 0, &payload)
+        .expect("write 0");
+    writer
+        .write_slot_desktop_payload(1, 0, &payload2)
+        .expect("write 1");
+    panel.commit_desktop_scene(0, 1, 1, 1, 1, 0, payload.len() as u32, 0, 0, 1, 32, 32);
+    panel.commit_desktop_scene(1, 2, 2, 1, 1, 0, payload2.len() as u32, 0, 1, 2, 32, 32);
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert!(client.frame_dones.is_empty());
+
+    state.dispatch(kylver_core::Action::LockSession);
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert_eq!(client.frame_dones, vec![(0, 1), (1, 2)]);
+    let rec = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == "lock-ack-desktop")
+        .expect("panel");
+    assert!(rec.pending_commit.is_none());
+    assert!(rec.superseded_atlas_commits.is_empty());
+}
