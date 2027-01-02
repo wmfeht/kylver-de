@@ -544,10 +544,10 @@ fn control_requests_maximize_minimize_fullscreen_activate_close_and_rect() {
             .contains(&ToplevelState::Maximized)
     );
 
-    // Minimize / unminimize bridged to stash.
     h_a.set_minimized();
     pump_two(&mut display, &mut state, &mut app, &mut obs);
-    assert!(state.core.window(win_a).expect("win_a").stashed);
+    let minimized = state.core.window(win_a).expect("win_a");
+    assert!(minimized.minimized && !minimized.stashed);
     assert!(
         obs.state
             .by_title("Alpha")
@@ -556,7 +556,7 @@ fn control_requests_maximize_minimize_fullscreen_activate_close_and_rect() {
     );
     h_a.unset_minimized();
     pump_two(&mut display, &mut state, &mut app, &mut obs);
-    assert!(!state.core.window(win_a).expect("win_a").stashed);
+    assert!(!state.core.window(win_a).expect("win_a").is_hidden());
     assert!(
         !obs.state
             .by_title("Alpha")
@@ -710,7 +710,7 @@ fn lockscreen_closed_handle_stop_and_disconnect_safety() {
     pump_two(&mut display, &mut state, &mut app, &mut obs);
     let locked_win = state.core.window(win_a).expect("win_a");
     assert!(!locked_win.maximized);
-    assert!(!locked_win.stashed);
+    assert!(!locked_win.is_hidden());
     assert!(!locked_win.fullscreen);
     assert_eq!(state.core.focused_window(), None);
     assert_eq!(app.state.closed_count, 0);
@@ -760,7 +760,7 @@ fn lockscreen_closed_handle_stop_and_disconnect_safety() {
 }
 
 #[test]
-fn unchanged_metadata_commit_does_not_emit_done_and_limbo_blocks_unstash() {
+fn unchanged_metadata_commit_does_not_emit_done_and_limbo_blocks_restore() {
     let (mut display, mut state) = new_state("kylver-wlr-ft-noop-limbo");
     let (_app_srv, mut app, _app_reg) =
         connect_client(&display, ClientState::default(), AppClient::default());
@@ -788,15 +788,19 @@ fn unchanged_metadata_commit_does_not_emit_done_and_limbo_blocks_unstash() {
         .expect("steady handle");
     h_a.set_minimized();
     pump_two(&mut display, &mut state, &mut app, &mut obs);
-    assert!(state.core.window(win_a).expect("stashed").stashed);
+    assert!(state.core.window(win_a).expect("minimized").minimized);
 
     state.remove_output(only_out);
     pump_two(&mut display, &mut state, &mut app, &mut obs);
     h_a.unset_minimized();
     pump_two(&mut display, &mut state, &mut app, &mut obs);
     assert!(
-        state.core.window(win_a).expect("remains stashed").stashed,
-        "must not unstash into stale focused_output when no independent output exists"
+        state
+            .core
+            .window(win_a)
+            .expect("remains minimized")
+            .minimized,
+        "must not restore into stale focused_output when no independent output exists"
     );
 }
 

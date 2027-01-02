@@ -199,7 +199,7 @@ fn apply_effect_set_fullscreen(ctx: &mut ReduceCtx<'_, '_>, fs_id: WindowId, ful
         .state
         .windows
         .get_mut(&fs_id)
-        .filter(|w| !w.stashed && w.fullscreen != fullscreen)
+        .filter(|w| !w.is_hidden() && w.fullscreen != fullscreen)
         .map(|w| {
             w.fullscreen = fullscreen;
             w.workspace_key()
@@ -233,7 +233,7 @@ fn apply_effect_focus(state: &mut CompositorState, focus_id: Option<WindowId>) {
     let valid = state
         .windows
         .get(&focus_id)
-        .is_some_and(|w| !w.stashed && w.workspace_key() == focused_key);
+        .is_some_and(|w| !w.is_hidden() && w.workspace_key() == focused_key);
     if valid {
         state.focused = Some(focus_id);
     }
@@ -514,7 +514,7 @@ fn active_tiled_move_workspace(state: &CompositorState) -> Option<WorkspaceKey> 
     state
         .windows
         .get(window)
-        .filter(|w| !w.stashed && !w.floating)
+        .filter(|w| !w.is_hidden() && !w.floating)
         .map(WindowState::workspace_key)
 }
 
@@ -546,8 +546,8 @@ fn active_preview_swap(state: &CompositorState) -> Option<PreviewSwap> {
 }
 
 fn is_valid_preview_swap_pair(w: &WindowState, t: &WindowState) -> bool {
-    let w_tiled = !w.stashed && !w.floating;
-    let t_tiled = !t.stashed && !t.floating;
+    let w_tiled = !w.is_hidden() && !w.floating;
+    let t_tiled = !t.is_hidden() && !t.floating;
     w_tiled && t_tiled && w.workspace_key() == t.workspace_key()
 }
 
@@ -636,7 +636,7 @@ fn apply_computed_poses(
         let Some(win) = state.windows.get_mut(&id) else {
             continue;
         };
-        if win.stashed || win.workspace_key() != key {
+        if win.is_hidden() || win.workspace_key() != key {
             continue;
         }
         if win.floating {
@@ -774,11 +774,11 @@ fn apply_fallback_floating_poses(
 }
 
 fn is_fallback_floating_candidate(win: &WindowState, key: WorkspaceKey) -> bool {
-    !win.stashed && win.workspace_key() == key && win.floating && !win.fullscreen
+    !win.is_hidden() && win.workspace_key() == key && win.floating && !win.fullscreen
 }
 
 fn is_fullscreen_on_workspace(win: &WindowState, key: WorkspaceKey) -> bool {
-    !win.stashed && win.workspace_key() == key && win.fullscreen
+    !win.is_hidden() && win.workspace_key() == key && win.fullscreen
 }
 
 fn apply_fullscreen_poses(state: &mut CompositorState, key: WorkspaceKey, out_rect: Rect) {

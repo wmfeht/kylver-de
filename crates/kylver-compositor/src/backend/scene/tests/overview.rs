@@ -304,6 +304,11 @@ fn off_workspace_and_stashed_cards_receive_labels_on_frame_zero_fade_in() {
     let _w_ws1 = add_labeled_window(&mut state, "foot", "WS1 Terminal");
     state.dispatch(Action::SwitchWorkspace(2));
     let w_ws2 = add_labeled_window(&mut state, "firefox", "WS2 Browser");
+    let minimized = add_labeled_window(&mut state, "notes", "Minimized Notes");
+    state.dispatch(Action::SetMinimized {
+        id: minimized,
+        minimized: true,
+    });
     let w_stash = add_labeled_window(&mut state, "discord", "Stashed Chat");
     state.dispatch(Action::StashWindow(w_stash));
     state.dispatch(Action::SwitchWorkspace(1));
@@ -327,26 +332,23 @@ fn off_workspace_and_stashed_cards_receive_labels_on_frame_zero_fade_in() {
     assert!(ws2_op0 <= 0.01 && stash_op0 <= 0.01);
 
     sync_decos(&mut host, &panel_host, &mut state);
-    assert!(
-        host.window_decorations
-            .get(&w_ws2)
-            .and_then(|p| p.label)
-            .is_some()
-    );
-    assert!(
-        host.window_decorations
-            .get(&w_stash)
-            .and_then(|p| p.label)
-            .is_some()
-    );
+    for id in [w_ws2, w_stash, minimized] {
+        assert!(
+            host.window_decorations
+                .get(&id)
+                .and_then(|p| p.label)
+                .is_some()
+        );
+    }
     assert!(host.overview_card_plans.iter().all(|p| p.label.is_some()));
 
     for _ in 0..30 {
         state.reconciler.reconcile(&state.core, 0.016);
     }
     sync_decos(&mut host, &panel_host, &mut state);
-    assert!(host.has_decoration_backing(DecorationSurfaceId::WindowLabel { window_id: w_ws2 }));
-    assert!(host.has_decoration_backing(DecorationSurfaceId::WindowLabel { window_id: w_stash }));
+    for window_id in [w_ws2, w_stash, minimized] {
+        assert!(host.has_decoration_backing(DecorationSurfaceId::WindowLabel { window_id }));
+    }
 }
 
 fn verify_ghost_icon_cache_lru_cap(
@@ -790,4 +792,52 @@ fn window_icon_cache_is_separate_from_ghost_cache_and_evicts_superseded_paths() 
     );
     assert_eq!(host.window_icon_cache.loaded_count(), 19);
     let _ = paths;
+}
+
+#[test]
+fn minimized_window_renders_only_as_an_overview_card_until_restored() {
+    let (_display, mut state) = strip_test_state("kylver-overview-minimized");
+    let id = add_titled_window(&mut state, "foot", "Terminal");
+    let visible = |state: &mut KylverState| {
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        let mut windows = Vec::new();
+        collect_visible_windows_for_output_into(
+            state,
+            VisibleWindowQuery {
+                output_id: state.core.focused_output(),
+                target_workspace: state.core.active_workspace(),
+                logical_origin: (0.0, 0.0),
+                only_window: None,
+            },
+            &mut windows,
+            &mut HashSet::new(),
+        );
+        windows
+            .into_iter()
+            .map(|w| (w.id, w.in_overview))
+            .collect::<Vec<_>>()
+    };
+    state.dispatch(Action::SetMinimized {
+        id,
+        minimized: true,
+    });
+    assert!(visible(&mut state).is_empty());
+    state.dispatch(Action::OpenOverview);
+    assert_eq!(visible(&mut state), [(id, true)]);
+    assert_eq!(
+        state.overview_badge_for_window(id).as_deref(),
+        Some("Minimized")
+    );
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Cancel,
+    });
+    assert!(visible(&mut state).is_empty());
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(id));
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    });
+    assert_eq!(visible(&mut state), [(id, false)]);
 }

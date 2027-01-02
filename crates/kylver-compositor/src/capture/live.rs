@@ -172,9 +172,9 @@ fn validate_live_target(
     if state
         .core
         .window(req.window_id)
-        .is_none_or(|win| win.stashed)
+        .is_none_or(kylver_core::WindowState::is_hidden)
     {
-        return Err((ErrorCode::Blocked, "window is stashed".to_owned()));
+        return Err((ErrorCode::Blocked, "window is hidden".to_owned()));
     }
     let geom = resolve_window_geometry(state, req.window_id).ok_or_else(|| {
         (

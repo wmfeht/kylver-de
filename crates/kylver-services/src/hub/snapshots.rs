@@ -246,8 +246,7 @@ impl ServiceHub {
             .set_fullscreen_active(fullscreen_active);
         let current_launcher = Arc::clone(&self.inner.snapshot_arc().launcher);
         let next_windows: Vec<OpenWindowEntry> = next
-            .visible_windows()
-            .into_iter()
+            .workspace_windows()
             .map(|w| {
                 OpenWindowEntry::from_summary_with_fallback(
                     w,

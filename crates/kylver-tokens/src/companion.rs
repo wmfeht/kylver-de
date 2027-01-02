@@ -67,11 +67,13 @@ fn cargo_profile_dir(parent: &Path) -> Option<&Path> {
         return parent.parent();
     }
     if dir_name == "out" {
-        let pkg_hash_dir = parent.parent()?;
-        let build_dir = pkg_hash_dir.parent()?;
-        if build_dir.file_name()?.to_str()? == "build" {
-            return build_dir.parent();
-        }
+        // Cargo places artifacts in build/<pkg>-<hash>/out or build/<pkg>/<hash>/out.
+        return parent
+            .ancestors()
+            .skip(2)
+            .take(2)
+            .find(|dir| dir.file_name().is_some_and(|name| name == "build"))?
+            .parent();
     }
     if let Some(build_dir) = parent.parent()
         && build_dir.file_name().and_then(|n| n.to_str()) == Some("build")
@@ -98,26 +100,19 @@ mod tests {
 
     #[test]
     fn rejects_relative_and_empty_home_overrides() {
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-shell",
-                None,
-                Some(Path::new("/usr/bin/kylver")),
-                Some(Path::new("relative-home")),
-                false,
-            ),
-            PathBuf::from("kylver-shell")
-        );
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-shell",
-                None,
-                Some(Path::new("/usr/bin/kylver")),
-                Some(Path::new("")),
-                false,
-            ),
-            PathBuf::from("kylver-shell")
-        );
+        let name = "kylver-test-missing-companion";
+        for home in ["relative-home", ""] {
+            assert_eq!(
+                resolve_companion_binary_with(
+                    name,
+                    None,
+                    Some(Path::new("/usr/bin/kylver")),
+                    Some(Path::new(home)),
+                    false,
+                ),
+                PathBuf::from(name)
+            );
+        }
     }
 
     #[test]
@@ -130,7 +125,7 @@ mod tests {
             resolve_companion_binary_with(
                 "kylver-settings",
                 None,
-                Some(Path::new("/usr/bin/kylver-shell")),
+                Some(&tmp.path().join("bin/kylver-shell")),
                 Some(&home),
                 false,
             ),
@@ -161,53 +156,26 @@ mod tests {
         let bin = target_dir.join("kylver-plugin-preview");
         write_file_with_mode(&bin, 0o755);
 
-        let deps_exe = target_dir.join("deps/kylverctl-abc123");
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-plugin-preview",
-                None,
-                Some(&deps_exe),
-                None,
-                true
-            ),
-            bin
-        );
-
-        let examples_exe = target_dir.join("examples/demo");
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-plugin-preview",
-                None,
-                Some(&examples_exe),
-                None,
-                true,
-            ),
-            bin
-        );
-
-        let build_out_exe = target_dir.join("build/pkg-123/out/tool");
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-plugin-preview",
-                None,
-                Some(&build_out_exe),
-                None,
-                true,
-            ),
-            bin
-        );
-
-        let build_script_exe = target_dir.join("build/pkg-123/build-script-build");
-        assert_eq!(
-            resolve_companion_binary_with(
-                "kylver-plugin-preview",
-                None,
-                Some(&build_script_exe),
-                None,
-                true,
-            ),
-            bin
-        );
+        for path in [
+            "deps/kylverctl-abc123",
+            "examples/demo",
+            "build/pkg-123/out/tool",
+            "build/kylver-compositor/12ab/out/tool",
+            "build/pkg-123/build-script-build",
+        ] {
+            let exe = target_dir.join(path);
+            assert_eq!(
+                resolve_companion_binary_with(
+                    "kylver-plugin-preview",
+                    None,
+                    Some(&exe),
+                    None,
+                    true
+                ),
+                bin,
+                "companion for {path}"
+            );
+        }
 
         let arbitrary_nested_exe = target_dir.join("a/b/c/kylverctl");
         assert_eq!(

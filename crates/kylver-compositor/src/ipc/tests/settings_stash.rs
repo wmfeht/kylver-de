@@ -165,3 +165,47 @@ fn open_settings_reports_failure_when_locked_and_only_stashed_match_exists() {
     assert!(state.core.is_window_stashed(stashed_win));
     assert!(state.spawned_commands.is_empty());
 }
+
+#[test]
+fn restore_defaults_to_last_minimized_window_on_current_workspace() {
+    let display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-minimize-ipc".into(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let first = add_settings_window(&mut state, "First");
+    let second = add_settings_window(&mut state, "Second");
+    let minimize = |state: &mut KylverState, id| {
+        assert!(matches!(
+            handle_request(state, ControlRequest::MinimizeWindow { id }),
+            DispatchOutcome::Immediate(ControlResponse::Ok { .. })
+        ));
+    };
+    minimize(&mut state, Some(first.0));
+    minimize(&mut state, None);
+    state.dispatch(Action::SwitchWorkspace(2));
+    let other = add_settings_window(&mut state, "Other");
+    minimize(&mut state, None);
+    state.dispatch(Action::SwitchWorkspace(1));
+    assert!(matches!(
+        handle_request(&mut state, ControlRequest::RestoreWindow { id: None }),
+        DispatchOutcome::Immediate(ControlResponse::Ok { .. })
+    ));
+    assert_eq!(state.core.focused_window(), Some(second));
+    assert_eq!(state.core.minimized_window_order(), &[first, other]);
+    state.dispatch(Action::StashWindow(second));
+    assert!(matches!(
+        handle_request(
+            &mut state,
+            ControlRequest::RestoreWindow { id: Some(second.0) }
+        ),
+        DispatchOutcome::Immediate(ControlResponse::Err { .. })
+    ));
+    assert!(state.core.is_window_stashed(second));
+}

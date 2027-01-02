@@ -178,7 +178,7 @@ impl SpringReconciler {
         let focused_output = state.focused_output();
         self.windows.retain(|&id, anim| {
             state.window(id).is_some_and(|w| {
-                !w.stashed && w.output == focused_output && w.workspace == origin_ws
+                !w.is_hidden() && w.output == focused_output && w.workspace == origin_ws
             }) && anim.workspace == origin_ws
         });
         let shift_y = target_sy + prev_slide_y;
@@ -293,7 +293,7 @@ impl SpringReconciler {
         if let Some(slide) = &self.workspace_slide {
             self.windows.retain(|&id, anim| {
                 state.window(id).is_some_and(|w| {
-                    !w.stashed
+                    !w.is_hidden()
                         && w.output == focused_output
                         && (w.workspace == active_ws
                             || (w.workspace == anim.workspace
@@ -303,7 +303,7 @@ impl SpringReconciler {
         } else {
             self.windows.retain(|&id, _| {
                 state.window(id).is_some_and(|w| {
-                    !w.stashed && w.output == focused_output && w.workspace == active_ws
+                    !w.is_hidden() && w.output == focused_output && w.workspace == active_ws
                 })
             });
         }
@@ -362,7 +362,7 @@ impl Frame<'_> {
             return AnimatedWindow::snapped(win.workspace, target);
         }
         let fade_in = !self.was_overview
-            || win.stashed
+            || win.is_hidden()
             || win.workspace != self.state.overview().origin_workspace;
         if fade_in {
             AnimatedWindow::spawn_fade_in(win.workspace, target)

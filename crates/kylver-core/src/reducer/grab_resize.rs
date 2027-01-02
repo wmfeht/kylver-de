@@ -88,7 +88,7 @@ pub(super) fn start_tiled_resize_grab(
         .order
         .iter()
         .filter_map(|id| state.windows.get(id))
-        .find(|w| !w.stashed && w.workspace_key() == key && !w.floating)
+        .find(|w| !w.is_hidden() && w.workspace_key() == key && !w.floating)
         .is_some_and(|w| w.id == window_id);
     let horizontal_ratio_sign = resize::tiled_horizontal_ratio_sign(is_master, edges);
     let stack_divider = resolve_initial_stack_divider(state, window_id, start_rect, edges);

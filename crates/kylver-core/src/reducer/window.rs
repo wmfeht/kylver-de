@@ -85,10 +85,10 @@ pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
         return;
     };
     let removed_key = removed.workspace_key();
-    let was_stashed = removed.stashed;
+    let was_hidden = removed.is_hidden();
     let was_focused = ctx.state.focused == Some(id);
     purge_removed_window_records(ctx.state, id, was_focused);
-    if !was_stashed {
+    if !was_hidden {
         let _ = layout_apply::dispatch_layout_event_for_key(
             ctx,
             removed_key,
@@ -110,6 +110,7 @@ pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
 
 fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_focused: bool) {
     state.order.retain(|w| *w != id);
+    state.minimized_order.retain(|w| *w != id);
     state.stash_order.retain(|w| *w != id);
     state.last_tiled_focus.retain(|_, w| *w != id);
     state.last_floating_focus.retain(|_, w| *w != id);
@@ -328,6 +329,7 @@ fn new_window_state(id: WindowId, output: OutputId, workspace: u32) -> WindowSta
         configured_fullscreen: false,
         configured_maximized: false,
         configured_suspended: false,
+        minimized: false,
         stashed: false,
         stash_origin_workspace: None,
         stash_origin_output: None,
@@ -345,7 +347,7 @@ pub(crate) fn promote_window_to_primary_slot(state: &mut CompositorState, id: Wi
     let Some((key, is_floating)) = state
         .windows
         .get(&id)
-        .filter(|w| !w.stashed)
+        .filter(|w| !w.is_hidden())
         .map(|w| (w.workspace_key(), w.floating))
     else {
         return;
@@ -388,7 +390,7 @@ fn is_active_window_on(state: &CompositorState, id: WindowId, key: WorkspaceKey)
     state
         .windows
         .get(&id)
-        .is_some_and(|win| !win.stashed && win.workspace_key() == key)
+        .is_some_and(|win| !win.is_hidden() && win.workspace_key() == key)
 }
 
 pub(crate) fn swap_window_order(order: &mut [WindowId], a: WindowId, b: WindowId) {

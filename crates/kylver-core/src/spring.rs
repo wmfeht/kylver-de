@@ -329,7 +329,7 @@ impl SpringReconciler {
             let Some(win) = state.window(id) else {
                 continue;
             };
-            if win.stashed || win.output != active_output {
+            if win.is_hidden() || win.output != active_output {
                 continue;
             }
             let Some(slot) = slide.slots.iter().find(|s| s.workspace == anim.workspace) else {
@@ -363,7 +363,7 @@ impl SpringReconciler {
                 continue;
             }
             if state.window(id).is_some_and(|w| {
-                !w.stashed && w.output == active_output && w.workspace == active_ws
+                !w.is_hidden() && w.output == active_output && w.workspace == active_ws
             }) {
                 out.push(ReconciledWindow {
                     id,

@@ -19,6 +19,7 @@ struct PreDispatchSnapshot {
     focus_cycle_action: Option<Action>,
     was_overview: bool,
     persist_layout_change: bool,
+    restores_window: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -43,7 +44,7 @@ struct DispatchContext {
     post_sync_key: WorkspaceKey,
     added_window_id: Option<WindowId>,
     metadata_app_id: Option<(WindowId, String)>,
-    prune_stashed_unrouted: bool,
+    prune_hidden_unrouted: bool,
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
     clear_anchor: ClearResizeAnchor,
     removed_window_id: Option<WindowId>,
@@ -55,6 +56,19 @@ enum PendingPlacementOverride {
     ToggleFloating { id: WindowId, was_floating: bool },
     Grab { id: WindowId },
     EndGrab { id: WindowId, was_floating: bool },
+}
+
+fn action_hides_windows(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::StashFocused
+            | Action::StashWindow(_)
+            | Action::ToggleStashSelectedInOverview
+            | Action::SetMinimized {
+                minimized: true,
+                ..
+            }
+    )
 }
 
 fn action_may_change_floating(action: &Action) -> bool {
@@ -87,6 +101,8 @@ fn action_mutates_metadata_revision(action: &Action) -> bool {
             | Action::SetMaximized { .. }
             | Action::ToggleMaximize
             | Action::SetUrgent { .. }
+            | Action::RestoreLastMinimized
+            | Action::SetMinimized { .. }
             | Action::StashFocused
             | Action::StashWindow(_)
             | Action::UnstashWindow { .. }
@@ -95,31 +111,22 @@ fn action_mutates_metadata_revision(action: &Action) -> bool {
     )
 }
 
-fn action_skips_tab_badge_refresh(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::FocusWindow { .. }
-            | Action::UpdateGrab { .. }
-            | Action::UpdateDraggedFloatingWindow { .. }
-            | Action::WindowCommittedSize { .. }
-            | Action::SetWindowSizeHints { .. }
-            | Action::OverviewHoverItem(_)
-            | Action::OverviewHoverWindow(_)
-            | Action::OverviewRevealSelected(_)
-            | Action::OverviewPanCamera(_)
-            | Action::OverviewScrollY(_)
-            | Action::OverviewFilterAppend(_)
-            | Action::OverviewFilterPop
-            | Action::OverviewFilterPopWord
-            | Action::OverviewFilterClear
-            | Action::OverviewSetFilter(_)
-            | Action::OverviewToggleStashFilter
-            | Action::OverviewSetStashFilter(_)
-            | Action::LayoutGesture {
-                phase: GesturePhase::Update,
-                ..
-            }
-    )
+fn action_skips_tab_badge_refresh(action: &Action, restores_window: bool) -> bool {
+    if restores_window {
+        return false;
+    }
+    !action_should_broadcast(action)
+        || matches!(
+            action,
+            Action::FocusWindow { .. }
+                | Action::OverviewFilterAppend(_)
+                | Action::OverviewFilterPop
+                | Action::OverviewFilterPopWord
+                | Action::OverviewFilterClear
+                | Action::OverviewSetFilter(_)
+                | Action::OverviewToggleStashFilter
+                | Action::OverviewSetStashFilter(_)
+        )
 }
 
 fn action_should_broadcast(action: &Action) -> bool {
@@ -161,7 +168,10 @@ fn action_needs_post_size_hints_sync(action: &Action) -> bool {
     )
 }
 
-fn action_may_mutate_session_state(action: &Action) -> bool {
+fn action_may_mutate_session_state(action: &Action, restores_window: bool) -> bool {
+    if restores_window {
+        return true;
+    }
     !matches!(
         action,
         Action::OverviewHoverItem(_)
@@ -232,7 +242,7 @@ impl KylverState {
             .selected_item
             .as_ref()
             .and_then(OverviewItemId::window_id)
-            .filter(|&id| !self.core.is_window_stashed(id) && self.core.window(id).is_some());
+            .filter(|&id| self.core.window(id).is_some_and(|w| !w.is_hidden()));
         if let Some(id) = pulled {
             self.clear_pending_initial_routing(id);
         }
@@ -240,11 +250,11 @@ impl KylverState {
 
     fn can_clear_pending_for_output_move(&self, window: WindowId, output: OutputId) -> bool {
         self.core.output(output).is_some_and(|o| o.is_independent())
-            && self.core.window(window).is_some_and(|w| !w.stashed)
+            && self.core.window(window).is_some_and(|w| !w.is_hidden())
     }
 
-    fn clear_pending_if_unstashed(&mut self, id: WindowId) {
-        if self.core.window(id).is_some_and(|w| !w.stashed) {
+    fn clear_pending_if_visible(&mut self, id: WindowId) {
+        if self.core.window(id).is_some_and(|w| !w.is_hidden()) {
             self.clear_pending_initial_routing(id);
         }
     }
@@ -279,12 +289,12 @@ impl KylverState {
             }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
-                    self.clear_pending_if_unstashed(focused);
+                    self.clear_pending_if_visible(focused);
                 }
             }
             Action::MoveWindowsToWorkspace { windows, .. } => {
                 for id in windows {
-                    self.clear_pending_if_unstashed(*id);
+                    self.clear_pending_if_visible(*id);
                 }
             }
             Action::MoveWindowToOutput { window, output } => {
@@ -304,7 +314,7 @@ impl KylverState {
         let will_float = self
             .core
             .window(id)
-            .is_some_and(|w| !w.stashed && !w.floating);
+            .is_some_and(|w| !w.is_hidden() && !w.floating);
         if will_float {
             let hints = self.compute_window_size_hints(id, Some(true));
             let _ = self.core.set_window_size_hints(id, hints);
@@ -359,7 +369,12 @@ impl KylverState {
             | Action::SetMaximized { id, .. }
             | Action::ToggleFloating { id }
             | Action::SetFloatingRect { id, .. }
+            | Action::SetMinimized { id, .. }
             | Action::StashWindow(id) => ClearResizeAnchor::Window(*id),
+            Action::RestoreLastMinimized => self
+                .core
+                .last_minimized_on_focused_workspace()
+                .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
             Action::ToggleFullscreen
             | Action::ToggleMaximize
             | Action::ToggleFocusedFloating
@@ -483,11 +498,8 @@ impl KylverState {
 
     fn prepare_dispatch_context(&mut self, action: &mut Action) -> DispatchContext {
         let prev_focus = self.core.focused_window();
-        let focus_cycle_action = match action {
-            Action::FocusNext => Some(Action::FocusNext),
-            Action::FocusPrev => Some(Action::FocusPrev),
-            _ => None,
-        };
+        let focus_cycle_action =
+            matches!(action, Action::FocusNext | Action::FocusPrev).then(|| action.clone());
         self.redirect_focus_action_to_modal(action);
         let was_overview = self.core.is_overview_active();
         if !was_overview && matches!(action, Action::OpenOverview | Action::ToggleOverview) {
@@ -495,7 +507,8 @@ impl KylverState {
             self.cancel_three_finger_layout_swipe();
         }
         self.update_pending_placement(action);
-        if action_mutates_metadata_revision(action) {
+        let restores_window = matches!(action, Action::FocusWindow { id } if self.core.window(*id).is_some_and(|w| w.minimized));
+        if restores_window || action_mutates_metadata_revision(action) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }
         self.sync_pre_dispatch_size_hints(action);
@@ -511,6 +524,7 @@ impl KylverState {
             focus_cycle_action,
             was_overview,
             persist_layout_change,
+            restores_window,
         };
         self.build_dispatch_context(action, snap)
     }
@@ -528,7 +542,7 @@ impl KylverState {
                 action,
                 Action::OverviewHoverItem(_) | Action::OverviewHoverWindow(_)
             ),
-            skip_tab_badge_refresh: action_skips_tab_badge_refresh(action),
+            skip_tab_badge_refresh: action_skips_tab_badge_refresh(action, snap.restores_window),
             should_broadcast: action_should_broadcast(action),
             post_sync_size_hints: action_needs_post_size_hints_sync(action),
             sync_dialog_parents: action_may_change_floating(action),
@@ -566,19 +580,14 @@ impl KylverState {
                 }
                 _ => None,
             },
-            prune_stashed_unrouted: matches!(
-                action,
-                Action::StashFocused
-                    | Action::StashWindow(_)
-                    | Action::ToggleStashSelectedInOverview
-            ),
+            prune_hidden_unrouted: action_hides_windows(action),
             ending_resize_grab: self.ending_resize_grab_for_action(action),
             clear_anchor: self.classify_clear_resize_anchor(action),
             removed_window_id: match *action {
                 Action::WindowRemoved { id } => Some(id),
                 _ => None,
             },
-            sync_session_windows: action_may_mutate_session_state(action),
+            sync_session_windows: action_may_mutate_session_state(action, snap.restores_window),
         }
     }
 
@@ -725,9 +734,9 @@ impl KylverState {
         if let Some(added_id) = ctx.added_window_id {
             self.unrouted_new_windows.insert(added_id);
         }
-        if ctx.prune_stashed_unrouted {
+        if ctx.prune_hidden_unrouted {
             self.unrouted_new_windows
-                .retain(|&id| !self.core.is_window_stashed(id));
+                .retain(|&id| self.core.window(id).is_some_and(|w| !w.is_hidden()));
         }
         if let Some((meta_id, ref app_id)) = ctx.metadata_app_id
             && self.unrouted_new_windows.remove(&meta_id)
@@ -1055,6 +1064,9 @@ impl KylverState {
     #[must_use]
     pub(crate) fn overview_badge_for_window(&self, id: WindowId) -> Option<String> {
         let win = self.core.window(id)?;
+        if win.minimized {
+            return Some("Minimized".to_owned());
+        }
         if win.floating {
             return Some("Float".to_owned());
         }

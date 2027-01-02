@@ -56,15 +56,15 @@ pub(crate) fn handle_toggle_fullscreen(ctx: &mut ReduceCtx<'_, '_>) {
     let Some(id) = ctx.state.focused else {
         return;
     };
-    let Some((key, now_fullscreen)) =
-        ctx.state
-            .windows
-            .get_mut(&id)
-            .filter(|w| !w.stashed)
-            .map(|w| {
-                w.fullscreen = !w.fullscreen;
-                (w.workspace_key(), w.fullscreen)
-            })
+    let Some((key, now_fullscreen)) = ctx
+        .state
+        .windows
+        .get_mut(&id)
+        .filter(|w| !w.is_hidden())
+        .map(|w| {
+            w.fullscreen = !w.fullscreen;
+            (w.workspace_key(), w.fullscreen)
+        })
     else {
         return;
     };
@@ -81,7 +81,7 @@ pub(crate) fn handle_set_fullscreen(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, f
         .state
         .windows
         .get_mut(&id)
-        .filter(|w| !w.stashed && w.fullscreen != fullscreen)
+        .filter(|w| !w.is_hidden() && w.fullscreen != fullscreen)
         .map(|w| {
             w.fullscreen = fullscreen;
             w.workspace_key()
@@ -187,7 +187,7 @@ fn set_window_maximized(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, maximized: bo
         .state
         .windows
         .get(&id)
-        .filter(|w| !w.stashed)
+        .filter(|w| !w.is_hidden())
         .map(|w| (w.workspace_key(), w.maximized, w.fullscreen, w.floating))
     else {
         return;
@@ -290,7 +290,7 @@ pub(crate) fn toggle_window_floating(
     let key = state
         .windows
         .get(&id)
-        .filter(|w| !w.stashed)
+        .filter(|w| !w.is_hidden())
         .map(WindowState::workspace_key)?;
     state.return_home_bookmarks.remove(&id);
     grab::clear_grab_references_for_window(state, id);

@@ -21,6 +21,7 @@ Instead of stitching together a standalone compositor, status bar, launcher, not
 
 - **Per-workspace & hot-pluggable layouts** — Switch any workspace independently between built-in `master`, `dwindle`, `floating`, and `scroll` (horizontal columns with tabs and preset widths) layouts—or drop in hot-pluggable `.luau` custom window layouts that reload live. Window chrome adapts automatically (titlebars when floating, tab strips when stacked, clean borders when tiled) with fluid animations.
 - **A complete built-in shell** — 5-zone status bar with per-widget popups, centered Start Menu launcher (apps, open windows, streaming file search, inline calculator, command runner, and item hiding), notifications & Do Not Disturb, native OSDs, clipboard history, emoji/theme/wallpaper pickers, native lock screen, and system authentication and screen-share dialogs.
+- **Minimized windows and Floating dock** — Minimized windows stay on their workspace. Restore them from Overview, the launcher’s window search, or the dock on Floating.
 - **Global Overview (`Mod+O`) & Window Stash (`Mod+S`)** — Zoom out across every workspace with fuzzy search. Stash windows onto a quiet shelf in Overview instead of toggling a hidden overlay workspace—they stay out of your workspace rotation until you pull the one you want back into your current workspace.
 - **Integrated Settings app (`Mod+,`)** — A native, themed system control panel for configuring your desktop and hardware, with all changes persisted to clean dotfiles under `~/.config/kylver/` for easy editing, backup, and version control.
 - **Displays, HDR & color that work cleanly** — Mix SDR and HDR windows on the same desktop with per-window live tuning (`Mod+H`), per-monitor ICC/ICM profiles, and built-in display calibration.
@@ -71,6 +72,7 @@ Hold `Mod` unless noted:
 | --- | --- |
 | Terminal / Launcher | `Enter` / `Space` |
 | Global Overview / Stash window | `O` / `S` |
+| Minimize / Restore last on this workspace | `M` / `Shift+M` |
 | Close window | `W` or `Q` |
 | Focus / move tiled window or column | `Arrows` / `Shift+Arrows` |
 | Float / Fullscreen | `T` / `F` |
@@ -90,6 +92,10 @@ Hold `Mod` unless noted:
 | Lock session / Quit session | `Esc` / `Shift+E` |
 
 On the **`floating`** layout, drag a titlebar to a screen edge for a half or a corner for a quarter. Release to accept the preview. Drag a shared border to resize both sides while keeping the configured gaps. Drag the titlebar away to restore the previous size. From the terminal, use `kylverctl layout cmd snap zone=top-right` or `kylverctl layout cmd unsnap`.
+
+The Floating dock groups pinned and running applications on the current workspace. Click an app to launch it or bring a window forward. Middle-click requests a new window. Right-click to choose a window, minimize, pin or unpin, or close the app’s windows on this workspace. Drag between pinned apps to reorder them. Use the wheel to reach more icons or menu entries, arrows to navigate an open menu, and Esc to dismiss it. The smaller icons beyond the divider restore individual windows. Trash opens in the desktop file manager.
+
+Use `kylverctl window minimize [ID]` to minimize a window or `kylverctl window restore [ID]` to restore it. With no ID, these act on the focused window and the most recently minimized window on the current workspace, respectively.
 
 On the **`scroll`** layout: `Mod+G` toggles column tabs, `Mod+R` cycles preset widths, `Mod+Ctrl+M` maximizes a column, `Mod+[` / `Mod+]` move windows into or out of adjacent columns, and `Mod+Ctrl+1–0` moves an entire column to a workspace.
 

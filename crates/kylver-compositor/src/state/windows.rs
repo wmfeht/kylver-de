@@ -781,6 +781,7 @@ impl KylverState {
             surface.id(),
             UnmappedWaylandToplevel {
                 surface: toplevel,
+                requested_minimized: false,
                 requested_maximized: None,
                 requested_fullscreen: None,
                 awaiting_initial_commit: false,

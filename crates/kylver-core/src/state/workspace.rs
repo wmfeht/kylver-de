@@ -397,7 +397,7 @@ impl CompositorState {
         self.order
             .iter()
             .filter_map(|id| self.windows.get(id))
-            .filter(|w| !w.stashed && w.workspace_key() == key && !w.floating)
+            .filter(|w| !w.is_hidden() && w.workspace_key() == key && !w.floating)
             .collect()
     }
 }

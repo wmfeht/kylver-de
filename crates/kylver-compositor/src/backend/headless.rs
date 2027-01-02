@@ -232,6 +232,7 @@ fn setup_headless(
         config.enable_keyring,
     );
     let session_env_pairs = session_env.as_pairs();
+    state.shell.set_runtime_environment(&session_env_pairs);
     let session_env_sync = SessionEnvSync::new();
     let session_env_published =
         !state.headless_mode && publish_session(&session_env_sync, &session_env);

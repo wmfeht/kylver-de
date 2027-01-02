@@ -9,6 +9,13 @@ use kylver_core::{
 
 pub(super) fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
     let modifiers = chord.modifiers;
+    let mod_only = KeyModifiers {
+        mod_key: true,
+        ..KeyModifiers::default()
+    };
+    if modifiers == mod_only && chord.key == "m" {
+        return Some(ctx.minimize_focused().into_iter().collect());
+    }
     let action = if modifiers == KeyModifiers::default() {
         hardware_key(&chord.key)
     } else if modifiers.mod_key {
@@ -73,6 +80,7 @@ fn mod_key(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Action> {
         (false, "prior" | "page_up" | "u") | (true, "tab") => Action::FocusWorkspaceDelta(-1),
         (false, "next" | "page_down" | "i" | "tab") => Action::FocusWorkspaceDelta(1),
         (false, "o") => Action::ToggleOverview,
+        (true, "m") => Action::RestoreLastMinimized,
         (false, "s") => Action::StashFocused,
         (false, "escape") => Action::LockSession,
         (true, "e") => Action::Quit,

@@ -1,5 +1,6 @@
 [package]
 name = "kylver-shell"
+default-run = "kylver-shell"
 description = "Kylver out-of-process GPU-free desktop shell daemon"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +10,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "kylver-dock"
+path = "src/bin/dock/main.rs"
 
 [dependencies]
 anyhow.workspace = true

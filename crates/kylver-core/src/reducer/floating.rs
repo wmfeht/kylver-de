@@ -158,19 +158,19 @@ pub(crate) fn reconcile_focused_output_floating_rects(state: &mut CompositorStat
 }
 
 pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, rect: Rect) {
-    let Some((key, is_stashed, was_floating)) = ctx
+    let Some((key, is_hidden, was_floating)) = ctx
         .state
         .windows
         .get(&id)
-        .map(|w| (w.workspace_key(), w.stashed, w.floating))
+        .map(|w| (w.workspace_key(), w.is_hidden(), w.floating))
     else {
         return;
     };
     ctx.state.return_home_bookmarks.remove(&id);
     let usable = ctx.state.usable_rect_for_key(key);
     let clamped = ensure_floating_rect_visible(rect, usable);
-    let is_visible_ws = !is_stashed && ctx.state.is_workspace_key_visible(key);
-    let update_pose = !ctx.state.overview.active && !is_stashed;
+    let is_visible_ws = !is_hidden && ctx.state.is_workspace_key_visible(key);
+    let update_pose = !ctx.state.overview.active && !is_hidden;
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         win.floating = true;
         win.maximized = false;
@@ -184,7 +184,7 @@ pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId
     if ctx.state.last_maximized_focus.get(&key) == Some(&id) {
         ctx.state.last_maximized_focus.remove(&key);
     }
-    if !was_floating && !is_stashed {
+    if !was_floating && !is_hidden {
         super::window_modes::dispatch_floating_changed(ctx, key, id, true);
     }
 }
@@ -197,20 +197,20 @@ fn can_update_floating_rect(state: &CompositorState, win: &WindowState) -> bool 
 }
 
 pub(crate) fn handle_update_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, rect: Rect) {
-    let Some((key, is_stashed)) = ctx
+    let Some((key, is_hidden)) = ctx
         .state
         .windows
         .get(&id)
         .filter(|w| can_update_floating_rect(ctx.state, w))
-        .map(|w| (w.workspace_key(), w.stashed))
+        .map(|w| (w.workspace_key(), w.is_hidden()))
     else {
         return;
     };
     let usable = ctx.state.usable_rect_for_key(key);
     ctx.state.return_home_bookmarks.remove(&id);
     let clamped = ensure_floating_rect_visible(rect, usable);
-    let is_visible_ws = !is_stashed && ctx.state.is_workspace_key_visible(key);
-    let update_pose = !ctx.state.overview.active && !is_stashed;
+    let is_visible_ws = !is_hidden && ctx.state.is_workspace_key_visible(key);
+    let update_pose = !ctx.state.overview.active && !is_hidden;
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         win.floating_rect = Some(clamped);
         if update_pose {
@@ -242,7 +242,7 @@ pub(crate) fn apply_dragged_floating_pose(state: &mut CompositorState, id: Windo
     let Some(win) = state.windows.get_mut(&id) else {
         return;
     };
-    if win.stashed || win.fullscreen {
+    if win.is_hidden() || win.fullscreen {
         return;
     }
     win.floating_rect = Some(rect);
@@ -270,7 +270,7 @@ pub(crate) fn handle_update_dragged_floating_window(
         .state
         .windows
         .get(&id)
-        .filter(|w| !w.stashed && !w.fullscreen)
+        .filter(|w| !w.is_hidden() && !w.fullscreen)
         .map(|w| (w.workspace_key(), w.floating, w.maximized))
     else {
         return;

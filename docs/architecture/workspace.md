@@ -3,9 +3,10 @@
 The 22-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
 
 - **`kylver`** — Smithay Wayland compositor, single-pass Vulkan/`wgpu` GPU host, Rune SSD, Luau layouts, Elm reducer/spring engine, `ShellSupervisor`, and `--session` login entrypoint.
-- **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, dock, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
+- **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
 - **`kylver-portal`** — Standalone out-of-process XDG Desktop Portal backend (`org.freedesktop.impl.portal.desktop.kylver`) quarantining `pipewire`/`libspa` outside the compositor and shell.
 - **`kylver-recorder`** — Standalone out-of-process screen recorder binary linking system `libav*` via a C shim (`c/libav_shim.c`) and native `pipewire` audio capture.
+- **`kylver-dock`** — Separate GPU-free process for layouts that request the dock. It renders one `kylver_shell_v1` panel per requesting output.
 - **`kylver-settings`** — Standalone GPU-free 15-page Desktop Settings application rendered over `kylver_rune_surface_v1`.
 - **`kylver-plugin-preview`** — Packaged GPU-free preview utility for shell extensions and chrome decoration packs with offline dummy data, deep-merged overlays, hot-reload, headless `--snap`/`--tree`/`--script` output, and an interactive `kylver_rune_surface_v1` window.
 - **`kylverctl`** — Lightweight native Rust control CLI for IPC control and `kylverctl doctor` diagnostics.
@@ -50,7 +51,7 @@ The 22-crate Cargo workspace builds the desktop, the development tools (`kylver-
 | Crate | Binary | Workspace Deps |
 | --- | --- | --- |
 | `crates/kylver` | `kylver` | `kylver-compositor`, `kylver-core` |
-| `crates/kylver-shell` | `kylver-shell` | `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui` |
+| `crates/kylver-shell` | `kylver-shell`, `kylver-dock` | `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui` |
 | `crates/kylver-portal` | `kylver-portal` | `kylver-protocol` (`client`), `kylver-tokens` |
 | `crates/kylver-recorder` | `kylver-recorder` | `kylver-protocol`, `kylver-tokens` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |

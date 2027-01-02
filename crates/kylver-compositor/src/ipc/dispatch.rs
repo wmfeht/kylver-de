@@ -64,6 +64,8 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         WindowFocus { id } => window::focus(state, id),
         WindowClose { id } => window::close(state, id),
         WindowToggleFloat { id } => window::toggle_float(state, id),
+        MinimizeWindow { id } => window::minimize(state, id),
+        RestoreWindow { id } => window::restore(state, id),
         StashWindow { id } => window::stash(state, id),
         UnstashWindow { id } => window::unstash(state, id),
         Theme { command } => appearance::theme(state, command),
@@ -78,17 +80,7 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         Bar { action } => dispatch_bar(state, action.as_str()),
         ShellList => query::panels(state),
         ShellStatus => shell::status(state),
-        Layers => query::snapshot(
-            "layers",
-            "layer surfaces",
-            &state.layer_shell.summaries(|oid| {
-                state
-                    .outputs
-                    .get(oid)
-                    .map(|out| out.info.name.clone())
-                    .unwrap_or_default()
-            }),
-        ),
+        Layers => query::layers(state),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
         ShellToggle { id } => return shell::relay(state, &id, "toggle", &[]),

@@ -146,6 +146,25 @@ fn assert_invalid_pins(hub: &ServiceHub, launcher_hits: &AtomicUsize) {
 }
 
 #[test]
+fn minimized_windows_remain_searchable_without_silencing_notifications() {
+    let hub = ServiceHub::offline();
+    hub.update_compositor_snapshot(CompositorSnapshot {
+        windows: vec![WindowSummary {
+            id: 61,
+            title: "Paused movie".to_owned(),
+            fullscreen: true,
+            minimized: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let snap = hub.snapshot();
+    assert!(snap.compositor.visible_windows().is_empty());
+    assert_eq!(snap.launcher.open_windows[0].window_id, 61);
+    assert!(!snap.notifications.fullscreen_quiet_active);
+}
+
+#[test]
 fn stashed_windows_are_excluded_from_launcher_and_fullscreen_quiet_mode() {
     let hub = ServiceHub::offline();
     hub.update_compositor_snapshot(CompositorSnapshot {

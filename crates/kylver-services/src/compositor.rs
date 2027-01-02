@@ -176,7 +176,11 @@ impl KylverCompositorSnapshot {
 
     #[must_use]
     pub fn visible_windows(&self) -> Vec<&WindowSummary> {
-        self.raw.windows.iter().filter(|w| !w.stashed).collect()
+        self.workspace_windows().filter(|w| !w.minimized).collect()
+    }
+
+    pub fn workspace_windows(&self) -> impl Iterator<Item = &WindowSummary> {
+        self.raw.windows.iter().filter(|w| !w.stashed)
     }
 
     #[must_use]

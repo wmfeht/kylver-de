@@ -29,6 +29,7 @@ pub const ARCH_PROVIDES: &[&str] = &[
     "kylver-portal",
     "kylver-recorder",
     "kylver-shell",
+    "kylver-dock",
     "kylver-settings",
     "kylverctl",
     "xdg-desktop-portal-impl",

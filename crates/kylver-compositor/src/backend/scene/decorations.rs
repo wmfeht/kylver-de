@@ -550,6 +550,7 @@ fn collect_live_window_ids(state: &KylverState) -> HashSet<WindowId> {
         .keys()
         .copied()
         .chain(state.core.window_order().iter().copied())
+        .chain(state.core.minimized_window_order().iter().copied())
         .chain(state.core.stashed_window_order().iter().copied())
         .collect()
 }

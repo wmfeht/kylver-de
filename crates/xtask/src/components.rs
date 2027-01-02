@@ -116,6 +116,11 @@ impl Component {
         }
     }
 
+    fn binaries(self) -> impl Iterator<Item = &'static str> {
+        let dock = (self == Self::Shell).then_some("kylver-dock");
+        self.spec().binary.into_iter().chain(dock)
+    }
+
     #[must_use]
     pub fn spec(self) -> ComponentSpec {
         match self {
@@ -245,7 +250,7 @@ pub(crate) fn validate_components(plan: &ComponentInstallPlan<'_>) -> Result<()>
 
 fn validate_component(component: Component, plan: &ComponentInstallPlan<'_>) -> Result<()> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         ensure_built_binary(plan.source_bin_dir, bin, plan.profile)?;
     }
     if let Some((unit_src, _, _)) = spec.unit {
@@ -322,7 +327,7 @@ fn describe_component_install(
     out: &mut dyn Write,
 ) -> Result<bool> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         writeln!(
             out,
             "[dry-run] Would install binary: {} -> {} (0755)",
@@ -435,7 +440,7 @@ fn install_component(
     ctx: &mut TaskContext<'_>,
 ) -> Result<bool> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         install_binary_file(plan.source_bin_dir, plan.layout, bin, ctx)?;
     }
     let touched_unit = install_unit_file(spec.unit, plan, ctx)?;
@@ -533,7 +538,7 @@ fn describe_component_uninstall(
     out: &mut dyn Write,
 ) -> Result<bool> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         writeln!(
             out,
             "[dry-run] Would remove binary: {}",
@@ -620,7 +625,7 @@ fn uninstall_component(
     ctx: &mut TaskContext<'_>,
 ) -> Result<bool> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         remove_binary_if_present(&paths.bin_dir.join(bin), ctx)?;
     }
     let touched_unit = if let Some((_, unit_name, _)) = spec.unit {
@@ -912,7 +917,7 @@ fn render_component_status(
     out: &mut dyn Write,
 ) -> Result<()> {
     let spec = component.spec();
-    if let Some(bin) = spec.binary {
+    for bin in component.binaries() {
         let sys_bin_dir = paths.system_prefix.join("bin");
         writeln!(
             out,
@@ -921,8 +926,9 @@ fn render_component_status(
             format_path_presence(&paths.bin_dir.join(bin)),
             format_path_presence(&sys_bin_dir.join(bin))
         )?;
-        render_unit_status(spec.unit, paths.systemd_user_dir, out)?;
-    } else if spec.is_assets {
+    }
+    render_unit_status(spec.unit, paths.systemd_user_dir, out)?;
+    if spec.is_assets {
         let sys_data_dir = paths.system_prefix.join("share/kylver");
         render_asset_status(paths.kylver_data_dir, &sys_data_dir, out)?;
     }

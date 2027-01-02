@@ -141,6 +141,7 @@ fn assert_shell_installed(sb: &Sandbox, install: &RecordedInstall) {
     );
     assert_paths_state(&[
         (sb.bin_dir.join("kylver-shell"), true),
+        (sb.bin_dir.join("kylver-dock"), true),
         (sb.bin_dir.join("kylver"), false),
         (
             sb.config_home.join("systemd/user/kylver-shell.service"),
@@ -172,6 +173,7 @@ fn assert_shell_uninstalled(
 ) {
     assert_paths_state(&[
         (sb.bin_dir.join("kylver-shell"), false),
+        (sb.bin_dir.join("kylver-dock"), false),
         (
             sb.config_home.join("systemd/user/kylver-shell.service"),
             false,

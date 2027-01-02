@@ -116,7 +116,7 @@ fn scene_ready(scene: &CompositorSnapshot, window_id: u64, revision: u64) -> boo
         && scene
             .windows
             .iter()
-            .any(|w| w.id == window_id && w.focused && !w.stashed && !w.settling)
+            .any(|w| w.id == window_id && w.focused && !w.is_hidden() && !w.settling)
 }
 
 fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
@@ -221,7 +221,7 @@ impl LoopData {
             || !state.core.is_dpms_on()
             || !state.is_window_visible(window)
             || state.core.is_overview_active()
-            || managed.stashed
+            || managed.is_hidden()
             || managed.desired_pose.hidden
         {
             return None;

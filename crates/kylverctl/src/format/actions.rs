@@ -44,18 +44,18 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Overview { action } => overview_confirmation(action),
         ControlRequest::WindowList => "No open windows.".to_owned(),
         ControlRequest::WindowFocus { id } => format!("Focused window {id}"),
-        ControlRequest::WindowClose { id: Some(id) } => format!("Closed window {id}"),
-        ControlRequest::WindowClose { id: None } => "Closed focused window".to_owned(),
-        ControlRequest::WindowToggleFloat { id: Some(id) } => {
-            format!("Toggled floating state for window {id}")
+        ControlRequest::WindowClose { id } => window_confirmation("Closed", *id, "focused"),
+        ControlRequest::WindowToggleFloat { id } => {
+            window_confirmation("Toggled floating state for", *id, "focused")
         }
-        ControlRequest::WindowToggleFloat { id: None } => {
-            "Toggled floating state for focused window".to_owned()
+        ControlRequest::MinimizeWindow { id } => window_confirmation("Minimized", *id, "focused"),
+        ControlRequest::RestoreWindow { id } => {
+            window_confirmation("Restored", *id, "most recently minimized")
         }
-        ControlRequest::StashWindow { id: Some(id) } => format!("Stashed window {id}"),
-        ControlRequest::StashWindow { id: None } => "Stashed focused window".to_owned(),
-        ControlRequest::UnstashWindow { id: Some(id) } => format!("Unstashed window {id}"),
-        ControlRequest::UnstashWindow { id: None } => "Unstashed most recent window".to_owned(),
+        ControlRequest::StashWindow { id } => window_confirmation("Stashed", *id, "focused"),
+        ControlRequest::UnstashWindow { id } => {
+            window_confirmation("Unstashed", *id, "most recent")
+        }
         ControlRequest::Launcher {
             action,
             route,
@@ -92,6 +92,13 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Rules { command } => super::rules::default_rules_confirmation(command),
         ControlRequest::SetGpuConfig(_) => "GPU configuration saved".to_owned(),
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
+    }
+}
+
+fn window_confirmation(action: &str, id: Option<u64>, default: &str) -> String {
+    match id {
+        Some(id) => format!("{action} window {id}"),
+        None => format!("{action} {default} window"),
     }
 }
 

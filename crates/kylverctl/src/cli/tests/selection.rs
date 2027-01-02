@@ -139,6 +139,8 @@ fn assert_window_targets(verb: &str, id: u64, request: impl Fn(Option<u64>) -> C
 fn window_actions_target_the_focused_window_or_an_explicit_id() {
     assert_window_targets("close", 99, |id| ControlRequest::WindowClose { id });
     assert_window_targets("float", 7, |id| ControlRequest::WindowToggleFloat { id });
+    assert_window_targets("minimize", 42, |id| ControlRequest::MinimizeWindow { id });
+    assert_window_targets("restore", 42, |id| ControlRequest::RestoreWindow { id });
     assert_window_targets("stash", 42, |id| ControlRequest::StashWindow { id });
     assert_window_targets("unstash", 99, |id| ControlRequest::UnstashWindow { id });
 }

@@ -469,6 +469,10 @@ fn overview_navigation_and_stash_requests_round_trip() {
         ControlRequest::Overview {
             action: OverviewAction::Scroll { delta_y: 120.5 },
         },
+        ControlRequest::MinimizeWindow { id: None },
+        ControlRequest::MinimizeWindow { id: Some(42) },
+        ControlRequest::RestoreWindow { id: None },
+        ControlRequest::RestoreWindow { id: Some(42) },
         ControlRequest::StashWindow { id: None },
         ControlRequest::StashWindow { id: Some(42) },
         ControlRequest::UnstashWindow { id: None },

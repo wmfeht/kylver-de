@@ -7,6 +7,7 @@ mod grab;
 mod grab_resize;
 pub(crate) mod layout_apply;
 mod lock_policy;
+mod minimize;
 mod monitor;
 pub(crate) mod overview;
 mod overview_launch;
@@ -275,6 +276,8 @@ fn try_dispatch_window_modes(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
 
 fn try_dispatch_focus_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
     match action {
+        Action::RestoreLastMinimized => minimize::restore_last_minimized(ctx),
+        Action::SetMinimized { id, minimized } => minimize::set_minimized(ctx, id, minimized),
         Action::FocusWindow { id } => focus::handle_focus_window(ctx, id),
         Action::FocusNext => spatial::handle_focus_cycle(ctx, true),
         Action::FocusPrev => spatial::handle_focus_cycle(ctx, false),
@@ -518,7 +521,7 @@ fn try_dispatch_shell_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
             let target_window = ctx
                 .state
                 .focused
-                .filter(|id| ctx.state.windows.get(id).is_some_and(|w| !w.stashed));
+                .filter(|id| ctx.state.windows.get(id).is_some_and(|w| !w.is_hidden()));
             let output = target_window
                 .and_then(|id| ctx.state.windows.get(&id))
                 .map_or(ctx.state.focused_output, |w| w.output);
@@ -706,7 +709,7 @@ fn emit_configure_for_window(
     let Some(win) = ctx.state.windows.get_mut(&id) else {
         return;
     };
-    if win.stashed {
+    if win.is_hidden() {
         return;
     }
     let key = win.workspace_key();

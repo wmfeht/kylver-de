@@ -277,7 +277,7 @@ fn launcher_from_snapshot(snap: &ShellSnapshot) -> LauncherSnapshot {
     let mut next_launcher = (*snap.launcher).clone();
     // Ensure open_windows always mirrors the live compositor snapshot even when a caller
     // constructed a synthetic snapshot manually.
-    let visible_windows = snap.compositor.visible_windows();
+    let visible_windows: Vec<_> = snap.compositor.workspace_windows().collect();
     if next_launcher.open_windows.is_empty() && !visible_windows.is_empty() {
         next_launcher.open_windows = visible_windows
             .into_iter()

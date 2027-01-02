@@ -261,6 +261,8 @@ fn window_requests(win_id: WindowId) -> Vec<ControlRequest> {
         ControlRequest::WindowFocus { id: win_id.0 },
         ControlRequest::WindowClose { id: Some(win_id.0) },
         ControlRequest::WindowToggleFloat { id: Some(win_id.0) },
+        ControlRequest::MinimizeWindow { id: None },
+        ControlRequest::RestoreWindow { id: Some(win_id.0) },
         ControlRequest::UnstashWindow { id: Some(win_id.0) },
     ]
 }

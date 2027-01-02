@@ -283,6 +283,13 @@ impl KylverState {
         (output_id, output_name)
     }
 
+    fn summary_modal_parent(&self, id: kylver_core::WindowId) -> Option<u64> {
+        if !self.modal_windows.contains(&id) {
+            return None;
+        }
+        self.modal_parent_window(id).map(|parent| parent.0)
+    }
+
     fn build_window_summary(
         &self,
         id: kylver_core::WindowId,
@@ -305,7 +312,7 @@ impl KylverState {
             && self.reconciler.visual_pose_ref(id).is_none();
         let settling = self.reconciler.is_window_geometry_animating(id)
             || (!self.core.is_overview_active()
-                && !win_state.stashed
+                && !win_state.is_hidden()
                 && self.is_window_visible(id)
                 && (awaiting_pose || geometry != desired));
         let (output_id, output_name) = self.window_output_info(id);
@@ -314,12 +321,7 @@ impl KylverState {
         let (hdr_override_source, has_hdr_override) =
             self.window_hdr_override_summary(id, output_id);
         let (decoration_insets, content_bounds_logical) = self.window_content_geometry(id, &pose);
-        let modal_parent = self
-            .modal_windows
-            .contains(&id)
-            .then(|| self.modal_parent_window(id))
-            .flatten()
-            .map(|parent| parent.0);
+
         Some(WindowSummary {
             id: id.0,
             app_id,
@@ -336,8 +338,9 @@ impl KylverState {
             decoration_insets: Some(decoration_insets),
             content_bounds_logical: Some(content_bounds_logical),
             settling,
-            modal_parent,
+            modal_parent: self.summary_modal_parent(id),
             stashed: win_state.stashed,
+            minimized: win_state.minimized,
             suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
             output_name,
             content_is_hdr,
@@ -379,6 +382,7 @@ impl KylverState {
             .window_order()
             .iter()
             .copied()
+            .chain(self.core.minimized_window_order().iter().copied())
             .chain(self.core.stashed_window_order())
             .filter_map(|id| self.build_window_summary(id, focused))
             .collect()
@@ -389,6 +393,7 @@ impl KylverState {
         // Keep the shell state_snapshot event within MAX_INLINE_SHELL_REPLY_BYTES.
         for out in &mut snapshot.outputs {
             out.wallpaper_source = None;
+            out.layout_runtime = self.layout_runtime_for(out);
         }
         snapshot
     }
@@ -399,6 +404,7 @@ impl KylverState {
             return;
         }
         let snapshot = self.shell_compositor_snapshot();
+        self.sync_layout_runtime(&snapshot);
         if let Ok(json) = serde_json::to_string(&snapshot) {
             self.shell.broadcast_state_snapshot(json);
         }

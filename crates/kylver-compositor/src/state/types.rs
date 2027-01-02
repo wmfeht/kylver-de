@@ -105,6 +105,7 @@ impl Cacheable for PendingCommitInfo {
 
 pub(super) struct UnmappedWaylandToplevel {
     pub(super) surface: ToplevelSurface,
+    pub(super) requested_minimized: bool,
     pub(super) requested_maximized: Option<bool>,
     pub(super) requested_fullscreen: Option<bool>,
     pub(super) awaiting_initial_commit: bool,
@@ -352,6 +353,7 @@ pub enum ShellRestartPhase {
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
     pub is_trusted_shell: bool,
+    pub(crate) is_layout_runtime: bool,
     pub trusted_shell_pid: Option<i32>,
     pub is_trusted_portal: bool,
     pub trusted_portal_pid: Option<i32>,
@@ -363,65 +365,42 @@ impl ClientState {
     #[must_use]
     pub fn trusted_shell() -> Self {
         Self {
-            compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
-            trusted_shell_pid: None,
-            is_trusted_portal: false,
-            trusted_portal_pid: None,
-            security_context: None,
-            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn trusted_external_shell(pid: i32) -> Self {
         Self {
-            compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
             trusted_shell_pid: Some(pid),
-            is_trusted_portal: false,
-            trusted_portal_pid: None,
-            security_context: None,
-            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn trusted_portal() -> Self {
         Self {
-            compositor_state: CompositorClientState::default(),
-            is_trusted_shell: false,
-            trusted_shell_pid: None,
             is_trusted_portal: true,
-            trusted_portal_pid: None,
-            security_context: None,
-            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn trusted_external_portal(pid: i32) -> Self {
         Self {
-            compositor_state: CompositorClientState::default(),
-            is_trusted_shell: false,
-            trusted_shell_pid: None,
             is_trusted_portal: true,
             trusted_portal_pid: Some(pid),
-            security_context: None,
-            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn sandboxed(context: SecurityContext) -> Self {
         Self {
-            compositor_state: CompositorClientState::default(),
-            is_trusted_shell: false,
-            trusted_shell_pid: None,
-            is_trusted_portal: false,
-            trusted_portal_pid: None,
             security_context: Some(context),
-            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ..Self::default()
         }
     }
 

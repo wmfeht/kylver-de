@@ -574,7 +574,7 @@ impl KylverState {
         if self
             .core
             .window(win_id)
-            .is_some_and(|w| w.stashed || w.fullscreen)
+            .is_some_and(|w| w.is_hidden() || w.fullscreen)
         {
             return;
         }
@@ -612,7 +612,7 @@ impl KylverState {
         let Some(win) = self.core.window(win_id) else {
             return;
         };
-        if win.stashed || win.fullscreen {
+        if win.is_hidden() || win.fullscreen {
             return;
         }
         let cur_rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
@@ -686,7 +686,7 @@ impl KylverState {
         let Some(rect) = self
             .core
             .window(id)
-            .filter(|w| !w.stashed && !w.fullscreen)
+            .filter(|w| !w.is_hidden() && !w.fullscreen)
             .map(|w| w.floating_rect.unwrap_or(w.desired_pose.rect))
         else {
             return;

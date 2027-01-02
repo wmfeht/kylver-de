@@ -315,6 +315,7 @@ pub(crate) fn poll_shell_supervisor(
         notify_systemd,
     } = context;
     let now = Instant::now();
+    state.poll_layout_runtime(now);
     let mode_changed = apply_pending_shell_ownership_mode(
         supervisor,
         state,

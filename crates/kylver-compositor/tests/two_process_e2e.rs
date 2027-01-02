@@ -3,6 +3,8 @@
 mod common;
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
+#[path = "two_process_e2e/dock.rs"]
+mod dock;
 
 use dispatch::{EventContext, Global, HandleEvent, HandleGlobal};
 use std::{
@@ -39,7 +41,7 @@ fn resolve_or_build_shell_binary() -> PathBuf {
     SHELL_BIN_PATH
         .get_or_init(|| {
             let candidate = resolve_shell_binary(None);
-            if candidate.is_file() {
+            if candidate.is_file() && candidate.with_file_name("kylver-dock").is_file() {
                 return candidate;
             }
 

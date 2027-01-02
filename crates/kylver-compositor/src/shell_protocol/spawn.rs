@@ -57,24 +57,7 @@ pub(super) struct ShellLaunch<'a> {
     pub extra_env: &'a [(String, String)],
 }
 
-pub(super) fn launch(
-    display_handle: &DisplayHandle,
-    launch: ShellLaunch<'_>,
-) -> anyhow::Result<(Client, Child)> {
-    let ShellLaunch {
-        binary_hint,
-        args,
-        socket_name,
-        extra_env,
-    } = launch;
-    let binary = resolve_shell_binary(binary_hint);
-    let (parent, child_stream) =
-        UnixStream::pair().context("failed to create UnixStream pair for kylver-shell")?;
-
-    fcntl_setfd(&child_stream, FdFlags::empty())
-        .context("failed to clear FD_CLOEXEC on kylver-shell WAYLAND_SOCKET")?;
-    let child_fd = child_stream.as_raw_fd();
-
+fn cursor_env(extra_env: &[(String, String)]) -> (String, String) {
     let has_explicit_theme = extra_env.iter().any(|(k, _)| k == "XCURSOR_THEME");
     let has_explicit_size = extra_env.iter().any(|(k, _)| k == "XCURSOR_SIZE");
     let (xcursor_theme, cursor_size_px) = if has_explicit_theme && has_explicit_size {
@@ -91,6 +74,29 @@ pub(super) fn launch(
     };
     let xcursor_theme = crate::xwayland::sanitize_cursor_theme(&xcursor_theme).to_owned();
     let xcursor_size = cursor_size_px.to_string();
+    (xcursor_theme, xcursor_size)
+}
+
+pub(super) fn launch(
+    display_handle: &DisplayHandle,
+    launch: ShellLaunch<'_>,
+    client_state: ClientState,
+) -> anyhow::Result<(Client, Child)> {
+    let ShellLaunch {
+        binary_hint,
+        args,
+        socket_name,
+        extra_env,
+    } = launch;
+    let binary = resolve_shell_binary(binary_hint);
+    let (parent, child_stream) =
+        UnixStream::pair().context("failed to create UnixStream pair for kylver-shell")?;
+
+    fcntl_setfd(&child_stream, FdFlags::empty())
+        .context("failed to clear FD_CLOEXEC on kylver-shell WAYLAND_SOCKET")?;
+    let child_fd = child_stream.as_raw_fd();
+
+    let (xcursor_theme, xcursor_size) = cursor_env(extra_env);
     let mut cmd = crate::rlimit::command(&binary);
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
@@ -114,7 +120,7 @@ pub(super) fn launch(
     drop(child_stream);
 
     let mut dh = display_handle.clone();
-    let client = match dh.insert_client(parent, Arc::new(ClientState::trusted_shell())) {
+    let client = match dh.insert_client(parent, Arc::new(client_state)) {
         Ok(client) => client,
         Err(err) => {
             let _ = child.kill();

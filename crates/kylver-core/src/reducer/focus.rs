@@ -18,9 +18,10 @@ pub(crate) fn handle_focus_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
     else {
         return;
     };
-    if !ctx.state.is_workspace_key_visible(key) {
+    if ctx.state.is_zero_output_limbo() || !ctx.state.is_workspace_key_visible(key) {
         return;
     }
+    let id = super::minimize::restore_for_focus(ctx, id);
     if key.output != ctx.state.focused_output {
         ctx.state.focused_output = key.output;
         ctx.state.sync_focused_output_cache();
@@ -37,7 +38,7 @@ pub(crate) fn handle_switch_floating_tiling_focus(ctx: &mut ReduceCtx<'_, '_>) {
         .state
         .focused
         .and_then(|id| ctx.state.windows.get(&id))
-        .is_some_and(|w| !w.stashed && w.floating);
+        .is_some_and(|w| !w.is_hidden() && w.floating);
     let want_floating = !currently_floating;
     if let Some(next) = find_layer_focus_target(ctx.state, key, want_floating) {
         ctx.state.focused = Some(next);
@@ -125,7 +126,7 @@ fn find_parent_chain_ancestor(
 }
 
 fn is_other_active_on_key(win: &WindowState, focused_id: WindowId, key: WorkspaceKey) -> bool {
-    !win.stashed && win.workspace_key() == key && win.id != focused_id
+    !win.is_hidden() && win.workspace_key() == key && win.id != focused_id
 }
 
 fn is_obstructing_fullscreen(
@@ -147,7 +148,7 @@ fn exit_obstructing_fullscreen_for_focus(
     let Some((key, is_fullscreen)) = state
         .windows
         .get(&focused_id)
-        .filter(|w| !w.stashed)
+        .filter(|w| !w.is_hidden())
         .map(|w| (w.workspace_key(), w.fullscreen))
     else {
         return false;
@@ -251,7 +252,7 @@ fn is_active_on_key(state: &CompositorState, id: &WindowId, key: WorkspaceKey) -
     state
         .windows
         .get(id)
-        .is_some_and(|w| !w.stashed && w.workspace_key() == key)
+        .is_some_and(|w| !w.is_hidden() && w.workspace_key() == key)
 }
 
 fn is_floating_or_maximized(state: &CompositorState, id: WindowId) -> bool {
@@ -269,7 +270,7 @@ fn is_window_fullscreen(state: &CompositorState, id: WindowId) -> bool {
     state
         .windows
         .get(&id)
-        .is_some_and(|w| !w.stashed && w.fullscreen)
+        .is_some_and(|w| !w.is_hidden() && w.fullscreen)
 }
 
 pub(crate) fn mru_focus_on_key(state: &CompositorState, key: WorkspaceKey) -> Option<WindowId> {

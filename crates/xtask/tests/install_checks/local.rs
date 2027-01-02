@@ -4,7 +4,8 @@ use super::*;
 
 pub(crate) fn binaries(sb: &Sandbox) {
     // All binaries installed with 0755
-    assert_eq!(BINARIES.len(), 8);
+    assert_eq!(BINARIES.len(), 9);
+    assert!(BINARIES.contains(&"kylver-dock"));
     assert!(BINARIES.contains(&"kylver-plugin-preview"));
     assert!(BINARIES.contains(&"kylver-portal"));
     assert!(BINARIES.contains(&"kylver-recorder"));
@@ -471,11 +472,13 @@ pub(crate) fn cli_paths(sb: &Sandbox, check: fn(&Path, &[&str])) {
 }
 
 pub(crate) fn install_preview(stdout: &str) {
+    assert!(!stdout.contains("-p kylver-dock"));
     assert_contains(
         stdout,
         &[
             "[dry-run]",
             "cargo build --profile release-fast",
+            "kylver-dock",
             "kylver-portal",
             "input.toml",
             "xdg-desktop-portal-kylver.service",

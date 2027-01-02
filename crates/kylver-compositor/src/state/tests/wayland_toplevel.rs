@@ -347,3 +347,23 @@ fn fullscreen_mod_drag_and_xdg_toplevel_move_request_are_refused() {
         });
     }
 }
+
+#[test]
+fn wayland_minimize_before_and_after_initial_commit_restores_on_focus() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-wayland-minimize", Size::new(1280, 720));
+    let window = client.shell(6, 6).window();
+    window.top.set_minimized();
+    let id = client.map(&mut display, &mut state, &window);
+    assert_eq!(state.core.minimized_window_order(), &[id]);
+    assert!(state.focus_window(id));
+    assert_eq!(state.core.focused_window(), Some(id));
+    window.top.set_minimized();
+    client.pump(&mut display, &mut state);
+    let windows = state.window_summaries();
+    assert!(
+        matches!(windows.as_slice(), [w] if w.id == id.0 && w.minimized && !w.stashed && !w.focused)
+    );
+    assert!(!state.is_window_visible(id));
+    assert!(state.core.stashed_window_order().is_empty());
+}

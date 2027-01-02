@@ -162,7 +162,12 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
                 .map(OverviewItemId::Window)
                 .filter(|item| ctx.state.overview.filtered_items.contains(item))
         });
-    ctx.state.overview.selected_item = initial_selected;
+    ctx.state.overview.selected_item = initial_selected.or_else(|| {
+        ctx.state
+            .last_minimized_on_focused_workspace()
+            .map(OverviewItemId::Window)
+            .filter(|item| ctx.state.overview.filtered_items.contains(item))
+    });
     ctx.state.overview.sync_window_mirrors();
     ctx.layout_dirty = true;
 }
@@ -254,7 +259,7 @@ fn close_overview_cancel(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
         ctx.state
             .windows
             .get(&win_id)
-            .is_some_and(|w| !w.stashed && w.workspace == ctx.state.active_workspace)
+            .is_some_and(|w| !w.is_hidden() && w.workspace == ctx.state.active_workspace)
     });
     if can_focus_origin {
         ctx.state.focused = origin.window;
@@ -288,6 +293,11 @@ fn close_overview_commit(
         return;
     };
 
+    if ctx.state.is_zero_output_limbo() {
+        ctx.layout_dirty = true;
+        return;
+    }
+    let win_id = super::minimize::restore_for_focus(ctx, win_id);
     if mode == CloseOverviewMode::PullToCurrent {
         close_overview_pull_window(ctx, origin, win_id);
     } else {
@@ -356,7 +366,8 @@ fn close_overview_pull_window(
         .get(&win_id)
         .map_or(dest_key, crate::state::WindowState::workspace_key);
     if src_key != dest_key {
-        workspace_move::move_windows_to_key_internal(ctx, &[win_id], dest_key, None);
+        let group = stash::modal_group(ctx.state, win_id, |w| !w.is_hidden());
+        workspace_move::move_windows_to_key_internal(ctx, &group, dest_key, None);
     }
     ctx.state.return_home_bookmarks.remove(&win_id);
     window::promote_window_to_primary_slot(ctx.state, win_id);
@@ -515,6 +526,13 @@ fn ordered_overview_workspace_ids(
         append_valid_overview_ids(state, key, plugin_order, &mut ws_ids);
     }
     append_missing_ids(fallback, &mut ws_ids);
+    ws_ids.extend(
+        state
+            .minimized_window_order()
+            .iter()
+            .copied()
+            .filter(|id| state.window(*id).is_some_and(|w| w.workspace_key() == key)),
+    );
     ws_ids
 }
 
@@ -538,7 +556,7 @@ fn append_valid_overview_ids(
         let valid = state
             .windows
             .get(&id)
-            .is_some_and(|w| !w.stashed && w.workspace_key() == key);
+            .is_some_and(|w| !w.is_hidden() && w.workspace_key() == key);
         if valid && !ws_ids.contains(&id) {
             ws_ids.push(id);
         }

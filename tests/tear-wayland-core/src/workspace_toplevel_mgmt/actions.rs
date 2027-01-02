@@ -636,17 +636,15 @@ pub fn apply_action(app: &mut WorkspaceToplevelMgmtApp, action: MgmtAction) {
             clear_pending_snapshots(app);
             app.pump_all();
         }
-        MgmtAction::ToplevelSetMinimized { obs, slot, enabled } => {
-            let Some((_, ft_h)) = ft_handle_for_slot(app, obs, slot) else {
-                return;
-            };
-            if enabled {
-                ft_h.set_minimized();
-            } else {
-                ft_h.unset_minimized();
+        MgmtAction::XdgSetMinimized { slot } => {
+            if let Some(entry) = app.windows.get(&slot) {
+                entry.handle.toplevel.set_minimized();
+                clear_pending_snapshots(app);
+                app.pump_all();
             }
-            clear_pending_snapshots(app);
-            app.pump_all();
+        }
+        MgmtAction::ToplevelSetMinimized { obs, slot, enabled } => {
+            handle_set_minimized(app, obs, slot, enabled);
         }
         MgmtAction::ToplevelSetFullscreen { obs, slot, target } => {
             handle_set_fullscreen(app, obs, slot, target);
@@ -722,4 +720,22 @@ pub fn apply_action(app: &mut WorkspaceToplevelMgmtApp, action: MgmtAction) {
             clear_pending_snapshots(app);
         }
     }
+}
+
+fn handle_set_minimized(
+    app: &mut WorkspaceToplevelMgmtApp,
+    obs: ObserverKind,
+    slot: WindowSlot,
+    enabled: bool,
+) {
+    let Some((_, ft_h)) = ft_handle_for_slot(app, obs, slot) else {
+        return;
+    };
+    if enabled {
+        ft_h.set_minimized();
+    } else {
+        ft_h.unset_minimized();
+    }
+    clear_pending_snapshots(app);
+    app.pump_all();
 }

@@ -127,6 +127,7 @@ impl Session {
             config.enable_keyring,
         );
         let session_env_pairs = session_env.as_pairs();
+        state.shell.set_runtime_environment(&session_env_pairs);
         let mut activation_env = NestedActivationEnv::new(SessionEnvSync::new());
         let published =
             activation_env.sync_startup(&session_env, state.should_publish_activation_env());

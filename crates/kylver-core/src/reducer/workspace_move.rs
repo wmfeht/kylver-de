@@ -148,7 +148,7 @@ fn restore_relocated_fullscreen(
         ctx.state
             .windows
             .get(id)
-            .is_some_and(|w| !w.stashed && w.workspace_key() == active_key && w.fullscreen)
+            .is_some_and(|w| !w.is_hidden() && w.workspace_key() == active_key && w.fullscreen)
     });
     if let Some(lff) = valid_last {
         ctx.state.last_fullscreen_focus.insert(active_key, lff);
@@ -163,7 +163,7 @@ fn restore_single_fullscreen(
     let Some(win) = state.windows.get_mut(&id) else {
         return false;
     };
-    if win.stashed || win.workspace_key() != active_key || win.fullscreen {
+    if win.is_hidden() || win.workspace_key() != active_key || win.fullscreen {
         return false;
     }
     win.fullscreen = true;
@@ -179,7 +179,7 @@ fn restore_relocated_focus(
         state
             .windows
             .get(id)
-            .is_some_and(|w| !w.stashed && w.workspace_key() == active_key)
+            .is_some_and(|w| !w.is_hidden() && w.workspace_key() == active_key)
     });
     if let Some(restore_id) = valid_restore {
         state.focused = Some(restore_id);
@@ -249,7 +249,7 @@ fn relocate_single_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, batch: &mut
     let target_key = batch.target_key;
     let Some((old_key, is_floating, app_id, title)) = ctx.state.windows.get(&id).and_then(|win| {
         let old_key = win.workspace_key();
-        (!win.stashed && old_key != target_key)
+        (!win.is_hidden() && old_key != target_key)
             .then(|| (old_key, win.floating, win.app_id.clone(), win.title.clone()))
     }) else {
         return;
@@ -373,7 +373,7 @@ pub(super) fn ensure_active_workspace_focus_valid(
         state
             .windows
             .get(&fid)
-            .is_some_and(|w| !w.stashed && w.workspace_key() == active_key)
+            .is_some_and(|w| !w.is_hidden() && w.workspace_key() == active_key)
     });
     if !active_still_valid {
         state.focused = focus::resolve_focus_after_loss(state, active_key, suggested_focus);
@@ -446,7 +446,7 @@ fn record_batch_focus_hint(state: &mut CompositorState, focus_id: WindowId, batc
     let valid_tiled = state
         .windows
         .get(&focus_id)
-        .is_some_and(|w| !w.stashed && w.workspace_key() == target_key && !w.floating);
+        .is_some_and(|w| !w.is_hidden() && w.workspace_key() == target_key && !w.floating);
     if valid_tiled {
         state.last_tiled_focus.insert(target_key, focus_id);
         focus::record_focus_history(state, target_key, focus_id);
@@ -513,7 +513,7 @@ fn notify_destination_floating_windows(ctx: &mut ReduceCtx<'_, '_>, batch: &mut 
 }
 
 fn is_active_fullscreen(win: &crate::state::WindowState, key: WorkspaceKey) -> bool {
-    !win.stashed && win.workspace_key() == key && win.fullscreen
+    !win.is_hidden() && win.workspace_key() == key && win.fullscreen
 }
 
 fn is_active_maximized_tiled(win: &crate::state::WindowState, key: WorkspaceKey) -> bool {

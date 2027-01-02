@@ -177,7 +177,7 @@ impl KylverState {
         let Some(current_key) = self
             .core
             .window(id)
-            .filter(|w| !w.stashed)
+            .filter(|w| !w.is_hidden())
             .map(|w| w.workspace_key())
         else {
             return;

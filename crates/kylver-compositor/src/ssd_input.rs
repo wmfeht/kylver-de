@@ -661,7 +661,10 @@ fn left_button_ssd_outcome(
     let action = match zone {
         SsdHitZone::ClientArea => return SsdPointerOutcome::ClientArea { window_id },
         SsdHitZone::ButtonClose => return button_outcome(window_id, zone, None),
-        SsdHitZone::ButtonMinimize => Action::StashWindow(window_id),
+        SsdHitZone::ButtonMinimize => Action::SetMinimized {
+            id: window_id,
+            minimized: true,
+        },
         SsdHitZone::ButtonFloat => Action::ToggleFloating { id: window_id },
         SsdHitZone::ButtonMaximize => {
             let currently_maximized = state
@@ -1321,38 +1324,52 @@ mod tests {
         rect: Rect,
         layout: kylver_ssd::TitlebarLayout,
     ) {
-        let float_btn = layout.float_button().expect("float button must fit");
-        let float_x = rect.x + float_btn.x + float_btn.width * 0.5;
-        let float_y = rect.y + float_btn.y + float_btn.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(state, float_x, float_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: win_id,
-                zone: SsdHitZone::ButtonFloat,
-                action: Some(Action::ToggleFloating { id: win_id }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
-        );
-
-        // Maximize dispatches real maximize (not fullscreen).
-        let max_btn = layout.maximize_button().expect("maximize button must fit");
-        let max_x = rect.x + max_btn.x + max_btn.width * 0.5;
-        let max_y = rect.y + max_btn.y + max_btn.height * 0.5;
-        assert_eq!(
-            route_ssd_button_press(state, max_x, max_y, true),
-            SsdPointerOutcome::HandledAction {
-                window_id: win_id,
-                zone: SsdHitZone::ButtonMaximize,
-                action: Some(Action::SetMaximized {
+        for (button, zone, action) in [
+            (
+                layout.float_button(),
+                SsdHitZone::ButtonFloat,
+                Action::ToggleFloating { id: win_id },
+            ),
+            (
+                layout.maximize_button(),
+                SsdHitZone::ButtonMaximize,
+                Action::SetMaximized {
                     id: win_id,
                     maximized: true,
-                }),
-                start_move: false,
-                start_resize: None,
-                close_window: false,
-            }
+                },
+            ),
+        ] {
+            let button = button.expect("button must fit");
+            let x = rect.x + button.x + button.width * 0.5;
+            let y = rect.y + button.y + button.height * 0.5;
+            assert_eq!(
+                route_ssd_button_press(state, x, y, true),
+                button_outcome(win_id, zone, Some(action))
+            );
+        }
+    }
+
+    #[test]
+    fn minimize_button_dispatches_minimize_without_stashing() {
+        let (_display, state) = create_test_state(Size::new(1280, 720));
+        let id = WindowId(42);
+        let zone = SsdHitZone::ButtonMinimize;
+        let hit = SsdButtonHit {
+            window_id: id,
+            zone,
+            pointer: (100.0, 30.0),
+        };
+        let outcome = left_button_ssd_outcome(&state, hit, SsdNegotiationPolicy::default());
+        assert_eq!(
+            outcome,
+            button_outcome(
+                id,
+                zone,
+                Some(Action::SetMinimized {
+                    id,
+                    minimized: true
+                })
+            )
         );
     }
 

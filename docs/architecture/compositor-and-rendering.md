@@ -75,6 +75,10 @@ flowchart LR
   - `Mod+O` re-press cancels back to `origin_workspace`; `Esc` clears filter first, then cancels; `Mod+W` thaws (if frozen) and closes the selected window while keeping overview open.
   - Resolved non-printable / modifier workflow shortcuts for session lock (`Mod+Escape`, `XF86ScreenSaver`, or rebound lock chords), capture/recording, audio (volume, mute, mic mute), MPRIS media transport, display/keyboard brightness, and keyboard layout switching route before Overview's local keys.
 
+### Minimized windows
+
+A minimized window retains its output, workspace and floating geometry. The reducer removes its modal group from normal layout and focus order, keeps the group in the workspace’s Overview section and tracks minimization order for restoration. Activating a minimized window restores the group. The window stays searchable and the stash suspension policy does not run. SSD, XDG and foreign-toplevel minimize requests all use this state. The global stash has a separate restore policy and does not set the foreign-toplevel minimized flag.
+
 ### Window Stash (`Mod+S`) & Hybrid Suspend Safety (`stash/`)
 Stashed windows leave `workspace_window_order` (unreachable via normal workspace switching) and appear in the overview `STASH` section. `StashSuspendManager` applies a two-stage suspend lifecycle designed to never freeze active media, shared processes, or IPC owners:
 

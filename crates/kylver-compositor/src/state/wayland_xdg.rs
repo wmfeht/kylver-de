@@ -265,6 +265,7 @@ impl XdgShellHandler for KylverState {
             wl_id,
             UnmappedWaylandToplevel {
                 surface,
+                requested_minimized: false,
                 requested_maximized: None,
                 requested_fullscreen: None,
                 awaiting_initial_commit: true,
@@ -402,6 +403,18 @@ impl XdgShellHandler for KylverState {
                 pointer,
                 edges: map_xdg_resize_edge(edges),
             });
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(&id) = self.surface_to_window.get(&wl_id) {
+            self.dispatch(Action::SetMinimized {
+                id,
+                minimized: true,
+            });
+        } else if let Some(pending) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            pending.requested_minimized = true;
         }
     }
 

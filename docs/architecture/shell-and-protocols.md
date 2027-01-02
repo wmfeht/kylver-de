@@ -35,6 +35,14 @@ Serves Kylver's own out-of-process desktop shell (`kylver_shell_manager_v1` + `k
   - Overview & stash integration (v6): `sync_app_catalog_fd`, `sync_activity_snapshot` (PipeWire `pipewire.sec.pid`, MPRIS/SNI tray PIDs), and `launch_desktop_app`.
   - Live HDR control (v7): per-window and per-output HDR requests, `hdr_popover_command`, `hdr_state_snapshot(_fd)`, `hdr_revert_pending`, and A/B compare toggles.
 
+### Layout runtimes
+
+The optional top-level `runtime = "dock"` in a layout manifest requests the bundled `kylver-dock` service. Omit the key for a layout with no runtime. Only layouts can request a runtime, and the manifest parser rejects executable paths and unknown service names. A missing dock executable leaves the layout usable.
+
+When the shell is connected, the compositor starts one dock process for all independent outputs whose active layout requests it. It stops the process when the last dependency goes away or the shell disconnects. The dock connects over a compositor-created Wayland socket. Its manager receives snapshots, theme changes and GPU reset events separately from the main shell manager. It never participates in shell command or session lock arbitration.
+
+Each requesting output gets a top-layer `dock:<connector>` panel. The dock uses `CpuPanelRuntime` and the shell memfd ring, including atlas resynchronization, frame acknowledgements and output scaling. Running applications and minimized windows are scoped by output and workspace. The dock seeds its pins from launcher apps, then saves edits to `dock-pins.toml` beside `pins.toml`. Launcher folders and pins stay intact.
+
 ### Third-Party Shell Protocol: `zwlr_layer_shell_v1` (v1–v5)
 Advertised to unsandboxed clients alongside `kylver_shell_v1` regardless of `ShellOwnershipMode`, enabling bars (`waybar`, `quickshell`, `eww`), launchers (`fuzzel`, `rofi-wayland`, `walker`), notification daemons (`mako`, `dunst`, `swaync`), wallpaper daemons (`swaybg`, `swww`/`awww`, `mpvpaper`), region selectors (`slurp`), and logout menus (`wlogout`):
 - **Direct v5 dispatch (`kylver-compositor::layer_shell`):** Implements `GlobalDispatch<ZwlrLayerShellV1>`, `Dispatch<ZwlrLayerShellV1>`, and `Dispatch<ZwlrLayerSurfaceV1>` directly on `KylverState` via `smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server` (rather than Smithay's v4-only `WlrLayerShellState`, which drops `set_exclusive_edge`). Supports `get_layer_surface`, `destroy`, `set_layer` (posting `InvalidLayer` on the retained `Weak<ZwlrLayerShellV1>` manager), `keyboard_interactivity::on_demand` (v4+, rejecting `< v4`), and v5 `set_exclusive_edge` (validated on `wl_surface.commit` with `InvalidExclusiveEdge` so `set_exclusive_edge` may precede `set_anchor`). Missing, disabled, or mirrored outputs initialize an `Inert` resource and send `closed()` immediately; teardown runs identically from both `zwlr_layer_surface_v1.destroy` and `CompositorHandler::destroyed`.
@@ -82,7 +90,7 @@ Allows unprivileged `xdg_toplevel` applications (such as `kylver-settings`) to s
 
 - **`kylver-kit`:** Maps `kylver-tokens::SemanticTokens` into `KylverLook` (linear-light `rune::Color`, concentric roundness, transparency/blur/dimming, typography) plus a self-contained Lucide SVG icon catalog (`icons.rs`), WCAG-contrast-checked `panel_ui` controls, hover-expanding thin scrollbars, and dynamic system Nerd Font discovery (`fonts.rs`).
 - **`kylver-shell-core`:** Owns the `calloop` Wayland client loop, multi-monitor panel coordination, display notch/cutout handling (`cutout.rs`), hardware key dispatch (`hardware_dispatch.rs`), idle daemon integration, `session_lock` client, `TooltipManager`, `PopupCoordinator`, and Luau extension host (`luau_host/`).
-- **`kylver-shell-ui`:** Consolidates built-in Rune surfaces—5-zone status bar (`bar/`), Start Menu launcher (`start_menu/`), quick settings, dock, notifications/OSD (`notifications_overlay/`), capture overlay & HUD, HDR quick popover (`hdr_popover/`), lock screen (`lock_screen.rs`), and the declarative Luau `ViewNode` renderer (`luau_renderer/`, `luau_bar/`, `luau_panel/`, `luau_modal/`).
+- **`kylver-shell-ui`:** Consolidates built-in Rune surfaces—5-zone status bar (`bar/`), Start Menu launcher (`start_menu/`), quick settings, notifications/OSD (`notifications_overlay/`), capture overlay & HUD, HDR quick popover (`hdr_popover/`), lock screen (`lock_screen.rs`), and the declarative Luau `ViewNode` renderer (`luau_renderer/`, `luau_bar/`, `luau_panel/`, `luau_modal/`).
 - **Headless UI harness (`kylver-shell-harness`):** Drives `kylver-shell-ui` offline with deterministic fixtures (`mise run harness`, `mise run test-harness`), isolated from the live desktop session unless `--live` is passed.
 
 ### Kylver icon: Panes

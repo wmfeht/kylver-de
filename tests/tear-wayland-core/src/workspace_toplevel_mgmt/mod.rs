@@ -106,6 +106,7 @@ pub enum ProbeKind {
     ExtWorkspaceOutputTopologyAndRename,
     ExtWorkspaceAtomicCommitQueueCapAndIsolation,
     ExtWorkspaceUrgencyAndStop,
+    MinimizeAndRestore,
     ForeignToplevelVersionGating,
     ForeignToplevelParentLifecycle,
     ForeignToplevelActivateEdgeCases,
@@ -121,12 +122,13 @@ pub enum ProbeKind {
 }
 
 impl ProbeKind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::SandboxGatingEndToEnd,
         Self::ExtWorkspaceInitialSnapshotAndLateBind,
         Self::ExtWorkspaceOutputTopologyAndRename,
         Self::ExtWorkspaceAtomicCommitQueueCapAndIsolation,
         Self::ExtWorkspaceUrgencyAndStop,
+        Self::MinimizeAndRestore,
         Self::ForeignToplevelVersionGating,
         Self::ForeignToplevelParentLifecycle,
         Self::ForeignToplevelActivateEdgeCases,
@@ -224,6 +226,9 @@ pub enum MgmtAction {
         obs: ObserverKind,
         slot: WindowSlot,
         enabled: bool,
+    },
+    XdgSetMinimized {
+        slot: WindowSlot,
     },
     ToplevelSetMinimized {
         obs: ObserverKind,
@@ -654,6 +659,7 @@ impl Test for WorkspaceToplevelMgmtTest {
                     })
                     .weight(1),
                 );
+                out.push(Choice::exact(MgmtAction::XdgSetMinimized { slot }).weight(2));
                 out.push(Choice::exact(MgmtAction::FocusWindowDirect { slot }).weight(2));
                 out.push(
                     Choice::exact(MgmtAction::UpdateWindowTitle { slot, alt: true }).weight(1),
@@ -707,22 +713,12 @@ impl Test for WorkspaceToplevelMgmtTest {
                         })
                         .weight(1),
                     );
-                    out.push(
-                        Choice::exact(MgmtAction::ToplevelSetMinimized {
-                            obs,
-                            slot,
-                            enabled: true,
-                        })
-                        .weight(1),
-                    );
-                    out.push(
-                        Choice::exact(MgmtAction::ToplevelSetMinimized {
-                            obs,
-                            slot,
-                            enabled: false,
-                        })
-                        .weight(1),
-                    );
+                    for enabled in [true, false] {
+                        out.push(
+                            Choice::exact(MgmtAction::ToplevelSetMinimized { obs, slot, enabled })
+                                .weight(1),
+                        );
+                    }
                     for target in [
                         FullscreenTarget::None,
                         FullscreenTarget::FirstOutput,

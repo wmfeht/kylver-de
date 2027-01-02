@@ -151,8 +151,7 @@ impl ServiceHubInner {
         // concurrent compositor updates during disk scanning are never clobbered.
         next.open_windows = snap
             .compositor
-            .visible_windows()
-            .into_iter()
+            .workspace_windows()
             .map(|w| {
                 OpenWindowEntry::from_summary_with_fallback(w, &next.apps, Some(&self.icon_cache))
             })

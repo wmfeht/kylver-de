@@ -56,6 +56,7 @@ pub enum ShellProtoAction {
     ConnectShell,
     DisconnectShell,
     DestroyShellManager,
+    ProbeDockSnapshot,
     CreatePanel {
         role: RoleChoice,
         layer: LayerChoice,
@@ -286,6 +287,7 @@ impl Test for ShellProtocolTest {
         } else {
             out.push(Choice::exact(ShellProtoAction::DisconnectShell).weight(3));
             out.push(Choice::exact(ShellProtoAction::DestroyShellManager));
+            out.push(Choice::exact(ShellProtoAction::ProbeDockSnapshot).weight(3));
             push_panel_creation_choices(&mut out, n_panels);
             push_panel_mutation_choices(&mut out, n_panels);
         }
@@ -321,6 +323,7 @@ fn push_panel_creation_choices(out: &mut Vec<Choice<ShellProtoAction>>, n_panels
         (RoleChoice::Bar, LayerChoice::Bar, true),
         (RoleChoice::Launcher, LayerChoice::Overlay, false),
         (RoleChoice::Panel, LayerChoice::Top, false),
+        (RoleChoice::Panel, LayerChoice::Top, true),
         (RoleChoice::Modal, LayerChoice::Overlay, false),
         (RoleChoice::Hud, LayerChoice::Bottom, true),
     ] {
