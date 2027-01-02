@@ -264,6 +264,7 @@ fn validate_widget_draw_slice(
         .checked_add(w.draw_range_len as usize)
         .ok_or(DesktopWireError::Overflow("widget.draw_range"))?;
     let mut depth: u8 = 0;
+    let mut max_depth: u8 = 0;
     for idx in start..end {
         if covered[idx] {
             return Err(DesktopWireError::DuplicateEntry("widget.draw_range"));
@@ -276,9 +277,16 @@ fn validate_widget_draw_slice(
             ));
         }
         depth = validate_draw_range_record(r, meshes, depth)?;
+        max_depth = max_depth.max(depth);
     }
     if depth != 0 {
         return Err(DesktopWireError::UnbalancedGroup);
+    }
+    if w.clip_depth < max_depth {
+        return Err(DesktopWireError::ClipDepthExceeded {
+            actual: max_depth,
+            max: w.clip_depth,
+        });
     }
     Ok(())
 }

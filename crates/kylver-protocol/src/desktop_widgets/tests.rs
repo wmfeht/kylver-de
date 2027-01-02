@@ -339,6 +339,13 @@ fn scene_revision_round_trip_and_bounds_checks() {
         Err(DesktopWireError::UnbalancedGroup)
     );
 
+    let mut underdeclared_depth = sample_scene();
+    underdeclared_depth.widgets[0].clip_depth = 0;
+    assert_eq!(
+        encode_scene_revision(&underdeclared_depth),
+        Err(DesktopWireError::ClipDepthExceeded { actual: 1, max: 0 })
+    );
+
     assert_deep_group_rejected();
 
     let mut trailing = encoded.clone();

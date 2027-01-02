@@ -180,12 +180,24 @@ fn bilinear_inverse_and_rasterizer_2x2_3x3_8x8() {
     let g3 = tide_mesh(0.68, 0.50);
     let g8 = uniform_mesh(8, 8);
 
-    // Inverse bilinear matches forward bilinear on a curved cell.
-    let cell = g3.cell(0, 0);
-    let (px, py) = eval_bilinear(cell.corners_f64(), 0.37, 0.61);
-    let (u, v) = inverse_bilinear(cell, px, py).expect("inverse must succeed");
-    assert!((u - 0.37).abs() < 1e-5);
-    assert!((v - 0.61).abs() < 1e-5);
+    // Inverse bilinear exercises curved (g != 0) and nearly-affine Citardauq branches (k1 > 0 and k1 < 0).
+    let black = Rgba::from_array([0.0, 0.0, 0.0, 1.0]);
+    let make_cell =
+        |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| super::mesh::MeshCell {
+            p00: MeshPoint::new(a.0, a.1, black),
+            p10: MeshPoint::new(b.0, b.1, black),
+            p01: MeshPoint::new(c.0, c.1, black),
+            p11: MeshPoint::new(d.0, d.1, black),
+        };
+    let curved = make_cell((0.0, 0.0), (0.68, 0.0), (0.0, 0.50), (0.62, 0.44));
+    let near_pos = make_cell((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0 - 1e-4, 1.0 + 1e-4));
+    let near_neg = make_cell((0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0 + 1e-4, 1.0 - 1e-4));
+    for cell in [curved, near_pos, near_neg] {
+        let (px, py) = eval_bilinear(cell.corners_f64(), 0.37, 0.61);
+        let (u, v) = inverse_bilinear(cell, px, py).expect("inverse must succeed");
+        assert!((u - 0.37).abs() < 1e-5);
+        assert!((v - 0.61).abs() < 1e-5);
+    }
 
     // Rasterize 2x2, 3x3, and 8x8 cleanly.
     for grid in [&g2, &g3, &g8] {
