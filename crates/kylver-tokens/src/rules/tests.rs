@@ -450,3 +450,33 @@ floating = true
     let serialized = toml::to_string(&empty).expect("serialize empty matcher");
     assert!(!serialized.contains("tag"));
 }
+
+#[test]
+fn user_source_layer_outranks_system_after_load_and_reload() {
+    assert!(RuleSourceLayer::User > RuleSourceLayer::System);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sys_dir = tmp.path().join("sys");
+    let user_dir = tmp.path().join("user");
+    fs::create_dir_all(&sys_dir).expect("mkdir sys");
+    fs::create_dir_all(&user_dir).expect("mkdir user");
+    let body = "[match]\ndialog = true\n\n[placement]\nfloating = true\n";
+    fs::write(sys_dir.join("a.toml"), body).expect("write sys");
+    fs::write(user_dir.join("b.toml"), body).expect("write user");
+
+    let mut store =
+        WindowRuleStore::load_from_dirs(vec![sys_dir, user_dir.clone()], Some(user_dir.clone()));
+    let layers =
+        |store: &WindowRuleStore| store.rules().iter().map(|r| r.layer).collect::<Vec<_>>();
+    assert_eq!(
+        layers(&store),
+        [RuleSourceLayer::System, RuleSourceLayer::User]
+    );
+
+    fs::write(user_dir.join("a.toml"), body).expect("write override");
+    assert!(store.reload().is_empty());
+    assert_eq!(
+        layers(&store),
+        [RuleSourceLayer::User, RuleSourceLayer::User]
+    );
+}

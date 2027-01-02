@@ -1216,3 +1216,68 @@ fn float_to_float_centered_change_without_initial_size_preserves_existing_rect_s
     assert!(recentered.x > 0.0);
     assert!(recentered.y > 0.0);
 }
+
+fn write_layered_rule(dir: &std::path::Path, name: &str, priority: i32, matcher: &str) {
+    let body = format!(
+        "[rule]\npriority = {priority}\n\n[match]\n{matcher}\n\n[placement]\nfloating = false\n\n[transparency]\nopacity = 0.8\n"
+    );
+    std::fs::write(dir.join(name), body).expect("write rule");
+}
+
+fn assert_winning_rule(state: &KylverState, id: WindowId, expected: &str) {
+    let placement = state.window_placement_rule_id(id).expect("placement rule");
+    assert!(
+        placement.ends_with(expected),
+        "placement won by {placement}"
+    );
+    let (transparency, _) = state
+        .transparency_rule_match_for_window(id)
+        .expect("transparency rule");
+    assert!(
+        transparency.path.ends_with(expected),
+        "transparency won by {}",
+        transparency.path.display()
+    );
+}
+
+#[test]
+fn loaded_source_layer_then_priority_decide_placement_and_transparency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (sys_dir, user_dir) = (tmp.path().join("sys"), tmp.path().join("user"));
+    std::fs::create_dir_all(&sys_dir).expect("mkdir sys");
+    std::fs::create_dir_all(&user_dir).expect("mkdir user");
+    let app = "app_id = { mode = \"exact\", value = \"org.test.App\" }";
+    let tag = "tag = { mode = \"exact\", value = \"pip\" }";
+    let any_app = "app_id = { mode = \"glob\", value = \"org.test.*\" }";
+    write_layered_rule(&sys_dir, "z-sys.toml", 100, app);
+    write_layered_rule(&sys_dir, "z-sys-tag.toml", 100, tag);
+    write_layered_rule(&user_dir, "a-user.toml", -10, any_app);
+
+    let (mut display, mut state) = test_state("rule-layer-precedence", Size::new(1600, 900));
+    state.reload_rules_from_dirs(vec![sys_dir, user_dir.clone()], Some(user_dir.clone()));
+    assert!(state.rules_store.last_errors().is_empty());
+
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    toplevel.set_app_id("org.test.App".to_owned());
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 400, 300);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_winning_rule(&state, win_id, "user/a-user.toml");
+
+    write_layered_rule(&user_dir, "b-user-tag.toml", -20, tag);
+    assert!(state.rules_store.reload().is_empty());
+    tag_mgr.set_toplevel_tag(&toplevel, "pip".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_winning_rule(&state, win_id, "user/a-user.toml");
+
+    write_layered_rule(&user_dir, "b-user-tag.toml", -10, tag);
+    assert!(state.rules_store.reload().is_empty());
+    let _ = state.reevaluate_placement_for_tag(win_id);
+    assert_winning_rule(&state, win_id, "user/b-user-tag.toml");
+}
