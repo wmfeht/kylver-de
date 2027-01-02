@@ -120,7 +120,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-models
+tests/tear/build.sh models
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-models" "$@"
 '''
@@ -131,7 +131,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-ui
+tests/tear/build.sh ui
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-ui" "$@"
 '''
@@ -142,7 +142,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-compositor
+tests/tear/build.sh compositor
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-compositor" "$@"
 '''
@@ -153,7 +153,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-wayland-core
+tests/tear/build.sh wayland-core
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-wayland-core" "$@"
 '''
@@ -164,7 +164,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-wayland-input
+tests/tear/build.sh wayland-input
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-wayland-input" "$@"
 '''
@@ -175,7 +175,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-portal-capture
+tests/tear/build.sh portal-capture
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-portal-capture" "$@"
 '''
@@ -185,7 +185,7 @@ description = "Run all Tear model-based test suites across the entire repository
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml --workspace
+tests/tear/build.sh all
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 status=0
 for suite in models ui compositor wayland-core wayland-input portal-capture; do

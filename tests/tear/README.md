@@ -13,7 +13,7 @@ This directory is one Cargo workspace, kept separate from the root workspace so 
 | `wayland-input` | Wayland input, IME, clipboard, and XWayland bridge protocols | `mise run test-tear-wayland-input` |
 | `portal-capture` | Image capture, session lock and idle, and XDG Desktop Portal models | `mise run test-tear-portal-capture` |
 
-`mise run test-tear-all` builds the workspace once and runs every suite. Per-suite tasks forward arguments to `tear test`, for example `mise run test-tear --test keybinds --runs 100`.
+`mise run test-tear-all` runs every suite. All tasks build through `build.sh`, which compiles `core` on its own and all other suites together, so switching tasks reuses the same build. Per-suite tasks forward arguments to `tear test`, for example `mise run test-tear --test keybinds --runs 100`.
 
 ## Adding a model
 

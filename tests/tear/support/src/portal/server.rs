@@ -24,6 +24,7 @@ const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum ServerConfig {
     #[default]
     Default,
+    IsolatedTheme,
     Workflows,
     WorkflowsWithIpc {
         keybinds_path: PathBuf,
@@ -35,6 +36,11 @@ impl ServerConfig {
     fn build_state(&self, label: &str) -> Result<(Display<KylverState>, KylverState), String> {
         let (keybinds, settings) = match self {
             Self::Default => return build_state(label, ThemeStore::load_default()),
+            Self::IsolatedTheme => {
+                let store =
+                    ThemeStore::load_from_paths_full(None, None, Vec::new(), None, Vec::new());
+                return build_state(label, store);
+            }
             Self::Workflows => (None, None),
             Self::WorkflowsWithIpc {
                 keybinds_path,
@@ -127,7 +133,7 @@ pub struct CompositorServer {
     ipc: Option<IpcChannel>,
     listener: UnixListener,
     pub socket_path: PathBuf,
-    config: ServerConfig,
+    config: Option<ServerConfig>,
 }
 
 impl CompositorServer {
@@ -153,8 +159,7 @@ impl CompositorServer {
     }
 
     pub fn start_with_default_theme(socket_path: PathBuf, label: &str) -> Result<Self, String> {
-        let store = ThemeStore::load_from_paths_full(None, None, Vec::new(), None, Vec::new());
-        Self::start_with_theme_store(socket_path, label, store)
+        Self::start_with(socket_path, label, ServerConfig::IsolatedTheme)
     }
 
     pub fn start_with_theme_store(
@@ -164,13 +169,7 @@ impl CompositorServer {
     ) -> Result<Self, String> {
         let listener = bind_listener(&socket_path)?;
         let built = build_state(label, store)?;
-        Ok(Self::assemble(
-            built,
-            None,
-            listener,
-            socket_path,
-            ServerConfig::Default,
-        ))
+        Ok(Self::assemble(built, None, listener, socket_path, None))
     }
 
     pub fn start_with(
@@ -181,7 +180,13 @@ impl CompositorServer {
         let listener = bind_listener(&socket_path)?;
         let ipc = config.bind_ipc(&socket_path)?;
         let built = config.build_state(label)?;
-        Ok(Self::assemble(built, ipc, listener, socket_path, config))
+        Ok(Self::assemble(
+            built,
+            ipc,
+            listener,
+            socket_path,
+            Some(config),
+        ))
     }
 
     fn assemble(
@@ -189,7 +194,7 @@ impl CompositorServer {
         ipc: Option<IpcChannel>,
         listener: UnixListener,
         socket_path: PathBuf,
-        config: ServerConfig,
+        config: Option<ServerConfig>,
     ) -> Self {
         state.headless_mode = true;
         Self {
@@ -204,7 +209,10 @@ impl CompositorServer {
 
     pub fn restart_in_place(&mut self, label: &str) -> Result<(), String> {
         let sock = self.socket_path.clone();
-        let config = self.config.clone();
+        let config = self
+            .config
+            .clone()
+            .ok_or("cannot restart a compositor server built from a custom ThemeStore")?;
         let placeholder = Self::start_with(
             sock.with_extension("restarting.sock"),
             label,
