@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 mod actions;
-mod clients;
 mod harness;
 mod probes;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use actions::{InhibitAction, build_choices};
 use harness::{PortalInhibitApp, PortalInhibitSnap};
+use kylver_tear_support::LocalBox;
 
 pub struct PortalInhibitHost;
 

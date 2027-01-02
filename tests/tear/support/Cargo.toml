@@ -1,0 +1,31 @@
+[package]
+name = "kylver-tear-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+wayland = [
+    "dep:kylver-compositor",
+    "dep:kylver-core",
+    "dep:kylver-protocol",
+    "dep:kylver-tokens",
+    "dep:rustix",
+    "dep:smithay",
+    "dep:tempfile",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+]
+
+[dependencies]
+kylver-compositor = { workspace = true, optional = true }
+kylver-core = { workspace = true, optional = true }
+kylver-protocol = { workspace = true, optional = true, features = ["client"] }
+kylver-tokens = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+smithay = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
+tear-host.workspace = true

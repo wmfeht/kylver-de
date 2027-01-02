@@ -15,7 +15,7 @@ use super::client::{
     ConnectedXdgClient, TrackedPopup, TrackedSubsurface, TrackedWindow, is_valid_positioner_anchor,
 };
 use super::{SubsurfaceOp, ToplevelOp, ViewportOp, XdgAction, XdgApp};
-use crate::wl_pump::{
+use kylver_tear_support::wayland::{
     create_headless_display, create_shm_buffer, pump_client_once, pump_server_only,
 };
 

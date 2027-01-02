@@ -31,9 +31,9 @@ use super::{
     actions::{BufferKind, ImageCaptureAction, ScreencopySpec},
     client::{CaptureClientState, ConnectedPeer, FrameRecord, ScreencopyHandle, ScreencopyLog},
 };
-use crate::wayland_util::{
-    ShmBuffer, ShmSpec, connect_pair, create_shm_buffer, init_headless_compositor, pump_queue,
-    secondary_output_summary,
+use kylver_tear_support::wayland::{
+    OwnedShmBuffer, ShmSpec, connect_pair, create_owned_shm_buffer, init_headless_compositor,
+    pump_queue, secondary_output_summary,
 };
 
 struct MappedWindow {
@@ -41,7 +41,7 @@ struct MappedWindow {
     surface: wl_surface::WlSurface,
     xdg: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
-    _buf: ShmBuffer,
+    _buf: OwnedShmBuffer,
 }
 
 impl Drop for MappedWindow {
@@ -55,7 +55,7 @@ impl Drop for MappedWindow {
 struct LiveFrame {
     proxy: ExtImageCopyCaptureFrameV1,
     record_idx: usize,
-    _buf: ShmBuffer,
+    _buf: OwnedShmBuffer,
     buffer_kind: BufferKind,
     captured_while_locked: bool,
 }
@@ -317,7 +317,7 @@ impl ImageCaptureApp {
         surface.commit();
         self.pump_all()?;
 
-        let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(120, 90, [20, 180, 90, 255]))
+        let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(120, 90, [20, 180, 90, 255]))
             .map_err(|e| ("shm".to_owned(), e))?;
         surface.attach(Some(&buf.buffer), 0, 0);
         surface.damage_buffer(0, 0, 120, 90);
@@ -354,7 +354,7 @@ impl ImageCaptureApp {
             .shm
             .clone()
             .ok_or_else(|| ("missing-shm".to_owned(), "wl_shm missing".to_owned()))?;
-        let buf = create_shm_buffer(
+        let buf = create_owned_shm_buffer(
             &shm,
             &qh,
             ShmSpec::argb(size.0, size.1, [40, 120, 220, 255]),
@@ -629,7 +629,7 @@ impl ImageCaptureApp {
             .shm
             .clone()
             .ok_or_else(|| ("missing-shm".to_owned(), "wl_shm missing".to_owned()))?;
-        let buf = create_shm_buffer(&shm, &qh, spec).map_err(|e| ("shm".to_owned(), e))?;
+        let buf = create_owned_shm_buffer(&shm, &qh, spec).map_err(|e| ("shm".to_owned(), e))?;
         let frame_rec_idx = self.cap_peer.state.alloc_frame();
         let proxy = session.create_frame(&qh, frame_rec_idx);
         proxy.attach_buffer(&buf.buffer);
@@ -771,7 +771,7 @@ impl ImageCaptureApp {
         } else {
             size
         };
-        let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(bw, bh, [0; 4]))
+        let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(bw, bh, [0; 4]))
             .map_err(|e| ("shm".to_owned(), e))?;
         self.screencopy
             .send_copy(&self.cap_peer, frame_id, (&buf.buffer, spec.with_damage))
@@ -813,7 +813,7 @@ impl ImageCaptureApp {
                 .shm
                 .clone()
                 .ok_or_else(|| ("missing-shm".to_owned(), "wl_shm missing".to_owned()))?;
-            let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(w, h, [0; 4]))
+            let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(w, h, [0; 4]))
                 .map_err(|e| ("shm".to_owned(), e))?;
             self.screencopy
                 .send_copy(&self.cap_peer, frame_id.clone(), (&buf.buffer, true))

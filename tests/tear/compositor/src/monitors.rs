@@ -50,7 +50,7 @@ pub enum MonitorAction {
     TakePendingChange,
 }
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 pub struct MonitorApp {
     pub _tmp: TempDir,
@@ -105,20 +105,10 @@ impl MonitorHost {
             .map_err(|e| Failure::assert("tempdir", format!("tempdir failed: {e}")))?;
         let path = tmp.path().join("monitors.toml");
         let store = MonitorConfigStore::load_from_path(&path);
-        let display: Display<KylverState> = Display::new()
-            .map_err(|e| Failure::assert("display-new", format!("Display::new failed: {e}")))?;
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-tear-monitors".to_owned(),
+        let (display, state) = kylver_tear_support::wayland::create_headless_display(
+            "kylver-tear-monitors",
             Size::new(1920, 1080),
-            false,
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| Failure::assert("state-new", format!("KylverState::new failed: {e}")))?;
-        // Isolate monitor_store to in-memory so tests never touch ~/.config/kylver/monitors.toml.
-        state.monitor_store = MonitorConfigStore::in_memory();
+        )?;
         Ok(MonitorApp {
             _tmp: tmp,
             path,

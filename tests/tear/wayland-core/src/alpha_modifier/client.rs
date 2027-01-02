@@ -32,8 +32,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FactorPreset {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use wayland_client::backend::{ObjectData, ObjectId};
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 pub struct DcDispatch;
 
@@ -21,7 +21,7 @@ pub trait OnDcEvent<I: Proxy>: Sized {
     }
 }
 
-crate::impl_client_dispatch!(DcDispatch, OnDcEvent);
+kylver_tear_support::impl_client_dispatch!(DcDispatch, OnDcEvent);
 
 pub struct OfferBook<O> {
     mimes: HashMap<ObjectId, Vec<String>>,

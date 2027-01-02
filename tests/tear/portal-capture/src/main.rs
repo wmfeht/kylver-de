@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 mod image_capture;
-mod local_box;
 mod portal_global_shortcuts;
 mod portal_inhibit;
 mod portal_input_capture;
@@ -9,7 +8,6 @@ mod portal_remote_desktop;
 mod portal_screencast;
 mod portal_wallpaper;
 mod session_lock_idle;
-mod wayland_util;
 
 use tear_host::{ErasedTest, serve_tests};
 

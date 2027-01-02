@@ -14,7 +14,9 @@ use super::client::{
     create_small_ring,
 };
 use super::{EdgeChoice, KbdChoice, LayerChoice, RoleChoice, ShellProtoAction, ShellProtoApp};
-use crate::wl_pump::{create_shm_buffer, pump_client_once, pump_server_only, record_first_error};
+use kylver_tear_support::wayland::{
+    create_shm_buffer, pump_client_once, pump_server_only, record_first_error,
+};
 
 pub fn execute_action(app: &mut ShellProtoApp, action: ShellProtoAction) -> Result<(), Failure> {
     match action {

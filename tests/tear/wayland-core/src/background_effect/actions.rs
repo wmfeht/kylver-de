@@ -21,7 +21,7 @@ use super::{
     BLUR_APP_ID, BackgroundEffectApp, BgEffectAction, RuleMode, SurfaceTarget, ThemeChoice, probes,
     write_theme_file,
 };
-use crate::wl_pump::create_shm_buffer;
+use kylver_tear_support::wayland::create_shm_buffer;
 
 pub fn apply_action(app: &mut BackgroundEffectApp, action: BgEffectAction) -> Result<(), Failure> {
     match action {

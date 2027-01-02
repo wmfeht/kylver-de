@@ -46,7 +46,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 
-use crate::wl_pump::{insert_pair_client, pong_wm_base, pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{
+    insert_pair_client, pong_wm_base, pump_client_once, pump_server_only,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsLifecycleEvent {
@@ -722,7 +724,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ObserverData {
     }
 }
 
-crate::wl_dispatch!(ObserverData, WlRegistry, () => on_obs_registry(proxy, queue));
+kylver_tear_support::wl_dispatch!(ObserverData, WlRegistry, () => on_obs_registry(proxy, queue));
 delegate_noop!(ObserverData: ignore WlCompositor);
 delegate_noop!(ObserverData: ignore WlSurface);
 delegate_noop!(ObserverData: ignore WlSeat);
@@ -938,10 +940,10 @@ fn on_app_toplevel(state: &mut AppData, event: xdg_toplevel::Event, proxy: &XdgT
     }
 }
 
-crate::wl_dispatch!(AppData, WlRegistry, () => on_app_registry(proxy, queue));
-crate::wl_dispatch!(AppData, XdgWmBase, () => pong_wm_base(proxy));
-crate::wl_dispatch!(AppData, XdgSurface, () => on_app_xdg_surface(proxy));
-crate::wl_dispatch!(AppData, XdgToplevel, () => on_app_toplevel(proxy));
+kylver_tear_support::wl_dispatch!(AppData, WlRegistry, () => on_app_registry(proxy, queue));
+kylver_tear_support::wl_dispatch!(AppData, XdgWmBase, () => pong_wm_base(proxy));
+kylver_tear_support::wl_dispatch!(AppData, XdgSurface, () => on_app_xdg_surface(proxy));
+kylver_tear_support::wl_dispatch!(AppData, XdgToplevel, () => on_app_toplevel(proxy));
 delegate_noop!(AppData: ignore WlCompositor);
 delegate_noop!(AppData: ignore WlSurface);
 delegate_noop!(AppData: ignore XdgWmDialogV1);
@@ -1102,8 +1104,8 @@ fn on_session_lock(state: &mut LockerData, event: ext_session_lock_v1::Event) {
     }
 }
 
-crate::wl_dispatch!(LockerData, WlRegistry, () => on_locker_registry(proxy, queue));
-crate::wl_dispatch!(LockerData, ExtSessionLockV1, () => on_session_lock);
+kylver_tear_support::wl_dispatch!(LockerData, WlRegistry, () => on_locker_registry(proxy, queue));
+kylver_tear_support::wl_dispatch!(LockerData, ExtSessionLockV1, () => on_session_lock);
 delegate_noop!(LockerData: ignore ExtSessionLockManagerV1);
 
 pub struct ConnectedLocker {

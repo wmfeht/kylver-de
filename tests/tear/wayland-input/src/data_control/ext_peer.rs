@@ -17,7 +17,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 };
 
 use super::dispatch::{DcDispatch, OfferBook, OnDcEvent, SourcePayloadMap, pump_event_queue};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 #[derive(Default)]
 pub struct ExtControlState {

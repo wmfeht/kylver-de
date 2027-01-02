@@ -29,9 +29,10 @@ use tear_host::Failure;
 use tempfile::TempDir;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 
+use kylver_tear_support::portal::{BridgePeer, CompositorServer, WallpaperReply};
+
 use super::{
     actions::{FileCase, PreviewCase, TargetCase, UriCase, WallpaperAction},
-    clients::{BridgePeer, CompositorServer, WallpaperReply},
     fixtures::{WallpaperFixtures, count_entries, file_uri, verify_pinned_root},
     probes::{
         probe_bridge_v1, probe_concurrency_and_pinning, probe_controlled_bridge, probe_dbus_wire,
@@ -218,8 +219,9 @@ impl PortalWallpaperApp {
             .enable_all()
             .build()
             .map_err(|e| Failure::assert("tokio-rt", format!("tokio rt: {e}")))?;
-        let mut server = CompositorServer::start(sock_path.clone(), "tear-portal-wp-0")
-            .map_err(|e| Failure::assert("compositor-init", e))?;
+        let mut server =
+            CompositorServer::start_with_default_theme(sock_path.clone(), "tear-portal-wp-0")
+                .map_err(|e| Failure::assert("compositor-init", e))?;
         let wayland = Arc::new(
             PortalWaylandClient::connect_socket(sock_path.clone())
                 .map_err(|e| Failure::assert("portal-wl-init", e.to_string()))?,
@@ -962,7 +964,8 @@ impl PortalWallpaperApp {
         let Some(server) = self.server.as_mut() else {
             return Ok(());
         };
-        let mut peer = BridgePeer::connect(server).map_err(|e| ("direct-conn".to_owned(), e))?;
+        let mut peer = BridgePeer::connect_with_version(server, 2)
+            .map_err(|e| ("direct-conn".to_owned(), e))?;
         let mgr = peer.manager().map_err(|e| ("direct-mgr".to_owned(), e))?;
         let target_arg = if unknown_target {
             wayland_client::WEnum::Unknown(99)
@@ -1113,9 +1116,11 @@ impl PortalWallpaperApp {
         let seq = self.next_server_seq;
         self.next_server_seq += 1;
         let before = self.wayland.connect_count();
-        let mut server =
-            CompositorServer::start(self.sock_path.clone(), &format!("tear-portal-wp-{seq}"))
-                .map_err(|e| ("start-srv".to_owned(), e))?;
+        let mut server = CompositorServer::start_with_default_theme(
+            self.sock_path.clone(),
+            &format!("tear-portal-wp-{seq}"),
+        )
+        .map_err(|e| ("start-srv".to_owned(), e))?;
         server
             .pump_until(SYNC_TIMEOUT, |_| {
                 self.wayland.connect_count() > before && self.wayland.bridge_manager_version() >= 2

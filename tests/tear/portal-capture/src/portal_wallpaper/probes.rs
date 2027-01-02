@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader},
     os::{
         fd::AsFd,
         unix::{
@@ -12,7 +11,6 @@ use std::{
         },
     },
     path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -46,59 +44,17 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Str},
 };
 
+use kylver_tear_support::portal::{BridgePeer, CompositorServer, WallpaperReply};
+use kylver_tear_support::wayland::RegistryOnlyClient;
+
 use super::{
-    clients::{
-        BridgePeer, CompositorServer, ControlledBehavior, ControlledBridgeServer,
-        RegistryOnlyClient, WallpaperReply,
-    },
+    clients::{ControlledBehavior, ControlledBridgeServer},
     fixtures::{WallpaperFixtures, file_uri, verify_pinned_root},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct DbusDaemonGuard {
-    child: Child,
-    address: String,
-}
-
-impl DbusDaemonGuard {
-    fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("/usr/bin/dbus-daemon")
-            .args([
-                "--session",
-                "--address=unix:tmpdir=/tmp",
-                "--print-address=1",
-                "--nofork",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn dbus-daemon failed: {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "dbus-daemon missing stdout".to_owned())?;
-        let mut address = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut address)
-            .map_err(|e| format!("read dbus-daemon address failed: {e}"))?;
-        let address = address.trim().to_owned();
-        if address.is_empty() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("dbus-daemon returned empty address".to_owned());
-        }
-        Ok(Self { child, address })
-    }
-}
-
-impl Drop for DbusDaemonGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use kylver_tear_support::dbus::DbusDaemonGuard;
 
 fn make_opts(set_on: Option<&str>, show_preview: bool) -> HashMap<String, OwnedValue> {
     let mut opts = HashMap::new();
@@ -162,7 +118,8 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
         std::io::pipe().map_err(|e| ("sandbox-pipe".to_owned(), e.to_string()))?;
     let mut sec_host =
         SecurityContextHost::new().map_err(|e| ("sec-ctx-host".to_owned(), e.to_string()))?;
-    let mut host = BridgePeer::connect(server).map_err(|e| ("sandbox-host".to_owned(), e))?;
+    let mut host =
+        BridgePeer::connect_with_version(server, 2).map_err(|e| ("sandbox-host".to_owned(), e))?;
     let sec_mgr = host.state.sec_ctx_mgr.clone().ok_or_else(|| {
         (
             "sandbox-no-mgr".to_owned(),
@@ -222,9 +179,11 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
     sec_host.poll(&mut server.state, &dh);
     host.pump(server)
         .map_err(|e| ("sandbox-teardown".to_owned(), e))?;
-    let (global_name, global_version) =
-        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    let (global_name, global_version) = kylver_tear_support::portal::find_portal_bridge_global(
+        &mut server.display,
+        &mut server.state,
+    )?;
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::default(),
@@ -232,7 +191,7 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
         global_name,
         global_version,
     )?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::trusted_shell(),
@@ -591,7 +550,8 @@ pub fn probe_persisted_targets(fixtures: &WallpaperFixtures) -> Result<(), (Stri
     );
     let mut server = CompositorServer::start_with_theme_store(sock, "tear-wp-persist", store)
         .map_err(|e| ("persist-srv".to_owned(), e))?;
-    let mut peer = BridgePeer::connect(&mut server).map_err(|e| ("persist-peer".to_owned(), e))?;
+    let mut peer = BridgePeer::connect_with_version(&mut server, 2)
+        .map_err(|e| ("persist-peer".to_owned(), e))?;
     let mgr = peer.manager().map_err(|e| ("persist-mgr".to_owned(), e))?;
 
     let bg = fs::canonicalize(&fixtures.valid_png_small)
@@ -1194,7 +1154,7 @@ pub fn probe_dbus_wire(fixtures: &WallpaperFixtures) -> Result<(), (String, Stri
     let dir = TempDir::new().map_err(|e| ("dbus-tmp".to_owned(), e.to_string()))?;
     let sock_path = dir.path().join("dbus-wp.sock");
     let preview_root = dir.path().join("previews");
-    let mut server = CompositorServer::start(sock_path.clone(), "tear-wp-dbus")
+    let mut server = CompositorServer::start_with_default_theme(sock_path.clone(), "tear-wp-dbus")
         .map_err(|e| ("dbus-srv".to_owned(), e))?;
     let wayland = Arc::new(
         PortalWaylandClient::connect_socket(sock_path)
@@ -1317,9 +1277,10 @@ pub fn probe_dbus_wire(fixtures: &WallpaperFixtures) -> Result<(), (String, Stri
 pub fn probe_concurrency_and_pinning(fixtures: &WallpaperFixtures) -> Result<(), (String, String)> {
     let dir = TempDir::new().map_err(|e| ("conc-tmp".to_owned(), e.to_string()))?;
     let sock_path = dir.path().join("conc.sock");
-    let mut server = CompositorServer::start(sock_path.clone(), "tear-wp-conc")
+    let mut server = CompositorServer::start_with_default_theme(sock_path.clone(), "tear-wp-conc")
         .map_err(|e| ("conc-srv".to_owned(), e))?;
-    let mut peer = BridgePeer::connect(&mut server).map_err(|e| ("conc-peer".to_owned(), e))?;
+    let mut peer = BridgePeer::connect_with_version(&mut server, 2)
+        .map_err(|e| ("conc-peer".to_owned(), e))?;
     let mgr = peer.manager().map_err(|e| ("conc-mgr".to_owned(), e))?;
     let _inhibit = mgr.create_inhibit_handle(
         "org.tear.Sibling".to_owned(),

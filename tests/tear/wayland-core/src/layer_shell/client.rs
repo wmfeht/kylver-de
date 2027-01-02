@@ -23,8 +23,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use crate::shell_protocol::client::WaylandClientBase;
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 #[derive(Default)]
 pub struct LayerEventState {

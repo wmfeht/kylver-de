@@ -11,8 +11,8 @@ use smithay::reexports::wayland_server::Display;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
 use self::client::ConnectedXdgClient;
-use crate::local_box::LocalBox;
-use crate::wl_pump::{
+use kylver_tear_support::LocalBox;
+use kylver_tear_support::wayland::{
     create_headless_display, pump_client_once, pump_server_only, record_first_error,
 };
 

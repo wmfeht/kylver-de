@@ -17,7 +17,7 @@ use super::space_oracle::{
 };
 use super::supervisor_oracle::SupervisorOracle;
 use super::{ScaleModeChoice, TargetChoice, XWaylandAction, XWaylandSnap};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 pub struct XWaylandBridgeApp {
     pub comp: IsolatedCompositor,

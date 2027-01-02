@@ -132,7 +132,7 @@ pub(super) fn run_pending_byte_cap_probe(
 fn attach_unmapped_retained_icon(
     app: &mut ToplevelIconApp,
     cli: &mut ConnectedIconClient,
-    big_buf: &crate::wl_pump::ShmBuffer,
+    big_buf: &kylver_tear_support::wayland::ShmBuffer,
     include_scale_two: bool,
 ) -> Result<
     (

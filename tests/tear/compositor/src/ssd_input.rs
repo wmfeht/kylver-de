@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_compositor::monitors::MonitorConfigStore;
 use kylver_compositor::ssd_input::{
     SsdCursorIcon, SsdHoverState, SsdPointerOutcome, build_ssd_window_spec_with_policy,
     hit_test_windows_ssd_with_policy, hit_test_windows_ssd_with_policy_and_hover,
@@ -132,7 +131,7 @@ impl LayoutEngine for TabStripTestLayout {
     }
 }
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 pub struct SsdApp {
     pub _display: Display<KylverState>,
@@ -183,19 +182,10 @@ impl SsdHost {
     }
 
     fn open_inner() -> Result<SsdApp, Failure> {
-        let display: Display<KylverState> = Display::new()
-            .map_err(|e| Failure::assert("display-new", format!("Display::new failed: {e}")))?;
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-tear-ssd".to_owned(),
+        let (display, mut state) = kylver_tear_support::wayland::create_headless_display(
+            "kylver-tear-ssd",
             Size::new(1280, 720),
-            false,
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| Failure::assert("state-new", format!("KylverState::new failed: {e}")))?;
-        state.monitor_store = MonitorConfigStore::in_memory();
+        )?;
         let (deco_tmp, registry) =
             chrome_probes::init_registry().map_err(|(name, msg)| Failure::assert(name, msg))?;
         state.decoration_registry = registry;

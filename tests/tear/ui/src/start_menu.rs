@@ -21,7 +21,7 @@ use rune::{Key, KeyEvent, Mods, PointerPress};
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 mod checks;
 mod choices;

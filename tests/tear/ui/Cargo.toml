@@ -16,6 +16,7 @@ kylver-shell-core.workspace = true
 kylver-shell-ui.workspace = true
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
+kylver-tear-support.workspace = true
 rune.workspace = true
 serde.workspace = true
 serde_json.workspace = true

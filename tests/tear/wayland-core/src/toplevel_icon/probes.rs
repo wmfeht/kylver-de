@@ -21,7 +21,7 @@ use super::client::{
 };
 use super::invariants::decode_png_rgba;
 use super::{IconProbeKind, ToplevelIconApp};
-use crate::wl_pump::{pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{pump_client_once, pump_server_only};
 
 pub(super) fn pump_probe(
     app: &mut ToplevelIconApp,
@@ -111,7 +111,7 @@ pub(super) fn create_sparse_shm_buffer(
     shm: &wl_shm::WlShm,
     qh: &wayland_client::QueueHandle<super::client::IconClientData>,
     dim: i32,
-) -> Result<crate::wl_pump::ShmBuffer, Failure> {
+) -> Result<kylver_tear_support::wayland::ShmBuffer, Failure> {
     let stride = dim * 4;
     let len = (stride as usize) * (dim as usize);
     let fd = memfd_create("kylver-tear-sparse", MemfdFlags::CLOEXEC)
@@ -121,7 +121,7 @@ pub(super) fn create_sparse_shm_buffer(
         .map_err(|e| Failure::assert("set-len", format!("{e}")))?;
     let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
     let buffer = pool.create_buffer(0, dim, dim, stride, wl_shm::Format::Argb8888, qh, ());
-    Ok(crate::wl_pump::ShmBuffer {
+    Ok(kylver_tear_support::wayland::ShmBuffer {
         _file: file,
         pool,
         buffer,

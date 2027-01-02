@@ -23,8 +23,8 @@ use self::client::{
     APP_GLOB, APP_PLAIN, APP_SETTINGS, APP_TAG, ConnectedTagClient, DescPreset, TagPreset,
     ToplevelHandle,
 };
-use crate::local_box::LocalBox;
-use crate::wl_pump::{
+use kylver_tear_support::LocalBox;
+use kylver_tear_support::wayland::{
     create_headless_display, pump_client_once, pump_server_only, record_first_error,
 };
 

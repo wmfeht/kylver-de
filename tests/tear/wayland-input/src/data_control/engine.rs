@@ -22,7 +22,7 @@ use super::checks::{check_bounded_io_direct, check_step_invariants};
 use super::ext_peer::ExtControlPeer;
 use super::wlr_peer::WlrControlPeer;
 use super::{ActorKind, DataControlAction, DataControlSnap, PayloadKind, ReaderKind};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 #[derive(Clone, Debug)]
 pub struct LiveSourceRef {

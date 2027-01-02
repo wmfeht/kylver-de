@@ -35,8 +35,8 @@ use wayland_protocols::xdg::{
     },
 };
 
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 #[derive(Default)]
 pub struct WindowEventState {
@@ -176,7 +176,7 @@ impl ConnectedXdgClient {
         >,
     ) -> Result<Self, tear_host::Failure> {
         let (server_client, conn) =
-            crate::wl_pump::insert_pair_client(display, Default::default())?;
+            kylver_tear_support::wayland::insert_pair_client(display, Default::default())?;
         let queue = conn.new_event_queue::<XdgClientData>();
         let qh = queue.handle();
         let _registry = conn.display().get_registry(&qh, ());

@@ -2,11 +2,9 @@
 
 mod data_control;
 mod ime_vkb;
-mod local_box;
 mod pointer_warp;
 mod shortcuts_inhibit;
 mod toplevel_drag;
-mod wire;
 mod xwayland;
 
 use tear_host::{ErasedTest, serve_tests};

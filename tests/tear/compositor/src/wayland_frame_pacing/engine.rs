@@ -3,22 +3,15 @@
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::{ErrorKind, Write},
-    os::fd::AsFd,
-    os::unix::net::UnixStream,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use kylver_compositor::{
     frame_pacing::{active_fifo_barrier_id_from_states, commit_timing_latch_cutoff},
-    monitors::MonitorConfigStore,
-    night_light::NightLightManager,
     presentation::{PendingPresentationFeedbacks, current_clock_duration},
     state::{ClientState, KylverState},
 };
 use kylver_core::{Action, Size, WindowId};
-use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::{
     reexports::wayland_server::{
         Client as ServerClient, Display, Resource, backend::ObjectId,
@@ -28,14 +21,14 @@ use smithay::{
 };
 use wayland_client::{
     Connection, EventQueue, QueueHandle,
-    backend::{WaylandError, protocol::ProtocolError},
+    backend::protocol::ProtocolError,
     delegate_dispatch, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
         wl_output::WlOutput,
         wl_registry::{self, WlRegistry},
-        wl_shm::{self, WlShm},
+        wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
         wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface,
@@ -65,8 +58,10 @@ use wayland_protocols::{
     },
 };
 
-use crate::wayland_output_color::wire::{
-    HandleEvent as HandlePacingEvent, TestDispatch as PacingDispatch,
+use kylver_tear_support::wayland::{
+    HandleEvent as HandlePacingEvent, ShmSpec, TestDispatch as PacingDispatch,
+    create_isolated_display, create_shm_buffer_from_spec, dispatch_server, insert_pair_client,
+    read_events,
 };
 
 use super::{FramePacingAction, FramePacingSnap};
@@ -219,16 +214,8 @@ impl ClientConn {
         state: &mut KylverState,
         client_state: ClientState,
     ) -> Result<Self, String> {
-        let (server_sock, client_sock) =
-            UnixStream::pair().map_err(|e| format!("UnixStream::pair: {e}"))?;
-        client_sock
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking: {e}"))?;
-        let server_client = display
-            .handle()
-            .insert_client(server_sock, Arc::new(client_state))
-            .map_err(|e| format!("insert_client: {e}"))?;
-        let conn = Connection::from_socket(client_sock).map_err(|e| format!("from_socket: {e}"))?;
+        let (server_client, conn) =
+            insert_pair_client(display, client_state).map_err(|e| e.message)?;
         let mut queue = conn.new_event_queue::<PacingClientData>();
         let qh = queue.handle();
         let mut data = PacingClientData::default();
@@ -265,29 +252,7 @@ impl ClientConn {
 }
 
 pub(super) fn new_compositor(name: &str) -> Result<(Display<KylverState>, KylverState), String> {
-    let display: Display<KylverState> =
-        Display::new().map_err(|e| format!("Display::new failed: {e}"))?;
-    let mut state = KylverState::new(
-        display.handle(),
-        name.to_owned(),
-        Size::new(1280, 720),
-        false,
-        None,
-        None,
-        None,
-    )
-    .map_err(|e| format!("KylverState::new failed: {e}"))?;
-    state.monitor_store = MonitorConfigStore::in_memory();
-    state.night_light = NightLightManager::in_memory();
-    Ok((display, state))
-}
-
-fn allow_would_block<T>(res: Result<T, WaylandError>) -> Result<(), WaylandError> {
-    match res {
-        Ok(_) => Ok(()),
-        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
-        Err(e) => Err(e),
-    }
+    create_isolated_display(name, Size::new(1280, 720))
 }
 
 pub(super) fn pump_client(
@@ -298,13 +263,9 @@ pub(super) fn pump_client(
     data: &mut PacingClientData,
 ) -> Option<ProtocolError> {
     for _ in 0..5 {
-        let _ = allow_would_block(conn.flush());
-        let _ = display.dispatch_clients(state);
-        let _ = display.flush_clients();
-        if let Some(guard) = queue.prepare_read() {
-            let _ = allow_would_block(guard.read());
-        }
-        let _ = queue.dispatch_pending(data);
+        let _ = conn.flush();
+        let _ = dispatch_server(display, state);
+        read_events(queue, data);
         if let Some(err) = conn.protocol_error() {
             return Some(err);
         }
@@ -318,15 +279,9 @@ pub(super) fn create_shm_buffer(
     w: i32,
     h: i32,
 ) -> Result<(WlShmPool, WlBuffer, File), String> {
-    let byte_len = (w * h * 4) as usize;
-    let fd = memfd_create("kylver-tear-fp-shm", MemfdFlags::CLOEXEC)
-        .map_err(|e| format!("memfd_create: {e}"))?;
-    let mut file = File::from(fd);
-    file.write_all(&vec![0x80u8; byte_len])
-        .map_err(|e| format!("write shm: {e}"))?;
-    let pool = shm.create_pool(file.as_fd(), byte_len as i32, qh, ());
-    let buf = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
-    Ok((pool, buf, file))
+    let spec = ShmSpec::argb(w as u32, h as u32, [0x80; 4]);
+    let shm_buf = create_shm_buffer_from_spec(shm, qh, spec).map_err(|e| e.message)?;
+    Ok((shm_buf.pool, shm_buf.buffer, shm_buf._file))
 }
 
 pub(super) fn split_clock_wire(dur: Duration) -> (u32, u32, u32) {

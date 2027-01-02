@@ -5,7 +5,6 @@ mod ctm;
 mod direct_scanout;
 mod gpu_pure;
 mod ipc_headless;
-mod local_box;
 mod monitors;
 mod perf;
 mod ssd_input;

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kylver_compositor::ipc::IpcServer;
-use kylver_compositor::monitors::MonitorConfigStore;
 use kylver_compositor::state::KylverState;
 use kylver_core::{Action, Size};
 use kylver_protocol::ipc::{
@@ -148,19 +147,10 @@ impl IpcHost {
         let tmp = tempfile::tempdir()
             .map_err(|e| Failure::assert("tempdir", format!("tempdir failed: {e}")))?;
         let socket_path = tmp.path().join("kylver-ipc.sock");
-        let display: Display<KylverState> = Display::new()
-            .map_err(|e| Failure::assert("display-new", format!("Display::new failed: {e}")))?;
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-tear-ipc".to_owned(),
+        let (display, state) = kylver_tear_support::wayland::create_headless_display(
+            "kylver-tear-ipc",
             Size::new(1440, 900),
-            false,
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| Failure::assert("state-new", format!("KylverState::new failed: {e}")))?;
-        state.monitor_store = MonitorConfigStore::in_memory();
+        )?;
         let server = IpcServer::bind(socket_path.clone())
             .map_err(|e| Failure::assert("ipc-bind", format!("IpcServer::bind failed: {e}")))?;
         Ok(IpcApp {
@@ -448,25 +438,29 @@ impl IpcHost {
 }
 
 impl Host for IpcHost {
-    type App = crate::local_box::LocalBox<IpcApp>;
+    type App = kylver_tear_support::LocalBox<IpcApp>;
     type Action = IpcAction;
     type Reply = ();
     type Snap = IpcSnap;
 
-    fn open(&self, _ctx: &HostCtx) -> Result<crate::local_box::LocalBox<IpcApp>, Failure> {
-        crate::local_box::LocalBox::new(Self::open_inner)
+    fn open(&self, _ctx: &HostCtx) -> Result<kylver_tear_support::LocalBox<IpcApp>, Failure> {
+        kylver_tear_support::LocalBox::new(Self::open_inner)
     }
 
     fn act(
         &self,
-        app: &mut crate::local_box::LocalBox<IpcApp>,
+        app: &mut kylver_tear_support::LocalBox<IpcApp>,
         action: IpcAction,
         _ctx: &HostCtx,
     ) -> Result<(), Failure> {
         app.exec(move |inner| Self::act_inner(inner, action))
     }
 
-    fn observe(&self, app: &crate::local_box::LocalBox<IpcApp>, _ctx: &HostCtx) -> Option<IpcSnap> {
+    fn observe(
+        &self,
+        app: &kylver_tear_support::LocalBox<IpcApp>,
+        _ctx: &HostCtx,
+    ) -> Option<IpcSnap> {
         app.exec(|inner| Self::observe_inner(inner))
     }
 }
@@ -567,7 +561,7 @@ impl Test for IpcHeadlessTest {
 
     fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
         let err = w
-            .app::<crate::local_box::LocalBox<IpcApp>>("ipc")
+            .app::<kylver_tear_support::LocalBox<IpcApp>>("ipc")
             .exec(|app| app.err.clone());
         if let Some((name, msg)) = err {
             return Err(Failure::assert(name, msg));

@@ -12,7 +12,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 
 use super::client::{AlphaClientData, expected_multiplier_f32, server_surface_for};
 use super::{AlphaModifierApp, AlphaProbeKind};
-use crate::wl_pump::{create_shm_buffer, insert_pair_client, pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{
+    create_shm_buffer, insert_pair_client, pump_client_once, pump_server_only,
+};
 
 struct IsolatedProbe {
     server_client: Client,

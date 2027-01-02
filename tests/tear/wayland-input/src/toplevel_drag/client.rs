@@ -54,7 +54,9 @@ use wayland_protocols::xdg::toplevel_drag::v1::client::{
 };
 use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 
-use crate::wire::{IsolatedCompositor, drain_raw_events, wl_encode_string, wl_msg_u32s};
+use kylver_tear_support::wire::{
+    IsolatedCompositor, drain_raw_events, wl_encode_string, wl_msg_u32s,
+};
 
 pub const DND_MIME: &str = "application/x-kylver-tear-tab";
 
@@ -71,7 +73,7 @@ trait OnDragEvent<I: Proxy>: Sized {
     }
 }
 
-crate::impl_client_dispatch!(DragDispatch, OnDragEvent);
+kylver_tear_support::impl_client_dispatch!(DragDispatch, OnDragEvent);
 
 #[derive(Default)]
 pub struct DragClientData {

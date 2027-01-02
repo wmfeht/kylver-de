@@ -22,7 +22,7 @@ use super::probes::{
 use super::{ChordChoice, ShortcutsInhibitAction, ShortcutsInhibitSnap};
 use crate::ime_vkb::ime_wire::ImeWireClient;
 use crate::ime_vkb::vkb_wire::{KeyPressArgs, VkbWireClient};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 const OUTPUT_W: i32 = 1280;
 const OUTPUT_H: i32 = 720;

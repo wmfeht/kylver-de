@@ -26,7 +26,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::dispatch::{DcDispatch, OnDcEvent, SourcePayloadMap, pump_event_queue};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 #[derive(Default)]
 pub struct WlrLog {

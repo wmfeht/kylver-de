@@ -2,10 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -80,46 +78,7 @@ pub struct PortalInputCaptureSnap {
     pub has_error: bool,
 }
 
-struct DbusDaemon {
-    child: Child,
-    address: String,
-}
-
-impl DbusDaemon {
-    fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("/usr/bin/dbus-daemon")
-            .args([
-                "--session",
-                "--address=unix:tmpdir=/tmp",
-                "--print-address=1",
-                "--nofork",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn dbus-daemon: {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "missing stdout".to_owned())?;
-        let mut address = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut address)
-            .map_err(|e| format!("read dbus address: {e}"))?;
-        Ok(Self {
-            child,
-            address: address.trim().to_owned(),
-        })
-    }
-}
-
-impl Drop for DbusDaemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use kylver_tear_support::dbus::DbusDaemonGuard;
 
 struct CountingApprovePicker {
     calls: Arc<AtomicUsize>,
@@ -358,7 +317,7 @@ fn expected_eis_caps(caps: u32) -> reis::enumflags2::BitFlags<DeviceCapability> 
 pub struct PortalInputCaptureApp {
     rt: Runtime,
     _tmp: TempDir,
-    _dbus: DbusDaemon,
+    _dbus: DbusDaemonGuard,
     _service_conn: DbusConnection,
     client_conn: DbusConnection,
     _other_conn: DbusConnection,
@@ -399,7 +358,7 @@ impl PortalInputCaptureApp {
             .map_err(|e| tear_host::Failure::assert("runtime", e.to_string()))?;
         let tmp =
             TempDir::new().map_err(|e| tear_host::Failure::assert("tempdir", e.to_string()))?;
-        let dbus = DbusDaemon::spawn().map_err(|e| tear_host::Failure::assert("dbus", e))?;
+        let dbus = DbusDaemonGuard::spawn().map_err(|e| tear_host::Failure::assert("dbus", e))?;
         let mut compositor = LiveCompositor::spawn(&tmp, "ic-comp-1.sock")
             .map_err(|e| tear_host::Failure::assert("compositor", e))?;
         let wayland = Arc::new(
@@ -2015,7 +1974,7 @@ impl PortalInputCaptureApp {
             SessionRegistry::new(),
             Arc::clone(&self.wayland),
         );
-        let dbus = DbusDaemon::spawn().map_err(|e| ("ic-cap-dbus".to_owned(), e))?;
+        let dbus = DbusDaemonGuard::spawn().map_err(|e| ("ic-cap-dbus".to_owned(), e))?;
         let mut comp = LiveCompositor::spawn(&dir, "ic-cap-16.sock")
             .map_err(|e| ("ic-cap-comp".to_owned(), e))?;
         let wl = Arc::new(

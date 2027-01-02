@@ -48,9 +48,12 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
+use kylver_tear_support::portal::{CompositorServer, SurfacePeer};
+use kylver_tear_support::wayland::RegistryOnlyClient;
+
 use super::{
     actions::EV_LEFTSHIFT,
-    clients::{CompositorServer, DirectVpPeer, RegistryOnlyData, SurfacePeer, next_ei_event},
+    clients::{DirectVpPeer, connect_and_focus, next_ei_event},
 };
 
 const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
@@ -264,9 +267,9 @@ pub fn probe_security_context_gating(
         .map_err(|e| ("sandbox-conn".to_owned(), e.to_string()))?;
     let sbx_conn = Connection::from_socket(sbx_stream)
         .map_err(|e| ("sandbox-wl".to_owned(), e.to_string()))?;
-    let mut sbx_q: EventQueue<RegistryOnlyData> = sbx_conn.new_event_queue();
+    let mut sbx_q: EventQueue<RegistryOnlyClient> = sbx_conn.new_event_queue();
     let _reg = sbx_conn.display().get_registry(&sbx_q.handle(), ());
-    let mut sbx_data = RegistryOnlyData::default();
+    let mut sbx_data = RegistryOnlyClient::default();
     let _ = sbx_conn.flush();
     for _ in 0..8 {
         sec_host.poll(&mut server.state, &dh);
@@ -312,8 +315,10 @@ pub fn probe_security_context_gating(
         vk_global.0,
         vk_global.1,
     )?;
-    let (bridge_name, bridge_ver) =
-        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    let (bridge_name, bridge_ver) = kylver_tear_support::portal::find_portal_bridge_global(
+        &mut server.display,
+        &mut server.state,
+    )?;
     if bridge_ver < 4 {
         return Err((
             "missing-bridge-v4".to_owned(),
@@ -322,7 +327,7 @@ pub fn probe_security_context_gating(
             ),
         ));
     }
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         kylver_compositor::state::ClientState::default(),
@@ -330,7 +335,7 @@ pub fn probe_security_context_gating(
         bridge_name,
         bridge_ver,
     )?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         kylver_compositor::state::ClientState::trusted_shell(),
@@ -1111,10 +1116,9 @@ pub fn probe_translate_and_bounds_hardening() -> Result<(), (String, String)> {
 pub fn probe_virtual_input_and_restore_hardening() -> Result<(), (String, String)> {
     let dir = TempDir::new().map_err(|e| ("vi-tmp".to_owned(), e.to_string()))?;
     let sock = dir.path().join("vi.sock");
-    let mut server =
-        CompositorServer::start(sock, "tear-rd-vi").map_err(|e| ("vi-srv".to_owned(), e))?;
-    let mut surface =
-        SurfacePeer::connect_and_focus(&mut server).map_err(|e| ("vi-surf".to_owned(), e))?;
+    let mut server = CompositorServer::start_with_workflows(sock, "tear-rd-vi")
+        .map_err(|e| ("vi-srv".to_owned(), e))?;
+    let mut surface = connect_and_focus(&mut server).map_err(|e| ("vi-surf".to_owned(), e))?;
 
     // Release op past MAX_PENDING_POINTER_OPS (256) must not be dropped (#912 L3).
     surface.clear();

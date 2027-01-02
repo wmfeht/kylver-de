@@ -34,8 +34,8 @@ use wayland_protocols::xdg::{
     },
 };
 
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientRole {
@@ -154,7 +154,8 @@ impl ConnectedSeatClient {
                 ));
             }
         };
-        let (server_client, conn) = crate::wl_pump::insert_pair_client(display, client_state)?;
+        let (server_client, conn) =
+            kylver_tear_support::wayland::insert_pair_client(display, client_state)?;
         Ok(Self::from_connection(role, Some(server_client), conn))
     }
 

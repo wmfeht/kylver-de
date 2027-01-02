@@ -1864,6 +1864,7 @@ dependencies = [
  "kylver-luau",
  "kylver-protocol",
  "kylver-ssd",
+ "kylver-tear-support",
  "kylver-tokens",
  "moxcms",
  "rustix 1.1.6",
@@ -1904,6 +1905,7 @@ dependencies = [
  "kylver-core",
  "kylver-portal",
  "kylver-protocol",
+ "kylver-tear-support",
  "kylver-tokens",
  "pipewire",
  "reis",
@@ -1920,6 +1922,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-tear-support"
+version = "0.1.0"
+dependencies = [
+ "kylver-compositor",
+ "kylver-core",
+ "kylver-protocol",
+ "kylver-tokens",
+ "rustix 1.1.6",
+ "smithay",
+ "tear-host",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "kylver-tear-ui"
 version = "0.1.0"
 dependencies = [
@@ -1932,6 +1950,7 @@ dependencies = [
  "kylver-shell-core",
  "kylver-shell-ui",
  "kylver-ssd",
+ "kylver-tear-support",
  "kylver-tokens",
  "rune",
  "serde",
@@ -1947,6 +1966,7 @@ dependencies = [
  "kylver-core",
  "kylver-gpu",
  "kylver-protocol",
+ "kylver-tear-support",
  "kylver-tokens",
  "png",
  "rustix 1.1.6",
@@ -1968,6 +1988,7 @@ dependencies = [
  "kylver-core",
  "kylver-protocol",
  "kylver-ssd",
+ "kylver-tear-support",
  "kylver-tokens",
  "rustix 1.1.6",
  "serde",

@@ -29,7 +29,10 @@ use wayland_client::{
     delegate_noop, protocol::wl_registry,
 };
 
-use super::clients::{CompositorServer, RegistryOnlyData, XxPeer};
+use kylver_tear_support::portal::CompositorServer;
+use kylver_tear_support::wayland::RegistryOnlyClient;
+
+use super::clients::XxPeer;
 
 fn has_deny(events: &[(u32, String)], expected: XxDenyReason) -> bool {
     events.iter().any(|(code, _)| *code == expected as u32)
@@ -79,8 +82,10 @@ pub fn probe_security_context_gating(
             ),
         ));
     }
-    let (global_name, global_version) =
-        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    let (global_name, global_version) = kylver_tear_support::portal::find_portal_bridge_global(
+        &mut server.display,
+        &mut server.state,
+    )?;
     if global_version < 3 {
         return Err((
             "missing-bridge-v3".to_owned(),
@@ -89,7 +94,7 @@ pub fn probe_security_context_gating(
             ),
         ));
     }
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::default(),
@@ -97,7 +102,7 @@ pub fn probe_security_context_gating(
         global_name,
         global_version,
     )?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::trusted_shell(),
@@ -128,9 +133,9 @@ pub fn probe_security_context_gating(
         .map_err(|e| ("sandbox-conn".to_owned(), e.to_string()))?;
     let sbx_conn = Connection::from_socket(sbx_stream)
         .map_err(|e| ("sandbox-wl".to_owned(), e.to_string()))?;
-    let mut sbx_q: EventQueue<RegistryOnlyData> = sbx_conn.new_event_queue();
+    let mut sbx_q: EventQueue<RegistryOnlyClient> = sbx_conn.new_event_queue();
     let _reg = sbx_conn.display().get_registry(&sbx_q.handle(), ());
-    let mut sbx_data = RegistryOnlyData::default();
+    let mut sbx_data = RegistryOnlyClient::default();
     let _ = sbx_conn.flush();
     for _ in 0..8 {
         sec_host.poll(&mut server.state, &dh);
@@ -372,14 +377,16 @@ pub fn probe_bridge_limits_and_cleanup(
     server: &mut CompositorServer,
 ) -> Result<(), (String, String)> {
     let base_sessions = server.state.portal_bridge.hotkey_session_count();
-    let conn =
-        crate::wayland_util::connect_pair(&mut server.display, ClientState::trusted_portal())
-            .map_err(|e| ("cap-connect".to_owned(), e))?;
+    let conn = kylver_tear_support::wayland::connect_pair(
+        &mut server.display,
+        ClientState::trusted_portal(),
+    )
+    .map_err(|e| ("cap-connect".to_owned(), e))?;
     let mut queue = conn.new_event_queue::<PortalCapClient>();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());
     let mut cli = PortalCapClient::default();
-    crate::wayland_util::pump_queue(
+    kylver_tear_support::wayland::pump_queue(
         &conn,
         &mut queue,
         &mut cli,
@@ -403,7 +410,7 @@ pub fn probe_bridge_limits_and_cleanup(
         "Overflow".to_owned(),
         "F24".to_owned(),
     );
-    crate::wayland_util::pump_queue(
+    kylver_tear_support::wayland::pump_queue(
         &conn,
         &mut queue,
         &mut cli,

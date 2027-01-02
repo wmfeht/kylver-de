@@ -298,14 +298,15 @@ pub fn check_sandbox_hides_bridge_global(
     display: &mut Display<KylverState>,
     state: &mut KylverState,
 ) -> Result<(), String> {
-    let (bridge_name, bridge_ver) = crate::wayland_util::find_portal_bridge_global(display, state)
-        .map_err(|(k, m)| format!("{k}: {m}"))?;
+    let (bridge_name, bridge_ver) =
+        kylver_tear_support::portal::find_portal_bridge_global(display, state)
+            .map_err(|(k, m)| format!("{k}: {m}"))?;
     if bridge_ver < 4 {
         return Err(format!(
             "trusted_portal client missing kylver_portal_bridge_manager_v1 v4: got v{bridge_ver}"
         ));
     }
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         display,
         state,
         ClientState::default(),
@@ -314,7 +315,7 @@ pub fn check_sandbox_hides_bridge_global(
         bridge_ver,
     )
     .map_err(|(k, m)| format!("{k}: {m}"))?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         display,
         state,
         ClientState::trusted_shell(),
@@ -329,7 +330,7 @@ pub fn check_sandbox_hides_bridge_global(
         .handle()
         .insert_client(priv_srv, Arc::new(ClientState::default()))
         .map_err(|e| e.to_string())?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         display,
         state,
         ClientState::sandboxed(SecurityContext {
@@ -495,9 +496,11 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
         ));
     }
 
-    let (mut display, mut state, _tmp) =
-        crate::wayland_util::init_headless_compositor("tear-ic-hard", Size::new(1920, 1080))
-            .map_err(|e| ("ic-hard-init".to_owned(), format!("{e:?}")))?;
+    let (mut display, mut state, _tmp) = kylver_tear_support::wayland::init_headless_compositor(
+        "tear-ic-hard",
+        Size::new(1920, 1080),
+    )
+    .map_err(|e| ("ic-hard-init".to_owned(), format!("{e:?}")))?;
     state.configure_primary_output(OutputSummary {
         name: "DP-1".to_owned(),
         width: 1920,
@@ -511,14 +514,20 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
     });
 
     // Non-fatal cap emitting disabled() at MAX_PORTAL_INPUT_CAPTURE_SESSIONS + 1 (H-15).
-    let conn = crate::wayland_util::connect_pair(&mut display, ClientState::trusted_portal())
-        .map_err(|e| ("ic-cap-conn".to_owned(), e))?;
+    let conn =
+        kylver_tear_support::wayland::connect_pair(&mut display, ClientState::trusted_portal())
+            .map_err(|e| ("ic-cap-conn".to_owned(), e))?;
     let mut queue = conn.new_event_queue::<IcWireClient>();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());
     let mut cli = IcWireClient::default();
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-cap-reg".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-cap-reg".to_owned(), e))?;
     let mgr = cli.mgr.clone().ok_or_else(|| {
         (
             "ic-cap-mgr".to_owned(),
@@ -535,8 +544,13 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
         ));
     }
     let overflow = mgr.create_input_capture_session("org.tear.Overflow".to_owned(), 3, &qh, 99);
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-cap-fill".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-cap-fill".to_owned(), e))?;
     if let Some(err) = conn.protocol_error() {
         return Err((
             "ic-cap-fatal".to_owned(),
@@ -558,8 +572,13 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
         h.destroy();
     }
     cli.events.clear();
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-cap-cleanup".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-cap-cleanup".to_owned(), e))?;
 
     // Overflow cap 4096 + truncation sentinel barrier_id=0 (#913 L2).
     let s_ovf = mgr.create_input_capture_session("org.tear.OvfBar".to_owned(), 3, &qh, 200);
@@ -604,8 +623,13 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
     }
     s_ovf.destroy();
     cli.events.clear();
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-ovf-cleanup".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-ovf-cleanup".to_owned(), e))?;
 
     // Deterministic session_seq FIFO on tie, initial nonzero mods, and post-key mod ordering (#913 L1/L2).
     let zs = state.portal_bridge.input_capture_zone_set();
@@ -617,15 +641,25 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
         s.commit_barriers(zs, cid);
         s.enable();
     }
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-seq-setup".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-seq-setup".to_owned(), e))?;
     cli.events.clear();
     // Hold Shift_L before crossing so initial modifiers are nonzero.
     state.handle_key_event(Keycode::new(42 + 8), KeyState::Pressed, 10);
     state.apply_pointer_motion(smithay::utils::Point::from((500.0, 2.0)), 11);
     state.apply_pointer_motion(smithay::utils::Point::from((500.0, -5.0)), 12);
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-seq-fire".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-seq-fire".to_owned(), e))?;
     if !cli
         .events
         .iter()
@@ -654,8 +688,13 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
     }
     cli.events.clear();
     state.handle_key_event(Keycode::new(29 + 8), KeyState::Pressed, 13);
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-post-mod".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-post-mod".to_owned(), e))?;
     let key_pos = cli
         .events
         .iter()
@@ -689,13 +728,23 @@ pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> 
     s2.add_barrier(22, 1920, 0, 1920, 1080);
     s2.commit_barriers(zs, 22);
     s2.enable();
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-earliest-t-setup".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-earliest-t-setup".to_owned(), e))?;
     cli.events.clear();
     state.apply_pointer_motion(smithay::utils::Point::from((1919.0, 1079.0)), 16);
     state.apply_pointer_motion(smithay::utils::Point::from((1924.0, 1079.5)), 17);
-    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
-        .map_err(|e| ("ic-earliest-t-fire".to_owned(), e))?;
+    kylver_tear_support::wayland::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut display, &mut state),
+    )
+    .map_err(|e| ("ic-earliest-t-fire".to_owned(), e))?;
     if !cli
         .events
         .iter()

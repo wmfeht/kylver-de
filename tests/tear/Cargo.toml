@@ -7,6 +7,7 @@ members = [
     "compositor",
     "core",
     "portal-capture",
+    "support",
     "ui",
     "wayland-core",
     "wayland-input",
@@ -32,6 +33,7 @@ kylver-settings = { path = "../../crates/kylver-settings" }
 kylver-shell-core = { path = "../../crates/kylver-shell-core" }
 kylver-shell-ui = { path = "../../crates/kylver-shell-ui" }
 kylver-ssd = { path = "../../crates/kylver-ssd" }
+kylver-tear-support = { path = "support" }
 kylver-tokens = { path = "../../crates/kylver-tokens" }
 
 ash = "0.38"

@@ -34,9 +34,10 @@ use wayland_protocols::{
 };
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 
+use kylver_tear_support::portal::{BridgePeer, CompositorServer};
+
 use super::{
     actions::{FlagsCase, InhibitAction, TextCase, TransitionKind},
-    clients::{BridgePeer, CompositorServer},
     probes::{
         probe_bridge_caps, probe_dbus_wire, probe_monitor_create_close_race, probe_protocol_errors,
         probe_sandbox_gating, probe_stale_inhibit_and_monitor,

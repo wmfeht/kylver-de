@@ -26,7 +26,9 @@ use super::{
     LayerShellApp, MarginsChoice, OutputTarget, ProbeErrorKind,
 };
 use crate::shell_protocol::client::ConnectedShellClient;
-use crate::wl_pump::{create_shm_buffer, pump_client_once, pump_server_only, record_first_error};
+use kylver_tear_support::wayland::{
+    create_shm_buffer, pump_client_once, pump_server_only, record_first_error,
+};
 
 const BTN_LEFT: u32 = 0x110;
 

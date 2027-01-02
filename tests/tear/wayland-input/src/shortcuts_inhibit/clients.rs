@@ -34,7 +34,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::{self, XdgWmBase},
 };
 
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 struct ClientDispatch;
 
@@ -49,7 +49,7 @@ trait OnEvent<I: Proxy>: Sized {
     }
 }
 
-crate::impl_client_dispatch!(ClientDispatch, OnEvent);
+kylver_tear_support::impl_client_dispatch!(ClientDispatch, OnEvent);
 
 #[derive(Default)]
 pub struct InhibitClientState {

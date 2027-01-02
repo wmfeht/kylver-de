@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_tear_support::portal::{BridgePeer, CompositorServer};
+use kylver_tear_support::wayland::RegistryOnlyClient;
+
 use std::{
     collections::HashMap,
     future::poll_fn,
-    io::{BufRead, BufReader},
     os::{
         fd::AsFd,
         unix::net::{UnixListener, UnixStream},
     },
     pin::Pin,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,53 +46,9 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Str},
 };
 
-use super::clients::{BridgePeer, CompositorServer, RegistryOnlyClient};
-
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct DbusDaemonGuard {
-    child: Child,
-    address: String,
-}
-
-impl DbusDaemonGuard {
-    fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("/usr/bin/dbus-daemon")
-            .args([
-                "--session",
-                "--address=unix:tmpdir=/tmp",
-                "--print-address=1",
-                "--nofork",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn dbus-daemon failed: {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "dbus-daemon missing stdout".to_owned())?;
-        let mut address = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut address)
-            .map_err(|e| format!("read dbus-daemon address failed: {e}"))?;
-        let address = address.trim().to_owned();
-        if address.is_empty() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("dbus-daemon returned empty address".to_owned());
-        }
-        Ok(Self { child, address })
-    }
-}
-
-impl Drop for DbusDaemonGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use kylver_tear_support::dbus::DbusDaemonGuard;
 
 fn expect_protocol_error(
     peer: &mut BridgePeer,
@@ -243,9 +200,11 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
     sec_host.poll(&mut server.state, &dh);
     host.pump(server)
         .map_err(|e| ("sandbox-teardown".to_owned(), e))?;
-    let (global_name, global_version) =
-        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    let (global_name, global_version) = kylver_tear_support::portal::find_portal_bridge_global(
+        &mut server.display,
+        &mut server.state,
+    )?;
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::default(),
@@ -253,7 +212,7 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
         global_name,
         global_version,
     )?;
-    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+    kylver_tear_support::portal::assert_client_cannot_see_or_bind_portal_bridge(
         &mut server.display,
         &mut server.state,
         ClientState::trusted_shell(),

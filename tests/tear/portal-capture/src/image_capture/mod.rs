@@ -6,9 +6,9 @@ mod harness;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use actions::{ImageCaptureAction, build_choices};
 use harness::{ImageCaptureApp, ImageCaptureSnap};
+use kylver_tear_support::LocalBox;
 
 pub struct ImageCaptureHost;
 

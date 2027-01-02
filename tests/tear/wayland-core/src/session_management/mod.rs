@@ -26,8 +26,8 @@ use tempfile::TempDir;
 use self::client::{
     APP_FLOAT_RULE, APP_PLAIN, APP_TILED_RULE, ConnectedSessionClient, ToplevelHandle, pump_many,
 };
-use crate::local_box::LocalBox;
-use crate::wl_pump::create_headless_display;
+use kylver_tear_support::LocalBox;
+use kylver_tear_support::wayland::create_headless_display;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ClientKind {

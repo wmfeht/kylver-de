@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    collections::BTreeSet,
-    os::unix::net::UnixListener,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeSet;
 
-use kylver_compositor::state::{ClientState, KylverState};
-use kylver_core::Size;
+use kylver_compositor::state::ClientState;
 use kylver_protocol::wayland::client::{
     kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
     kylver_portal_inhibit_v1::KylverPortalInhibitV1,
     kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1, SessionState},
+    kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
 };
-use smithay::reexports::wayland_server::Display;
-use tempfile::TempDir;
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_compositor::WlCompositor, wl_registry, wl_seat::WlSeat, wl_surface::WlSurface},
@@ -37,10 +30,17 @@ use wayland_protocols::{
     },
 };
 
-use crate::wayland_util::init_headless_compositor;
+use super::{CompositorServer, PortalPeer};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WallpaperReply {
+    Done,
+    Failed(u32, String),
+}
 
 #[derive(Default)]
 pub struct BridgeClientState {
+    manager_version: u32,
     pub globals: BTreeSet<String>,
     pub manager: Option<KylverPortalBridgeManagerV1>,
     pub compositor: Option<WlCompositor>,
@@ -52,6 +52,7 @@ pub struct BridgeClientState {
     pub screensaver_states: Vec<bool>,
     pub respect_is_idle: bool,
     pub raw_is_idle: bool,
+    pub wallpaper_replies: Vec<(u64, WallpaperReply)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for BridgeClientState {
@@ -72,7 +73,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for BridgeClientState {
             state.globals.insert(interface.clone());
             match interface.as_str() {
                 "kylver_portal_bridge_manager_v1" if state.manager.is_none() => {
-                    state.manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.manager =
+                        Some(registry.bind(name, version.min(state.manager_version), qh, ()));
                 }
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
@@ -149,22 +151,29 @@ delegate_noop!(BridgeClientState: ignore ZwpIdleInhibitorV1);
 delegate_noop!(BridgeClientState: ignore WpSecurityContextManagerV1);
 delegate_noop!(BridgeClientState: ignore WpSecurityContextV1);
 
-#[derive(Default)]
-pub struct RegistryOnlyClient {
-    pub globals: BTreeSet<String>,
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for RegistryOnlyClient {
+impl Dispatch<KylverPortalWallpaperRequestV1, u64> for BridgeClientState {
     fn event(
         state: &mut Self,
-        _registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
+        _proxy: &KylverPortalWallpaperRequestV1,
+        event: kylver_portal_wallpaper_request_v1::Event,
+        tag: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global { interface, .. } = event {
-            state.globals.insert(interface);
+        match event {
+            kylver_portal_wallpaper_request_v1::Event::Done => {
+                state.wallpaper_replies.push((*tag, WallpaperReply::Done));
+            }
+            kylver_portal_wallpaper_request_v1::Event::Failed { code, message } => {
+                let raw = match code {
+                    WEnum::Value(val) => val as u32,
+                    WEnum::Unknown(raw) => raw,
+                };
+                state
+                    .wallpaper_replies
+                    .push((*tag, WallpaperReply::Failed(raw, message)));
+            }
+            _ => {}
         }
     }
 }
@@ -179,27 +188,24 @@ pub struct BridgePeer {
 
 impl BridgePeer {
     pub fn connect(server: &mut CompositorServer) -> Result<Self, String> {
-        let conn =
-            crate::wayland_util::connect_pair(&mut server.display, ClientState::trusted_portal())?;
-        let mut queue: EventQueue<BridgeClientState> = conn.new_event_queue();
-        let qh = queue.handle();
-        let registry = conn.display().get_registry(&qh, ());
-        let mut state = BridgeClientState::default();
-        let _ = conn.flush();
-        for _ in 0..6 {
-            server.pump_once()?;
-            let _ = queue.dispatch_pending(&mut state);
-            if let Some(guard) = queue.prepare_read() {
-                let _ = guard.read();
-            }
-            let _ = queue.dispatch_pending(&mut state);
-        }
+        Self::connect_with_version(server, 1)
+    }
+
+    pub fn connect_with_version(
+        server: &mut CompositorServer,
+        manager_version: u32,
+    ) -> Result<Self, String> {
+        let state = BridgeClientState {
+            manager_version,
+            ..BridgeClientState::default()
+        };
+        let peer = PortalPeer::connect(server, ClientState::trusted_portal(), state)?;
         Ok(Self {
-            conn,
-            queue,
-            qh,
-            state,
-            _registry: registry,
+            conn: peer.conn,
+            queue: peer.queue,
+            qh: peer.qh,
+            state: peer.data,
+            _registry: peer.registry,
         })
     }
 
@@ -207,11 +213,7 @@ impl BridgePeer {
         for _ in 0..4 {
             let _ = self.conn.flush();
             server.pump_once()?;
-            let _ = self.queue.dispatch_pending(&mut self.state);
-            if let Some(guard) = self.queue.prepare_read() {
-                let _ = guard.read();
-            }
-            let _ = self.queue.dispatch_pending(&mut self.state);
+            crate::wayland::read_events(&mut self.queue, &mut self.state);
         }
         Ok(())
     }
@@ -221,88 +223,5 @@ impl BridgePeer {
             .manager
             .clone()
             .ok_or_else(|| "kylver_portal_bridge_manager_v1 not advertised".to_owned())
-    }
-}
-
-pub struct CompositorServer {
-    pub display: Display<KylverState>,
-    pub state: KylverState,
-    pub _tmp: TempDir,
-    listener: UnixListener,
-    pub socket_path: std::path::PathBuf,
-}
-
-impl CompositorServer {
-    pub fn start(socket_path: std::path::PathBuf, label: &str) -> Result<Self, String> {
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)
-            .map_err(|e| format!("bind {} failed: {e}", socket_path.display()))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
-        let (display, state, tmp) = init_headless_compositor(label, Size::new(1280, 720))
-            .map_err(|e| format!("init_headless_compositor failed: {e:?}"))?;
-        Ok(Self {
-            display,
-            state,
-            _tmp: tmp,
-            listener,
-            socket_path,
-        })
-    }
-
-    pub fn pump_once(&mut self) -> Result<(), String> {
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    self.display
-                        .handle()
-                        .insert_client(stream, Arc::new(ClientState::trusted_portal()))
-                        .map_err(|e| format!("insert_client failed: {e}"))?;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(format!("accept failed: {err}")),
-            }
-        }
-        self.display
-            .dispatch_clients(&mut self.state)
-            .map_err(|e| format!("dispatch_clients failed: {e}"))?;
-        self.display
-            .flush_clients()
-            .map_err(|e| format!("flush_clients failed: {e}"))?;
-        Ok(())
-    }
-
-    pub fn pump_until(
-        &mut self,
-        timeout: Duration,
-        mut pred: impl FnMut(&Self) -> bool,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            self.pump_once()?;
-            if pred(self) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("timed out pumping compositor server".to_owned());
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    pub fn pump_ms(&mut self, dur: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + dur;
-        while Instant::now() < deadline {
-            self.pump_once()?;
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        self.pump_once()
-    }
-}
-
-impl Drop for CompositorServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }

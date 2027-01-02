@@ -25,7 +25,9 @@ use super::engine::{
     SUB_A_SZ, WIN_A_BUF, WIN_A_GEO, WIN_B_BUF, WIN_B_GEO, map_win_with_id, new_dual_output_comp,
     point_close, window_root_origin,
 };
-use crate::wire::{IsolatedCompositor, drain_raw_events, wl_encode_string, wl_msg_u32s};
+use kylver_tear_support::wire::{
+    IsolatedCompositor, drain_raw_events, wl_encode_string, wl_msg_u32s,
+};
 
 const POSE_TEST_MANIFEST: &str = r#"
 id = "kylver.tear_warp_pose"
@@ -823,7 +825,7 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     comp.send_raw(&mut layer_stream, &msg);
     let evs = drain_raw_events(&mut layer_stream);
     let cfg_serial = evs.iter().find_map(|(id, op, p)| {
-        (*id == 10 && *op == 0 && p.len() >= 4).then(|| crate::wire::decode_u32(p))
+        (*id == 10 && *op == 0 && p.len() >= 4).then(|| kylver_tear_support::wire::decode_u32(p))
     })?;
     let lw = 300_i32;
     let lh = 100_i32;
@@ -850,7 +852,7 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     comp.dispatch();
     let layer_evs = drain_raw_events(&mut layer_stream);
     let layer_enter_serial = layer_evs.iter().find_map(|(id, op, p)| {
-        (*id == 8 && *op == 0 && p.len() >= 4).then(|| crate::wire::decode_u32(p))
+        (*id == 8 && *op == 0 && p.len() >= 4).then(|| kylver_tear_support::wire::decode_u32(p))
     })?;
     comp.send_raw(
         &mut layer_stream,

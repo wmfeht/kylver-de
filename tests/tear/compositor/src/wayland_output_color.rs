@@ -4,7 +4,7 @@ mod choices;
 mod color;
 mod gamma;
 mod output_mgmt;
-pub(crate) mod wire;
+mod wire;
 
 use kylver_compositor::state::KylverState;
 use kylver_core::OutputId;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::Display;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 use color::{ColorHarness, FrogPreset, IccKind, ParametricKind};
 use gamma::GammaHarness;

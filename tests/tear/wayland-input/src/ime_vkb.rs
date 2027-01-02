@@ -9,8 +9,8 @@ pub(crate) mod vkb_wire;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use engine::ImeVkbApp;
+use kylver_tear_support::LocalBox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeymapKind {

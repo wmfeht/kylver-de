@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 
 use kylver_compositor::monitors::MonitorConfigStore;
 use kylver_compositor::state::{ClientState, KylverState};
@@ -17,34 +16,9 @@ use smithay::reexports::wayland_server::{Client, Display};
 use tear_host::Failure;
 use tempfile::TempDir;
 
+use crate::wayland::{build_display, insert_raw_client};
+
 pub type RawEvent = (u32, u16, Vec<u8>);
-
-#[macro_export]
-macro_rules! impl_client_dispatch {
-    ($dispatcher:ident, $trait:ident) => {
-        impl<I: wayland_client::Proxy, C: wayland_client::Dispatch<I, ()> + $trait<I>>
-            wayland_client::Dispatch<I, (), C> for $dispatcher
-        {
-            fn event(
-                c: &mut C,
-                p: &I,
-                ev: I::Event,
-                _: &(),
-                _: &wayland_client::Connection,
-                qh: &wayland_client::QueueHandle<C>,
-            ) {
-                c.on_event(p, ev, qh);
-            }
-
-            fn event_created_child(
-                opcode: u16,
-                qh: &wayland_client::QueueHandle<C>,
-            ) -> std::sync::Arc<dyn wayland_client::backend::ObjectData> {
-                <C as $trait<I>>::on_child(opcode, qh)
-            }
-        }
-    };
-}
 
 #[derive(Debug, Clone)]
 pub struct WireGlobal {
@@ -173,19 +147,18 @@ impl IsolatedCompositor {
             fs::write(&input_path, content)
                 .map_err(|e| Failure::assert("input-toml", format!("write input.toml: {e}")))?;
         }
-        let display: Display<KylverState> = Display::new()
-            .map_err(|e| Failure::assert("display-new", format!("Display::new failed: {e}")))?;
-        let mut state = KylverState::new_with_theme_store(
-            display.handle(),
-            socket_name.to_owned(),
-            size,
-            false,
-            None,
-            None,
-            None,
-            ThemeStore::new(SemanticTokens::default()),
-        )
-        .map_err(|e| Failure::assert("state-new", format!("KylverState::new failed: {e}")))?;
+        let (display, mut state) = build_display(|handle| {
+            KylverState::new_with_theme_store(
+                handle,
+                socket_name.to_owned(),
+                size,
+                false,
+                None,
+                None,
+                None,
+                ThemeStore::new(SemanticTokens::default()),
+            )
+        })?;
         state.headless_mode = true;
         state.track_renderer_buffers = true;
         state.monitor_store = MonitorConfigStore::in_memory();
@@ -198,13 +171,7 @@ impl IsolatedCompositor {
     }
 
     pub fn insert_client(&mut self, client_state: ClientState) -> (Client, UnixStream) {
-        let (srv, cli) = UnixStream::pair().expect("UnixStream::pair");
-        let client = self
-            .display
-            .handle()
-            .insert_client(srv, Arc::new(client_state))
-            .expect("insert Wayland client");
-        (client, cli)
+        insert_raw_client(&mut self.display, client_state).expect("insert Wayland client")
     }
 
     pub fn dispatch(&mut self) {

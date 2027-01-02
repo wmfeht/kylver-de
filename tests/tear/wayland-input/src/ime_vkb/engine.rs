@@ -19,7 +19,7 @@ use super::ime_wire::{CompositionSpec, ImeWireClient};
 use super::text_client::TextAppClient;
 use super::vkb_wire::{KeyPressArgs, VkbModMask, VkbWireClient};
 use super::{ImeVkbAction, ImeVkbSnap, KeymapKind};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 pub const OUTPUT_W: i32 = 1280;
 pub const OUTPUT_H: i32 = 720;

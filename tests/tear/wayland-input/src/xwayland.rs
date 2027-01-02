@@ -8,8 +8,8 @@ mod supervisor_oracle;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use engine::XWaylandBridgeApp;
+use kylver_tear_support::LocalBox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScaleModeChoice {

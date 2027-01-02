@@ -3,10 +3,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::poll_fn,
-    io::{BufRead, BufReader},
     path::PathBuf,
     pin::Pin,
-    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
@@ -43,13 +41,15 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Str},
 };
 
+use kylver_tear_support::portal::{CompositorServer, SurfacePeer};
+
 use super::{
     actions::{
         CanonicalTrigger, EV_LEFTALT, EV_LEFTCTRL, EV_LEFTMETA, EV_LEFTSHIFT,
         GlobalShortcutsAction, InputButton, InputKey, PORTAL_SESSION_COUNT, PortalApp,
         PortalShortcutSlot, PromptMode, TriggerSpec, XX_CLIENT_COUNT,
     },
-    clients::{CompositorServer, SurfacePeer, XxPeer, inject_pointer_axis},
+    clients::{XxPeer, connect_and_focus, inject_pointer_axis},
     probes::{
         probe_bridge_limits_and_cleanup, probe_security_context_gating, probe_trigger_policy_matrix,
     },
@@ -119,49 +119,7 @@ impl DbusSignals {
     }
 }
 
-struct DbusDaemonGuard {
-    child: Child,
-    address: String,
-}
-
-impl DbusDaemonGuard {
-    fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("/usr/bin/dbus-daemon")
-            .args([
-                "--session",
-                "--address=unix:tmpdir=/tmp",
-                "--print-address=1",
-                "--nofork",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn dbus-daemon failed: {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "dbus-daemon missing stdout".to_owned())?;
-        let mut address = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut address)
-            .map_err(|e| format!("read dbus-daemon address failed: {e}"))?;
-        let address = address.trim().to_owned();
-        if address.is_empty() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("dbus-daemon returned empty address".to_owned());
-        }
-        Ok(Self { child, address })
-    }
-}
-
-impl Drop for DbusDaemonGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use kylver_tear_support::dbus::DbusDaemonGuard;
 
 #[derive(Default)]
 struct ControlledPrompt {
@@ -268,7 +226,6 @@ fn decode_list_response(results: &HashMap<String, OwnedValue>) -> BTreeMap<Strin
 pub struct PortalGlobalShortcutsApp {
     _tmp: TempDir,
     keybinds_path: PathBuf,
-    settings_sock_path: PathBuf,
     rt: tokio::runtime::Runtime,
     _dbus: DbusDaemonGuard,
     _service_conn: DbusConnection,
@@ -324,15 +281,15 @@ impl PortalGlobalShortcutsApp {
             .map_err(|e| Failure::assert("tokio-rt", e.to_string()))?;
         let dbus = DbusDaemonGuard::spawn().map_err(|e| Failure::assert("dbus-daemon", e))?;
 
-        let mut server = CompositorServer::start(
+        let mut server = CompositorServer::start_with_ipc(
             sock_path.clone(),
             keybinds_path.clone(),
-            settings_sock_path.clone(),
+            settings_sock_path,
             "tear-gs-0",
         )
         .map_err(|e| Failure::assert("compositor-init", e))?;
-        let surface = SurfacePeer::connect_and_focus(&mut server)
-            .map_err(|e| Failure::assert("surface-init", e))?;
+        let surface =
+            connect_and_focus(&mut server).map_err(|e| Failure::assert("surface-init", e))?;
         let wayland = Arc::new(
             PortalWaylandClient::connect_socket(sock_path.clone())
                 .map_err(|e| Failure::assert("portal-wl-init", e.to_string()))?,
@@ -403,7 +360,6 @@ impl PortalGlobalShortcutsApp {
         Ok(Self {
             _tmp: tmp,
             keybinds_path,
-            settings_sock_path,
             rt,
             _dbus: dbus,
             _service_conn: service_conn,
@@ -600,7 +556,7 @@ impl PortalGlobalShortcutsApp {
         for peer in self.xx_clients.iter_mut().flatten() {
             peer.clear_all_events();
         }
-        self.surface.clear_input();
+        self.surface.clear();
         self.signals.clear();
     }
 
@@ -839,10 +795,11 @@ impl PortalGlobalShortcutsApp {
                     "missing xx_hotkey_manager_v1".to_owned(),
                 )
             })?;
+            let qh = peer.qh.clone();
             let hk = peer
                 .slots
                 .entry(slot)
-                .or_insert_with(|| mgr.create_hotkey(&peer.qh, slot));
+                .or_insert_with(|| mgr.create_hotkey(&qh, slot));
             hk.set_description(format!("Slot {slot}"));
             match spec {
                 TriggerSpec::CtrlAltM => {
@@ -2016,14 +1973,10 @@ impl PortalGlobalShortcutsApp {
         let seq = self.next_server_id;
         self.next_server_id += 1;
         self.server
-            .restart_in_place(
-                self.keybinds_path.clone(),
-                self.settings_sock_path.clone(),
-                &format!("tear-gs-{seq}"),
-            )
+            .restart_in_place(&format!("tear-gs-{seq}"))
             .map_err(|e| ("restart-compositor".to_owned(), e))?;
-        self.surface = SurfacePeer::connect_and_focus(&mut self.server)
-            .map_err(|e| ("restart-surface".to_owned(), e))?;
+        self.surface =
+            connect_and_focus(&mut self.server).map_err(|e| ("restart-surface".to_owned(), e))?;
 
         let expected_sessions = self.portal_sessions.len();
         self.pump_until_pred(SYNC_TIMEOUT, |app| {
@@ -2315,8 +2268,9 @@ impl PortalGlobalShortcutsApp {
         let s_sock = dir.path().join("s.sock");
         std::fs::write(&kb_path, "[bindings]\n")
             .map_err(|e| ("gs-harden-kb".to_owned(), e.to_string()))?;
-        let mut srv = CompositorServer::start(sock_path.clone(), kb_path, s_sock, "tear-gs-harden")
-            .map_err(|e| ("gs-harden-srv".to_owned(), e))?;
+        let mut srv =
+            CompositorServer::start_with_ipc(sock_path.clone(), kb_path, s_sock, "tear-gs-harden")
+                .map_err(|e| ("gs-harden-srv".to_owned(), e))?;
         let wl = Arc::new(
             PortalWaylandClient::connect_socket(sock_path)
                 .map_err(|e| ("gs-harden-wl".to_owned(), e.to_string()))?,

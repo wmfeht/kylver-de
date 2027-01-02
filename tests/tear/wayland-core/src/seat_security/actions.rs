@@ -11,7 +11,7 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constra
 
 use super::client::{ActiveConstraint, ClientRole, ConnectedSeatClient, SeatWindow};
 use super::{ActivationTokenKind, ListenerHandle, SeatSecAction, SeatSecApp};
-use crate::wl_pump::create_shm_buffer;
+use kylver_tear_support::wayland::create_shm_buffer;
 
 const BTN_LEFT: u32 = 0x110;
 

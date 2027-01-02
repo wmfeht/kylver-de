@@ -32,7 +32,7 @@ use super::{
     ClientKind, CoordKind, FocusTargetKind, PointerWarpSnap, SerialKind, SurfaceTarget, WarpAction,
     WarpProbeKind,
 };
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 pub(crate) const OUT_W: i32 = 1280;
 pub(crate) const OUT_H: i32 = 720;

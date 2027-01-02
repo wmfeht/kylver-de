@@ -7,9 +7,9 @@ mod probes;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use actions::{RemoteDesktopAction, build_choices};
 use harness::{PortalRemoteDesktopApp, PortalRemoteDesktopSnap};
+use kylver_tear_support::LocalBox;
 
 pub struct PortalRemoteDesktopHost;
 

@@ -44,15 +44,16 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
+use kylver_tear_support::dbus::DbusDaemonGuard;
+use kylver_tear_support::portal::{CompositorServer, SurfacePeer};
+
 use super::{
     actions::{
         BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, DEVICE_KEYBOARD, DEVICE_POINTER, DEVICE_TOUCH,
         DIRECT_VP_COUNT, DeviceMask, EV_A, KeySlot, PORTAL_SESSION_COUNT, PersistChoice,
         PickerMode, PointerBtn, PortalApp, RemoteDesktopAction, SourceChoice,
     },
-    clients::{
-        CompositorServer, DbusDaemonGuard, DirectVkPeer, DirectVpPeer, EisSenderClient, SurfacePeer,
-    },
+    clients::{DirectVkPeer, DirectVpPeer, EisSenderClient, connect_and_focus},
     probes::{
         probe_axis_validation, probe_button_cap_32, probe_dbus_wire_and_wrong_caller,
         probe_eis_rejects_receiver, probe_keysym_with_shift_held, probe_restore_token_compat,
@@ -361,10 +362,10 @@ impl PortalRemoteDesktopApp {
             .build()
             .map_err(|e| Failure::assert("tokio-rt", e.to_string()))?;
         let dbus = DbusDaemonGuard::spawn().map_err(|e| Failure::assert("dbus-daemon", e))?;
-        let mut server = CompositorServer::start(sock_path.clone(), "tear-rd-0")
+        let mut server = CompositorServer::start_with_workflows(sock_path.clone(), "tear-rd-0")
             .map_err(|e| Failure::assert("compositor-init", e))?;
-        let surface = SurfacePeer::connect_and_focus(&mut server)
-            .map_err(|e| Failure::assert("surface-init", e))?;
+        let surface =
+            connect_and_focus(&mut server).map_err(|e| Failure::assert("surface-init", e))?;
         let wayland = Arc::new(
             PortalWaylandClient::connect_socket(sock_path)
                 .map_err(|e| Failure::assert("portal-wl-init", e.to_string()))?,
@@ -1992,8 +1993,8 @@ impl PortalRemoteDesktopApp {
         self.server
             .restart_in_place("tear-rd-restarted")
             .map_err(|e| ("restart-compositor".to_owned(), e))?;
-        self.surface = SurfacePeer::connect_and_focus(&mut self.server)
-            .map_err(|e| ("restart-surface".to_owned(), e))?;
+        self.surface =
+            connect_and_focus(&mut self.server).map_err(|e| ("restart-surface".to_owned(), e))?;
         let expected_vps = self.expected_vp_count();
         let wayland = Arc::clone(&self.wayland);
         self.pump_until(SYNC_TIMEOUT, |app| {
@@ -2131,10 +2132,9 @@ impl PortalRemoteDesktopApp {
         let sock = dir.path().join("rd-harden.sock");
         let token_path = dir.path().join("tokens.json");
         let thumb_root = dir.path().join("thumbs");
-        let mut srv = CompositorServer::start(sock.clone(), "tear-rd-harden")
+        let mut srv = CompositorServer::start_with_workflows(sock.clone(), "tear-rd-harden")
             .map_err(|e| ("rd-harden-srv".to_owned(), e))?;
-        let mut surf = SurfacePeer::connect_and_focus(&mut srv)
-            .map_err(|e| ("rd-harden-surf".to_owned(), e))?;
+        let mut surf = connect_and_focus(&mut srv).map_err(|e| ("rd-harden-surf".to_owned(), e))?;
         let wl = Arc::new(
             PortalWaylandClient::connect_socket(sock)
                 .map_err(|e| ("rd-harden-wl".to_owned(), e.to_string()))?,

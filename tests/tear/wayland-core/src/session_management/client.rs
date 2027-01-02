@@ -34,7 +34,7 @@ use wayland_protocols::xdg::toplevel_drag::v1::client::{
 };
 use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 
-use crate::wl_pump::{
+use kylver_tear_support::wayland::{
     ShmBuffer, create_shm_buffer, insert_pair_client, pong_wm_base, pump_client_once,
     pump_server_only,
 };
@@ -290,12 +290,12 @@ impl wayland_client::Dispatch<XdgToplevelSessionV1, u64> for SessionClientData {
     }
 }
 
-crate::wl_dispatch!(SessionClientData, wl_registry::WlRegistry, () => on_registry(proxy, queue));
-crate::wl_dispatch!(SessionClientData, wl_seat::WlSeat, () => on_seat(proxy, queue));
-crate::wl_dispatch!(SessionClientData, wl_pointer::WlPointer, () => on_pointer);
-crate::wl_dispatch!(SessionClientData, XdgWmBase, () => pong_wm_base(proxy));
-crate::wl_dispatch!(SessionClientData, XdgSurface, () => on_xdg_surface(proxy));
-crate::wl_dispatch!(SessionClientData, XdgToplevel, () => on_xdg_toplevel(proxy));
+kylver_tear_support::wl_dispatch!(SessionClientData, wl_registry::WlRegistry, () => on_registry(proxy, queue));
+kylver_tear_support::wl_dispatch!(SessionClientData, wl_seat::WlSeat, () => on_seat(proxy, queue));
+kylver_tear_support::wl_dispatch!(SessionClientData, wl_pointer::WlPointer, () => on_pointer);
+kylver_tear_support::wl_dispatch!(SessionClientData, XdgWmBase, () => pong_wm_base(proxy));
+kylver_tear_support::wl_dispatch!(SessionClientData, XdgSurface, () => on_xdg_surface(proxy));
+kylver_tear_support::wl_dispatch!(SessionClientData, XdgToplevel, () => on_xdg_toplevel(proxy));
 
 delegate_noop!(SessionClientData: ignore wl_compositor::WlCompositor);
 delegate_noop!(SessionClientData: ignore wl_shm::WlShm);

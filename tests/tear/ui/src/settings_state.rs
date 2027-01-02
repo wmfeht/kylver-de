@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SettingsAction {

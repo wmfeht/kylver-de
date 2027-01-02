@@ -24,7 +24,7 @@ fn create_checker_padded_shm_buffer(
     qh: &wayland_client::QueueHandle<super::client::IconClientData>,
     dim: i32,
     (offset, row_pad): (i32, i32),
-) -> Result<crate::wl_pump::ShmBuffer, Failure> {
+) -> Result<kylver_tear_support::wayland::ShmBuffer, Failure> {
     let stride = dim * 4 + row_pad;
     let pool_len = offset + stride * dim;
     let mut bytes = vec![0xDE_u8; pool_len as usize];
@@ -49,7 +49,7 @@ fn create_checker_padded_shm_buffer(
         .map_err(|e| Failure::assert("shm-write", format!("{e}")))?;
     let pool = shm.create_pool(file.as_fd(), pool_len, qh, ());
     let buffer = pool.create_buffer(offset, dim, dim, stride, wl_shm::Format::Argb8888, qh, ());
-    Ok(crate::wl_pump::ShmBuffer {
+    Ok(kylver_tear_support::wayland::ShmBuffer {
         _file: file,
         pool,
         buffer,

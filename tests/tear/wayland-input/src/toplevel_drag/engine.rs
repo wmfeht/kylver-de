@@ -26,7 +26,7 @@ use super::client::{
 };
 use super::probes;
 use super::{DragAction, DragOriginKind, MoveTarget, OffsetKind, ProbeKind, ToplevelDragSnap};
-use crate::wire::IsolatedCompositor;
+use kylver_tear_support::wire::IsolatedCompositor;
 
 const OUT_W: i32 = 1280;
 const OUT_H: i32 = 720;

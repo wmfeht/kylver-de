@@ -12,9 +12,9 @@ mod token_ops;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
 use actions::{PortalAction, build_choices};
 use harness::{PortalApp, PortalSnap};
+use kylver_tear_support::LocalBox;
 
 pub struct PortalHost;
 

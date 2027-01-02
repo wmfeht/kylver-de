@@ -22,8 +22,8 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 
 use self::client::ConnectedBgClient;
 use self::region_ref::RegionPreset;
-use crate::local_box::LocalBox;
-use crate::wl_pump::{
+use kylver_tear_support::LocalBox;
+use kylver_tear_support::wayland::{
     create_headless_display, pump_client_once, pump_server_only, record_first_error,
 };
 

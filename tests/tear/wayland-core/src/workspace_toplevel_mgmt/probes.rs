@@ -20,7 +20,7 @@ use wayland_protocols::ext::workspace::v1::client::{
 
 use super::client::{ConnectedApp, ConnectedLocker, ConnectedObserver, WsLifecycleEvent};
 use super::{ProbeKind, WorkspaceToplevelMgmtApp};
-use crate::wl_pump::{create_headless_display, pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{create_headless_display, pump_client_once, pump_server_only};
 
 struct MiniEnv {
     tmp: TempDir,

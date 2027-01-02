@@ -24,7 +24,7 @@ use super::client::{
     APP_GLOB, APP_PLAIN, APP_SETTINGS, APP_TAG, ConnectedTagClient, DescPreset, TagPreset,
 };
 use super::{TagProbeKind, ToplevelTagApp, repo_rules_dir};
-use crate::wl_pump::{create_headless_display, pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{create_headless_display, pump_client_once, pump_server_only};
 
 fn pump_pair(
     display: &mut Display<KylverState>,

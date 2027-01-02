@@ -21,7 +21,7 @@ use super::{
     ALPHA_APP_ID, AlphaModifierAction, AlphaModifierApp, RuleMode, SBX_ALPHA_APP_ID, SurfaceTarget,
     probes,
 };
-use crate::wl_pump::create_shm_buffer;
+use kylver_tear_support::wayland::create_shm_buffer;
 
 pub fn apply_action(
     app: &mut AlphaModifierApp,

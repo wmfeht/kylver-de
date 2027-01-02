@@ -11,6 +11,7 @@ kylver-core.workspace = true
 kylver-portal.workspace = true
 kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-tokens.workspace = true
+kylver-tear-support = { workspace = true, features = ["wayland"] }
 pipewire.workspace = true
 reis.workspace = true
 rustix.workspace = true

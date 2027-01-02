@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    fs::File,
-    io::{ErrorKind, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    sync::Arc,
-};
-
-use kylver_compositor::{
-    monitors::MonitorConfigStore,
-    night_light::NightLightManager,
-    state::{ClientState, KylverState},
-};
+use kylver_compositor::state::{ClientState, KylverState};
 use kylver_core::{OutputId, Size};
 use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
-use rustix::fs::{MemfdFlags, memfd_create};
+pub(super) use kylver_tear_support::wayland::{HandleEvent, TestDispatch, memfd_with_bytes};
+use kylver_tear_support::wayland::{connect_pair, create_isolated_display, pump_rounds};
 use smithay::reexports::wayland_server::Display;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, backend::WaylandError};
+use wayland_client::{Connection, EventQueue};
 
 pub(super) const GAMMA_LUT_SIZE: u32 = 256;
 
@@ -26,34 +16,6 @@ pub(super) struct OutputRef {
     pub name: &'static str,
 }
 
-pub(crate) struct TestDispatch;
-
-pub(crate) trait HandleEvent<I: Proxy, Data = ()>: Sized {
-    fn handle(&mut self, event: I::Event, data: &Data, source: (&I, &QueueHandle<Self>));
-}
-
-macro_rules! impl_test_dispatch {
-    ($router:ty) => {
-        impl<I: Proxy, Data, C> Dispatch<I, Data, C> for $router
-        where
-            C: Dispatch<I, Data> + HandleEvent<I, Data>,
-        {
-            fn event(
-                client: &mut C,
-                proxy: &I,
-                event: I::Event,
-                data: &Data,
-                _: &Connection,
-                qh: &QueueHandle<C>,
-            ) {
-                client.handle(event, data, (proxy, qh));
-            }
-        }
-    };
-}
-
-impl_test_dispatch!(TestDispatch);
-
 pub(super) struct WireServer<'a> {
     pub display: &'a mut Display<KylverState>,
     pub state: &'a mut KylverState,
@@ -61,16 +23,7 @@ pub(super) struct WireServer<'a> {
 
 impl WireServer<'_> {
     pub(super) fn connect_client(&mut self) -> Result<Connection, String> {
-        let (server_sock, client_sock) =
-            UnixStream::pair().map_err(|e| format!("UnixStream::pair failed: {e}"))?;
-        client_sock
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
-        self.display
-            .handle()
-            .insert_client(server_sock, Arc::new(ClientState::default()))
-            .map_err(|e| format!("insert_client failed: {e}"))?;
-        Connection::from_socket(client_sock).map_err(|e| format!("Connection::from_socket: {e}"))
+        connect_pair(self.display, ClientState::default())
     }
 
     pub(super) fn dispatch(&mut self) {
@@ -80,14 +33,7 @@ impl WireServer<'_> {
     }
 
     pub(super) fn pump<D>(&mut self, conn: &Connection, queue: &mut EventQueue<D>, data: &mut D) {
-        for _ in 0..6 {
-            let _ = allow_would_block(conn.flush());
-            self.dispatch();
-            if let Some(guard) = conn.prepare_read() {
-                let _ = allow_would_block(guard.read());
-            }
-            let _ = queue.dispatch_pending(data);
-        }
+        pump_rounds(6, (conn, queue, data), || self.dispatch());
     }
 }
 
@@ -179,20 +125,8 @@ pub(super) fn dp2_hotplug_summary() -> OutputSummary {
 
 pub(super) fn create_compositor()
 -> Result<(Display<KylverState>, KylverState, OutputId, OutputId), String> {
-    let display: Display<KylverState> =
-        Display::new().map_err(|e| format!("Display::new failed: {e}"))?;
-    let mut state = KylverState::new(
-        display.handle(),
-        "kylver-tear-output-color".to_owned(),
-        Size::new(2560, 1440),
-        false,
-        None,
-        None,
-        None,
-    )
-    .map_err(|e| format!("KylverState::new failed: {e}"))?;
-    state.monitor_store = MonitorConfigStore::in_memory();
-    state.night_light = NightLightManager::in_memory();
+    let (display, mut state) =
+        create_isolated_display("kylver-tear-output-color", Size::new(2560, 1440))?;
     state.configure_primary_output(build_output_summary(DP1_SPEC));
     let dp1_id = state
         .primary_output()
@@ -202,21 +136,4 @@ pub(super) fn create_compositor()
     state.set_output_gamma_size(dp1_id, GAMMA_LUT_SIZE);
     state.set_output_gamma_size(hdmi_id, GAMMA_LUT_SIZE);
     Ok((display, state, dp1_id, hdmi_id))
-}
-
-fn allow_would_block<T>(res: Result<T, WaylandError>) -> Result<(), WaylandError> {
-    match res {
-        Ok(_) => Ok(()),
-        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-pub(super) fn memfd_with_bytes(name: &str, bytes: &[u8]) -> Result<OwnedFd, String> {
-    let fd = memfd_create(name, MemfdFlags::CLOEXEC)
-        .map_err(|e| format!("memfd_create({name}) failed: {e}"))?;
-    let mut file = File::from(fd);
-    file.write_all(bytes)
-        .map_err(|e| format!("write memfd({name}) failed: {e}"))?;
-    Ok(OwnedFd::from(file))
 }

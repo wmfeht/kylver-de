@@ -7,7 +7,7 @@ mod probes;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-use crate::local_box::LocalBox;
+use kylver_tear_support::LocalBox;
 
 use kylver_compositor::state::KylverState;
 use smithay::reexports::wayland_server::Display;

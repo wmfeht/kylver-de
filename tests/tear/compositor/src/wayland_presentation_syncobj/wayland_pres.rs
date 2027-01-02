@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    fs::File,
-    io::{ErrorKind, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs::File, time::Duration};
 
 use kylver_compositor::{
-    monitors::MonitorConfigStore,
-    night_light::NightLightManager,
     presentation::{
         CLOCK_MONOTONIC_ID, DrmVBlankSample, FrameContents, MAX_OUTPUT_EVIDENCE_HISTORY,
         PendingPresentationFeedbacks, PresentationEvidenceTracker, compose_presentation_flags,
@@ -21,7 +13,6 @@ use kylver_compositor::{
     state::{ClientState, KylverState},
 };
 use kylver_core::{Action, OutputId, Size, WindowId};
-use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 use smithay::reexports::{
     wayland_protocols::wp::{
@@ -33,15 +24,13 @@ use smithay::reexports::{
     wayland_server::{Display, protocol::wl_surface::WlSurface as ServerSurface},
 };
 use wayland_client::{
-    Connection, EventQueue, QueueHandle, WEnum,
-    backend::WaylandError,
-    delegate_dispatch, delegate_noop,
+    Connection, EventQueue, QueueHandle, WEnum, delegate_dispatch, delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
         wl_output::WlOutput,
         wl_registry::{self, WlRegistry},
-        wl_shm::{self, WlShm},
+        wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
     },
@@ -104,8 +93,9 @@ impl ContentTypeArg {
     }
 }
 
-use crate::wayland_output_color::wire::{
-    HandleEvent as HandlePresEvent, TestDispatch as PresDispatch,
+use kylver_tear_support::wayland::{
+    HandleEvent as HandlePresEvent, ShmSpec, TestDispatch as PresDispatch, connect_pair,
+    create_isolated_display, create_shm_buffer_from_spec, pump_best_effort,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -343,20 +333,8 @@ pub(super) struct WaylandPresHarness {
 
 impl WaylandPresHarness {
     pub(super) fn new() -> Result<Self, String> {
-        let mut display: Display<KylverState> =
-            Display::new().map_err(|e| format!("Display::new failed: {e}"))?;
-        let mut state = KylverState::new(
-            display.handle(),
-            "kylver-tear-pres-sync".to_owned(),
-            Size::new(1920, 1080),
-            false,
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| format!("KylverState::new failed: {e}"))?;
-        state.monitor_store = MonitorConfigStore::in_memory();
-        state.night_light = NightLightManager::in_memory();
+        let (mut display, mut state) =
+            create_isolated_display("kylver-tear-pres-sync", Size::new(1920, 1080))?;
         let output_id = state
             .primary_output()
             .ok_or_else(|| "missing primary output".to_owned())?
@@ -883,54 +861,22 @@ impl WaylandPresHarness {
 }
 
 fn connect_socket(display: &mut Display<KylverState>) -> Result<Connection, String> {
-    let (server_sock, client_sock) =
-        UnixStream::pair().map_err(|e| format!("UnixStream::pair: {e}"))?;
-    client_sock
-        .set_nonblocking(true)
-        .map_err(|e| format!("nonblocking: {e}"))?;
-    display
-        .handle()
-        .insert_client(server_sock, Arc::new(ClientState::default()))
-        .map_err(|e| format!("insert_client: {e}"))?;
-    Connection::from_socket(client_sock).map_err(|e| format!("from_socket: {e}"))
+    connect_pair(display, ClientState::default())
 }
 
 fn pump_session<D>(
     display: &mut Display<KylverState>,
     state: &mut KylverState,
-    (conn, queue, data): (&Connection, &mut EventQueue<D>, &mut D),
+    client: (&Connection, &mut EventQueue<D>, &mut D),
 ) {
-    for _ in 0..5 {
-        let _ = allow_would_block(conn.flush());
-        let _ = display.dispatch_clients(state);
-        let _ = display.flush_clients();
-        if let Some(guard) = conn.prepare_read() {
-            let _ = allow_would_block(guard.read());
-        }
-        let _ = queue.dispatch_pending(data);
-    }
-}
-
-fn allow_would_block<T>(res: Result<T, WaylandError>) -> Result<(), WaylandError> {
-    match res {
-        Ok(_) => Ok(()),
-        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
-        Err(e) => Err(e),
-    }
+    pump_best_effort(5, client, (display, state));
 }
 
 fn create_shm_buffer(
     shm: &WlShm,
     qh: &QueueHandle<PresClientData>,
 ) -> Result<(WlShmPool, WlBuffer, File), String> {
-    let stride = 64 * 4;
-    let len = usize::try_from(stride * 64).unwrap_or(0);
-    let fd = memfd_create("tear-pres-shm", MemfdFlags::CLOEXEC)
-        .map_err(|e| format!("memfd_create: {e}"))?;
-    let mut file = File::from(fd);
-    file.write_all(&vec![0xFFu8; len])
-        .map_err(|e| format!("write shm: {e}"))?;
-    let pool = shm.create_pool(file.as_fd(), stride * 64, qh, ());
-    let buffer = pool.create_buffer(0, 64, 64, stride, wl_shm::Format::Argb8888, qh, ());
-    Ok((pool, buffer, file))
+    let spec = ShmSpec::argb(64, 64, [0xff; 4]);
+    let shm_buf = create_shm_buffer_from_spec(shm, qh, spec).map_err(|e| e.message)?;
+    Ok((shm_buf.pool, shm_buf.buffer, shm_buf._file))
 }

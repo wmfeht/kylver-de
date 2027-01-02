@@ -10,7 +10,7 @@ use kylver_compositor::state::ClientState;
 use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::input::keyboard::xkb;
 
-use crate::wire::{IsolatedCompositor, RawEvent, drain_raw_events, wl_msg_u32s};
+use kylver_tear_support::wire::{IsolatedCompositor, RawEvent, drain_raw_events, wl_msg_u32s};
 
 #[derive(Clone, Copy)]
 pub struct KeyPressArgs {

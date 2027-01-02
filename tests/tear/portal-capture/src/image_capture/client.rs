@@ -52,7 +52,7 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
-use crate::wayland_util::{connect_pair, pump_queue};
+use kylver_tear_support::wayland::{connect_pair, pump_queue};
 
 #[derive(Debug, Default)]
 pub struct ForeignRecord {

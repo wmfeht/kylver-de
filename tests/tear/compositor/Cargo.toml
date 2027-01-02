@@ -15,6 +15,7 @@ kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
+kylver-tear-support = { workspace = true, features = ["wayland"] }
 moxcms.workspace = true
 rustix.workspace = true
 serde.workspace = true

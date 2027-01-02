@@ -40,8 +40,9 @@ use super::{
     actions::SessionLockIdleAction,
     clients::{AppClientState, IdleClientState, IdleKind, LockerClientState, Peer},
 };
-use crate::wayland_util::{
-    ShmBuffer, ShmSpec, create_shm_buffer, init_headless_compositor, secondary_output_summary,
+use kylver_tear_support::wayland::{
+    OwnedShmBuffer, ShmSpec, create_owned_shm_buffer, init_headless_compositor,
+    secondary_output_summary,
 };
 
 const IDLE_TIMEOUT_MS: u32 = 10_000;
@@ -50,7 +51,7 @@ struct AppWindow {
     surface: wl_surface::WlSurface,
     xdg: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
-    buf: Option<ShmBuffer>,
+    buf: Option<OwnedShmBuffer>,
 }
 
 impl Drop for AppWindow {
@@ -64,7 +65,7 @@ impl Drop for AppWindow {
 struct CommittedLockSurface {
     _role: ExtSessionLockSurfaceV1,
     _surface: wl_surface::WlSurface,
-    _buf: ShmBuffer,
+    _buf: OwnedShmBuffer,
 }
 
 struct LockerSlot {
@@ -209,7 +210,7 @@ impl SessionLockIdleApp {
         toplevel.set_title("tear-app".to_owned());
         surface.commit();
         app.pump(display, state)?;
-        let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(320, 240, [30, 80, 220, 255]))?;
+        let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(320, 240, [30, 80, 220, 255]))?;
         surface.attach(Some(&buf.buffer), 0, 0);
         surface.damage_buffer(0, 0, 320, 240);
         surface.commit();
@@ -473,7 +474,7 @@ impl SessionLockIdleApp {
             ));
         }
         let qh = self.lockers[idx].peer.queue.handle();
-        let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(w, h, [16, 40, 60, 255]))
+        let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(w, h, [16, 40, 60, 255]))
             .map_err(|e| ("shm".to_owned(), e))?;
         surface.attach(Some(&buf.buffer), 0, 0);
         surface.damage_buffer(0, 0, w as i32, h as i32);
@@ -749,7 +750,7 @@ impl SessionLockIdleApp {
             .shm
             .clone()
             .ok_or_else(|| ("missing-shm".to_owned(), "wl_shm missing".to_owned()))?;
-        let buf = create_shm_buffer(&shm, &qh, ShmSpec::argb(320, 240, [30, 80, 220, 255]))
+        let buf = create_owned_shm_buffer(&shm, &qh, ShmSpec::argb(320, 240, [30, 80, 220, 255]))
             .map_err(|e| ("shm".to_owned(), e))?;
         win.surface.attach(Some(&buf.buffer), 0, 0);
         win.surface.damage_buffer(0, 0, 320, 240);

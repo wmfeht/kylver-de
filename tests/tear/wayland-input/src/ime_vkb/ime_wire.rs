@@ -10,7 +10,7 @@ use kylver_compositor::state::ClientState;
 use rustix::fs::{MemfdFlags, memfd_create};
 
 use super::vkb_wire::{KeyPressArgs, upload_xkb_keymap};
-use crate::wire::{
+use kylver_tear_support::wire::{
     IsolatedCompositor, RawEvent, WireGlobal, decode_u32, drain_raw_events, wl_encode_string,
     wl_msg_u32s,
 };

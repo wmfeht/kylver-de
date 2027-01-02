@@ -16,7 +16,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use super::client::{
     DND_MIME, DragClient, PortalIcClient, ToplevelHandle, WlrClipboardClient, pump_clients,
 };
-use crate::wire::{
+use kylver_tear_support::wire::{
     IsolatedCompositor, decode_u32, drain_raw_events, wl_encode_string, wl_msg_u32s,
 };
 

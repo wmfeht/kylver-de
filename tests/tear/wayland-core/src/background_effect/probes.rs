@@ -18,7 +18,9 @@ use wayland_protocols::ext::background_effect::v1::client::{
 
 use super::client::{BgClientData, server_surface_for};
 use super::{BackgroundEffectApp, BgProbeKind};
-use crate::wl_pump::{create_shm_buffer, insert_pair_client, pump_client_once, pump_server_only};
+use kylver_tear_support::wayland::{
+    create_shm_buffer, insert_pair_client, pump_client_once, pump_server_only,
+};
 
 struct IsolatedProbe {
     server_client: Client,

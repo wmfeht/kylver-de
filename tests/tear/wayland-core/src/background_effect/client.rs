@@ -32,8 +32,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::region_ref::RegionPreset;
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 pub const PRIMARY_MGR_TAG: u32 = 0;
 

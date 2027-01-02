@@ -29,7 +29,9 @@ use wayland_protocols::xdg::shell::client::{
 };
 use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 
-use crate::wl_pump::{ShmBuffer, create_shm_buffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wayland::{
+    ShmBuffer, create_shm_buffer, insert_pair_client, pong_wm_base,
+};
 
 pub const APP_PLAIN: &str = "org.tear.PlainApp";
 pub const APP_TAG: &str = "org.tear.TagApp";
@@ -268,10 +270,10 @@ fn on_xdg_toplevel(state: &mut TagClientData, event: xdg_toplevel::Event, proxy:
     }
 }
 
-crate::wl_dispatch!(TagClientData, wl_registry::WlRegistry, () => on_registry(proxy, queue));
-crate::wl_dispatch!(TagClientData, XdgWmBase, () => pong_wm_base(proxy));
-crate::wl_dispatch!(TagClientData, XdgSurface, () => on_xdg_surface(proxy));
-crate::wl_dispatch!(TagClientData, XdgToplevel, () => on_xdg_toplevel(proxy));
+kylver_tear_support::wl_dispatch!(TagClientData, wl_registry::WlRegistry, () => on_registry(proxy, queue));
+kylver_tear_support::wl_dispatch!(TagClientData, XdgWmBase, () => pong_wm_base(proxy));
+kylver_tear_support::wl_dispatch!(TagClientData, XdgSurface, () => on_xdg_surface(proxy));
+kylver_tear_support::wl_dispatch!(TagClientData, XdgToplevel, () => on_xdg_toplevel(proxy));
 
 delegate_noop!(TagClientData: ignore wl_compositor::WlCompositor);
 delegate_noop!(TagClientData: ignore wl_shm::WlShm);

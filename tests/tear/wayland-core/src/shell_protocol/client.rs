@@ -24,8 +24,8 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 
-use crate::wl_dispatch;
-use crate::wl_pump::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wayland::{ShmBuffer, insert_pair_client, pong_wm_base};
+use kylver_tear_support::wl_dispatch;
 
 #[derive(Default)]
 pub struct PanelEventState {

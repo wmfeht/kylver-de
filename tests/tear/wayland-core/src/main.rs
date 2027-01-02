@@ -3,13 +3,11 @@
 mod alpha_modifier;
 mod background_effect;
 mod layer_shell;
-mod local_box;
 mod seat_security;
 mod session_management;
 mod shell_protocol;
 mod toplevel_icon;
 mod toplevel_tag;
-mod wl_pump;
 mod workspace_toplevel_mgmt;
 mod xdg_lifecycle;
 
