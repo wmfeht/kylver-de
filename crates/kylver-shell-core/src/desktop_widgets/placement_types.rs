@@ -62,12 +62,20 @@ pub enum DragGestureKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct DraftSnapshot {
+    pub config: DesktopWidgetsConfig,
+    pub replaced_ids: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActiveGesture {
     pub widget_id: String,
     pub kind: DragGestureKind,
     pub start_pointer: [f32; 2],
     pub pre_drag_config: DesktopWidgetsConfig,
+    pub pre_drag_replaced_ids: BTreeSet<String>,
     pub undo_pushed: bool,
+    pub saved_redo_stack: Vec<DraftSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,8 +93,8 @@ pub struct PlacementEditorState {
     pub selected_id: Option<String>,
     pub active_gesture: Option<ActiveGesture>,
     pub snap_guides: Vec<SnapGuide>,
-    pub undo_stack: Vec<DesktopWidgetsConfig>,
-    pub redo_stack: Vec<DesktopWidgetsConfig>,
+    pub undo_stack: Vec<DraftSnapshot>,
+    pub redo_stack: Vec<DraftSnapshot>,
     pub outputs: Vec<LogicalOutput>,
     pub conflict_prompt: Option<ExternalConflictPrompt>,
     pub last_error: Option<String>,
@@ -158,8 +166,22 @@ impl PlacementEditorState {
             .collect()
     }
 
+    pub(crate) fn draft_snapshot(&self) -> DraftSnapshot {
+        DraftSnapshot {
+            config: self.draft_config.clone(),
+            replaced_ids: self.replaced_ids.clone(),
+        }
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, snapshot: DraftSnapshot) -> DraftSnapshot {
+        DraftSnapshot {
+            config: std::mem::replace(&mut self.draft_config, snapshot.config),
+            replaced_ids: std::mem::replace(&mut self.replaced_ids, snapshot.replaced_ids),
+        }
+    }
+
     pub(crate) fn push_undo(&mut self) {
-        self.undo_stack.push(self.draft_config.clone());
+        self.undo_stack.push(self.draft_snapshot());
         self.redo_stack.clear();
     }
 

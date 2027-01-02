@@ -465,3 +465,143 @@ fn submit_draft_rejects_removed_external_config_unless_keep_draft() {
             .is_ok()
     );
 }
+
+#[test]
+fn undo_after_replace_widget_skips_grant_revocation_on_save() {
+    let mut cfg = DesktopWidgetsConfig {
+        enabled: true,
+        ..DesktopWidgetsConfig::default()
+    };
+    cfg.widgets.push(test_widget("a", "DP-1"));
+    let state = PlacementEditorState::new(cfg, "d1".to_owned());
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::EnterEditor);
+
+    let mut replaced = test_widget("a", "DP-1");
+    replaced.opacity = 0.4;
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::ReplaceWidget(replaced));
+    assert!(state.replaced_ids.contains("a"));
+
+    let (undone, _) = reduce_placement_editor(state, PlacementEditorAction::Undo);
+    assert!(!undone.replaced_ids.contains("a"));
+    assert_eq!(undone.draft_config.widgets[0].opacity, 1.0);
+
+    let (_, save_undone_effects) = reduce_placement_editor(
+        undone.clone(),
+        PlacementEditorAction::SaveSucceeded {
+            saved_digest: "d2".to_owned(),
+        },
+    );
+    assert!(
+        !save_undone_effects
+            .iter()
+            .any(|e| matches!(e, PlacementEditorEffect::RemoveGrantsForPlacement { .. }))
+    );
+
+    let (redone, _) = reduce_placement_editor(undone, PlacementEditorAction::Redo);
+    assert!(redone.replaced_ids.contains("a"));
+    let (_, save_redone_effects) = reduce_placement_editor(
+        redone,
+        PlacementEditorAction::SaveSucceeded {
+            saved_digest: "d3".to_owned(),
+        },
+    );
+    assert!(save_redone_effects.iter().any(|e| matches!(
+        e,
+        PlacementEditorEffect::RemoveGrantsForPlacement { placement_id } if placement_id == "a"
+    )));
+}
+
+#[test]
+fn escape_during_drag_preserves_redo_stack() {
+    let mut cfg = DesktopWidgetsConfig {
+        enabled: true,
+        ..DesktopWidgetsConfig::default()
+    };
+    cfg.widgets.push(test_widget("a", "DP-1"));
+    let state = PlacementEditorState::new(cfg, "d1".to_owned());
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::EnterEditor);
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::SetOffset {
+            id: "a".to_owned(),
+            offset: [120.0, 80.0],
+        },
+    );
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::Undo);
+    assert_eq!(state.draft_config.widgets[0].offset, [40.0, 40.0]);
+    assert_eq!(state.redo_stack.len(), 1);
+    let expected_redo = state.redo_stack.clone();
+
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::BeginDrag {
+            id: "a".to_owned(),
+            kind: DragGestureKind::Move {
+                start_offset: [40.0, 40.0],
+            },
+            pointer: [50.0, 50.0],
+        },
+    );
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::UpdateDrag {
+            pointer: [90.0, 70.0],
+            alt_held: true,
+        },
+    );
+    assert_eq!(state.draft_config.widgets[0].offset, [80.0, 60.0]);
+
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::Escape);
+    assert_eq!(state.draft_config.widgets[0].offset, [40.0, 40.0]);
+    assert!(state.undo_stack.is_empty());
+    assert_eq!(state.redo_stack, expected_redo);
+
+    let (redone, _) = reduce_placement_editor(state, PlacementEditorAction::Redo);
+    assert_eq!(redone.draft_config.widgets[0].offset, [120.0, 80.0]);
+}
+
+#[test]
+fn retry_placement_reregisters_granted_inbound_rules() {
+    let (mut coord, _) = coord_with_widget(None);
+    let grant_args = vec!["w1".to_owned(), "set-units".to_owned()];
+    coord
+        .handle_control_command(ControlCommand {
+            target: "desktop-widgets",
+            action: "grant",
+            args: &grant_args,
+            now_ms: 100,
+            peer_authenticated: true,
+        })
+        .expect("grant");
+    assert!(coord.has_inbound_action_for_test("w1", "set-units"));
+
+    assert!(!coord.record_instance_fault("w1", "e1", 1_000));
+    assert!(!coord.record_instance_fault("w1", "e2", 2_000));
+    assert!(coord.record_instance_fault("w1", "e3", 3_000));
+    assert!(!coord.has_inbound_action_for_test("w1", "set-units"));
+
+    coord.set_locked(true);
+    assert!(coord.retry_placement("w1"));
+    assert!(!coord.has_inbound_action_for_test("w1", "set-units"));
+
+    coord.set_locked(false);
+    assert!(coord.has_inbound_action_for_test("w1", "set-units"));
+
+    assert!(!coord.record_instance_fault("w1", "e4", 40_000));
+    assert!(!coord.record_instance_fault("w1", "e5", 41_000));
+    assert!(coord.record_instance_fault("w1", "e6", 42_000));
+    assert!(!coord.has_inbound_action_for_test("w1", "set-units"));
+
+    assert!(coord.retry_placement("w1"));
+    assert!(coord.has_inbound_action_for_test("w1", "set-units"));
+    let call_args = vec!["short".to_owned()];
+    coord
+        .handle_control_command(ControlCommand {
+            target: "desktop.w1",
+            action: "set-units",
+            args: &call_args,
+            now_ms: 50_000,
+            peer_authenticated: true,
+        })
+        .expect("inbound accepted after retry");
+}

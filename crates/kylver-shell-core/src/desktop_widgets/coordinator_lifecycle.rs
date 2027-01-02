@@ -182,11 +182,17 @@ pub(crate) fn retry_placement(state: &mut CoordinatorState, placement_id: &str) 
         return false;
     };
     record.clear_for_retry();
-    if let Some(inst) = state.instances.get_mut(placement_id) {
+    let has_instance = if let Some(inst) = state.instances.get_mut(placement_id) {
         inst.health.clear_for_retry();
         state
             .policy
             .activate_placement(placement_id, inst.generation);
+        true
+    } else {
+        false
+    };
+    if has_instance && !state.locked {
+        register_granted_inbound_rules(state, placement_id);
     }
     true
 }

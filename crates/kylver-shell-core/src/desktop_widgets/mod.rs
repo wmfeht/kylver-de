@@ -54,7 +54,7 @@ pub use input_region::{
 pub use placement_reducer::{candidate_rect_on_output, reduce_placement_editor};
 pub use placement_resolve::resolve_layout;
 pub use placement_types::{
-    ActiveGesture, DragGestureKind, ExternalConflictPrompt, LogicalOutput, ParkReason,
-    ParkedPlacement, PlacementEditorAction, PlacementEditorEffect, PlacementEditorState,
-    PlacementLayoutSummary, ResolvedPlacement,
+    ActiveGesture, DraftSnapshot, DragGestureKind, ExternalConflictPrompt, LogicalOutput,
+    ParkReason, ParkedPlacement, PlacementEditorAction, PlacementEditorEffect,
+    PlacementEditorState, PlacementLayoutSummary, ResolvedPlacement,
 };

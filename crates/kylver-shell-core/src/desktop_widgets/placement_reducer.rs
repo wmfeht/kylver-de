@@ -13,8 +13,8 @@ use super::config::{
 };
 use super::config_merge::detect_conflicting_ids;
 use super::placement_types::{
-    ActiveGesture, DragGestureKind, ExternalConflictPrompt, LogicalOutput, PlacementEditorAction,
-    PlacementEditorEffect, PlacementEditorState,
+    ActiveGesture, DraftSnapshot, DragGestureKind, ExternalConflictPrompt, LogicalOutput,
+    PlacementEditorAction, PlacementEditorEffect, PlacementEditorState,
 };
 
 #[must_use]
@@ -450,7 +450,9 @@ fn begin_drag(
         kind,
         start_pointer: pointer,
         pre_drag_config: state.draft_config.clone(),
+        pre_drag_replaced_ids: state.replaced_ids.clone(),
         undo_pushed: false,
+        saved_redo_stack: Vec::new(),
     });
     state.snap_guides.clear();
 }
@@ -492,10 +494,13 @@ fn ensure_drag_undo_pushed(state: &mut PlacementEditorState) {
     if let Some(active) = state.active_gesture.as_mut()
         && !active.undo_pushed
     {
-        let snapshot = active.pre_drag_config.clone();
+        let snapshot = DraftSnapshot {
+            config: active.pre_drag_config.clone(),
+            replaced_ids: active.pre_drag_replaced_ids.clone(),
+        };
         active.undo_pushed = true;
+        active.saved_redo_stack = std::mem::take(&mut state.redo_stack);
         state.undo_stack.push(snapshot);
-        state.redo_stack.clear();
     }
 }
 
@@ -683,14 +688,18 @@ fn step_history(
     }
     state.active_gesture = None;
     state.snap_guides.clear();
-    let (pop_stack, push_stack) = if redo {
-        (&mut state.redo_stack, &mut state.undo_stack)
+    let target = if redo {
+        state.redo_stack.pop()
     } else {
-        (&mut state.undo_stack, &mut state.redo_stack)
+        state.undo_stack.pop()
     };
-    if let Some(target) = pop_stack.pop() {
-        let current = std::mem::replace(&mut state.draft_config, target);
-        push_stack.push(current);
+    if let Some(target) = target {
+        let current = state.restore_snapshot(target);
+        if redo {
+            state.undo_stack.push(current);
+        } else {
+            state.redo_stack.push(current);
+        }
         state.validate_selection();
         effects.push(PlacementEditorEffect::RecomputeLayout);
     }
@@ -708,8 +717,10 @@ fn handle_escape(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEd
     if let Some(gesture) = state.active_gesture.take() {
         state.snap_guides.clear();
         state.draft_config = gesture.pre_drag_config;
+        state.replaced_ids = gesture.pre_drag_replaced_ids;
         if gesture.undo_pushed {
             state.undo_stack.pop();
+            state.redo_stack = gesture.saved_redo_stack;
         }
         state.validate_selection();
         effects.push(PlacementEditorEffect::RecomputeLayout);
