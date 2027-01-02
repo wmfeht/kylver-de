@@ -19,7 +19,7 @@ use kylver_shell_core::{
     LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, LockerMediaRuntime,
     NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker, OSD_HUD_SURFACE_ID, RealHostBridge,
     ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, TOOLTIP_SURFACE_ID,
-    collect_desktop_extension_ids, discover_bundled_extensions_dir, discover_user_extensions_dir,
+    discover_bundled_extensions_dir, discover_user_extensions_dir,
     spawn_extension_hot_reload_with_bridge, sync_shell_config_to_extensions,
     wire_service_events_to_extensions,
 };
@@ -369,10 +369,7 @@ impl ExtensionRuntime {
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
             .collect();
-        disabled.extend(collect_desktop_extension_ids(
-            mgr.bundled_dir(),
-            mgr.user_dir(),
-        ));
+        desktop_widgets::exclude_desktop_ids(&mut disabled, mgr.bundled_dir(), mgr.user_dir());
         let load_errors = mgr.discover_and_load_with_disabled(&disabled);
         for err in load_errors {
             warn!(error = %err, "isolated Luau extension load error");

@@ -181,6 +181,18 @@ impl Drop for WaylandPanelHandle {
 
 impl WaylandShellState {
     #[must_use]
+    pub const fn desktop_capabilities(
+        &self,
+    ) -> Option<kylver_protocol::desktop_widgets::DesktopCapabilities> {
+        self.desktop_capabilities
+    }
+
+    #[must_use]
+    pub const fn supports_desktop_plane(&self) -> bool {
+        self.manager_version >= 22 && self.desktop_capabilities.is_some()
+    }
+
+    #[must_use]
     pub fn panel_id_for_surface(&self, surface_id: &ObjectId) -> Option<&str> {
         self.surface_to_panel.get(surface_id).map(String::as_str)
     }

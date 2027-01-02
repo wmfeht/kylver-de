@@ -171,13 +171,71 @@ pub(super) fn build_permission_modal(modal: &PermissionApprovalModalState, ctx: 
         )
 }
 
-fn build_permission_rule_card(rule: &PermissionRulePrompt, ctx: UiCtx<'_>) -> El {
-    let (look, palette, small) = (ctx.look, ctx.palette, ctx.small_size());
+fn permission_rule_details(rule: &PermissionRulePrompt, ctx: UiCtx<'_>) -> El {
+    let (palette, small) = (ctx.palette, ctx.small_size());
     let cmd_line = if rule.args_display.is_empty() {
         rule.target_or_command.clone()
     } else {
         format!("{} {}", rule.target_or_command, rule.args_display.join(" "))
     };
+    col()
+        .gap(ctx.look.space.xs)
+        .child(ui_text(
+            format!("{} · {}", rule.kind_label, rule.rule_id),
+            ctx.look.base_font_size,
+            600.0,
+            palette.text_strong,
+        ))
+        .child(
+            ui_text(
+                format!("Target: {cmd_line}"),
+                small,
+                400.0,
+                palette.text_base,
+            )
+            .wrap(),
+        )
+        .child(
+            ui_text(
+                format!(
+                    "Trigger: {} · Frequency: {} · Origin: {}",
+                    rule.trigger, rule.frequency, rule.plugin_origin
+                ),
+                small,
+                400.0,
+                palette.text_muted,
+            )
+            .wrap(),
+        )
+        .child(
+            ui_text(
+                format!("Returns: {}", rule.returned_data),
+                small,
+                400.0,
+                palette.text_muted,
+            )
+            .wrap(),
+        )
+        .children(
+            rule.reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .map(|reason| {
+                    ui_text(format!("Reason: {reason}"), small, 400.0, palette.text_base).wrap()
+                }),
+        )
+}
+
+fn build_permission_rule_card(rule: &PermissionRulePrompt, ctx: UiCtx<'_>) -> El {
+    let (look, palette) = (ctx.look, ctx.palette);
+    let actions = row()
+        .gap(look.space.sm)
+        .child(ctx.button(
+            format!("desktop-perm-allow-{}", rule.rule_id),
+            "Allow",
+            true,
+        ))
+        .child(ctx.button(format!("desktop-perm-deny-{}", rule.rule_id), "Deny", false));
     el().key(format!("desktop-perm-rule-{}", rule.rule_id))
         .padding(look.space.md)
         .radius(palette.action_radius)
@@ -186,55 +244,8 @@ fn build_permission_rule_card(rule: &PermissionRulePrompt, ctx: UiCtx<'_>) -> El
         .child(
             col()
                 .gap(look.space.xs)
-                .child(ui_text(
-                    format!("{} · {}", rule.kind_label, rule.rule_id),
-                    look.base_font_size,
-                    600.0,
-                    palette.text_strong,
-                ))
-                .child(ui_text(
-                    format!("Target: {cmd_line}"),
-                    small,
-                    400.0,
-                    palette.text_base,
-                ))
-                .child(ui_text(
-                    format!(
-                        "Trigger: {} · Frequency: {} · Origin: {}",
-                        rule.trigger, rule.frequency, rule.plugin_origin
-                    ),
-                    small,
-                    400.0,
-                    palette.text_muted,
-                ))
-                .child(ui_text(
-                    format!("Returns: {}", rule.returned_data),
-                    small,
-                    400.0,
-                    palette.text_muted,
-                ))
-                .children(
-                    rule.reason
-                        .as_deref()
-                        .filter(|r| !r.trim().is_empty())
-                        .map(|reason| {
-                            ui_text(format!("Reason: {reason}"), small, 400.0, palette.text_base)
-                        }),
-                )
-                .child(
-                    row()
-                        .gap(look.space.sm)
-                        .child(ctx.button(
-                            format!("desktop-perm-allow-{}", rule.rule_id),
-                            "Allow",
-                            true,
-                        ))
-                        .child(ctx.button(
-                            format!("desktop-perm-deny-{}", rule.rule_id),
-                            "Deny",
-                            false,
-                        )),
-                ),
+                .child(permission_rule_details(rule, ctx))
+                .child(actions),
         )
 }
 
@@ -256,7 +267,7 @@ pub(super) fn build_conflict_banner(conflicting_ids: &[String], ctx: UiCtx<'_>) 
         .child(
             row()
                 .gap(look.space.sm)
-                .child(ui_text(summary, small, 500.0, palette.text_strong))
+                .child(ui_text(summary, small, 500.0, palette.text_strong).wrap())
                 .child(spacer())
                 .child(ctx.button("desktop-conflict-reload".to_owned(), "Reload", false))
                 .child(ctx.button("desktop-conflict-keep".to_owned(), "Keep draft", true)),

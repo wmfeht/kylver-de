@@ -253,18 +253,6 @@ pub struct WaylandShellState {
 }
 
 impl WaylandShellState {
-    #[must_use]
-    pub const fn desktop_capabilities(
-        &self,
-    ) -> Option<kylver_protocol::desktop_widgets::DesktopCapabilities> {
-        self.desktop_capabilities
-    }
-
-    #[must_use]
-    pub const fn supports_desktop_plane(&self) -> bool {
-        self.manager_version >= 22 && self.desktop_capabilities.is_some()
-    }
-
     pub fn create_panel(
         &mut self,
         panel_id: impl Into<String>,

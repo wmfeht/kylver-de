@@ -107,14 +107,15 @@ pub fn lower_desktop_scene(
         tile_cache,
         rune_cursor: 0,
     };
-    let root_rect = WireRect::new(
+    let root_rect = WireRect::new(0.0, 0.0, input.bounds[2].max(0.0), input.bounds[3].max(0.0));
+    let placement_rect = WireRect::new(
         input.bounds[0],
         input.bounds[1],
         input.bounds[2].max(0.0),
         input.bounds[3].max(0.0),
     );
     ctx.visit_node(&input.scene.root, root_rect, 1.0)?;
-    ctx.finish(root_rect)
+    ctx.finish(placement_rect)
 }
 
 struct HitSpec<'a> {

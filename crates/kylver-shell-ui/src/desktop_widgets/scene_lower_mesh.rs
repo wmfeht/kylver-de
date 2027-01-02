@@ -87,6 +87,7 @@ impl CpuMeshTileCache {
     }
 
     fn insert_bounded(&mut self, key: String, tile: CachedMeshTile) {
+        self.tiles.remove(&key);
         self.insertion_order.retain(|existing| existing != &key);
         while self.tiles.len() >= MAX_CACHED_MESH_TILES && !self.insertion_order.is_empty() {
             let oldest = self.insertion_order.remove(0);

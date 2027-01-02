@@ -313,6 +313,54 @@ fn mesh_tile_cache_invalidates_on_opacity_and_caps_entries() {
             .expect("insert bounded");
     }
     assert_eq!(cache.len(), MAX_CACHED_MESH_TILES);
+    let last_key = format!("tile-{}", MAX_CACHED_MESH_TILES + 5);
+    cache
+        .get_or_rasterize(TileRasterRequest {
+            key: &last_key,
+            revision: 2,
+            grid: &mesh,
+            size: (4, 4),
+            opacity: 1.0,
+        })
+        .expect("update existing key at cap");
+    assert_eq!(cache.len(), MAX_CACHED_MESH_TILES);
+}
+
+#[test]
+fn scene_lowering_uses_scene_local_clip_space_for_nonzero_origin() {
+    let look = KylverLook::from_tokens(&SemanticTokens::default());
+    let scene = sample_scene();
+    let lowered = lower_desktop_scene(
+        &LowerSceneInput {
+            scene: &scene,
+            look: &look,
+            widget_slot: 0,
+            placement_id: "offset-clock",
+            scene_seq: 1,
+            generation: 1,
+            bounds: [400.0, 200.0, 320.0, 320.0],
+            z_order: 10,
+            opacity: 1.0,
+            interactive: true,
+            private: false,
+            focused_key: None,
+            hovered_key: None,
+            pressed_key: None,
+            path: LoweringPath::Accelerated,
+        },
+        None,
+    )
+    .expect("lower nonzero origin");
+    assert_eq!(
+        (
+            lowered.hits.len(),
+            lowered.hits[0].rect,
+            lowered.accessible_actions.len(),
+            lowered.revision.widgets[0].bounds.x,
+            lowered.revision.widgets[0].bounds.y,
+        ),
+        (1, [10.0, 10.0, 48.0, 32.0], 1, 400.0, 200.0)
+    );
 }
 
 fn lower_test_scene(

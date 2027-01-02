@@ -186,6 +186,50 @@ fn submit_draft_command(state: &mut CoordinatorState, args: &[String]) -> Result
     persist_draft_checked(state, cfg, keep_draft)
 }
 
+fn check_external_before_save(
+    state: &mut CoordinatorState,
+    path: &std::path::Path,
+    cfg: &DesktopWidgetsConfig,
+) -> Result<(), String> {
+    match check_external_change(
+        path,
+        &state.editor.last_base_digest,
+        &state.editor.live_config,
+        cfg,
+    ) {
+        Ok(ExternalChangeStatus::Unchanged) => Ok(()),
+        Ok(ExternalChangeStatus::Modified {
+            disk_digest,
+            conflicting_ids,
+        }) => {
+            if let Ok(disk) = load_config(path) {
+                state.editor.conflict_prompt = Some(ExternalConflictPrompt {
+                    disk_digest,
+                    conflicting_ids: conflicting_ids.clone(),
+                    external_config: disk.config,
+                });
+            }
+            Err(format!(
+                "external config conflict on widgets: {}",
+                conflicting_ids.join(", ")
+            ))
+        }
+        Ok(ExternalChangeStatus::Removed) => {
+            state.editor.conflict_prompt = Some(ExternalConflictPrompt {
+                disk_digest: String::new(),
+                conflicting_ids: Vec::new(),
+                external_config: DesktopWidgetsConfig::default(),
+            });
+            Err("external config file was removed on disk".to_owned())
+        }
+        Err(err) => {
+            let msg = format!("failed to inspect config on disk: {err}");
+            record_save_failure(state, &msg);
+            Err(msg)
+        }
+    }
+}
+
 fn persist_draft_checked(
     state: &mut CoordinatorState,
     cfg: DesktopWidgetsConfig,
@@ -195,28 +239,8 @@ fn persist_draft_checked(
         record_save_failure(state, "no config path configured");
         return Err("no config path configured".to_owned());
     };
-    if !keep_draft
-        && let Ok(ExternalChangeStatus::Modified {
-            disk_digest,
-            conflicting_ids,
-        }) = check_external_change(
-            &path,
-            &state.editor.last_base_digest,
-            &state.editor.live_config,
-            &cfg,
-        )
-    {
-        if let Ok(disk) = load_config(&path) {
-            state.editor.conflict_prompt = Some(ExternalConflictPrompt {
-                disk_digest,
-                conflicting_ids: conflicting_ids.clone(),
-                external_config: disk.config,
-            });
-        }
-        return Err(format!(
-            "external config conflict on widgets: {}",
-            conflicting_ids.join(", ")
-        ));
+    if !keep_draft {
+        check_external_before_save(state, &path, &cfg)?;
     }
     match save_config_atomic(&path, &cfg) {
         Ok(digest) => finish_draft_save(state, digest),

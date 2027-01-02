@@ -143,6 +143,7 @@ fn finish_save_succeeded(
         .iter()
         .map(|w| w.id.as_str())
         .collect();
+    let mut revoke_ids = std::mem::take(&mut state.replaced_ids);
     for old in &state.live_config.widgets {
         let removed = !kept.contains(old.id.as_str());
         let replaced_plugin = state
@@ -152,10 +153,11 @@ fn finish_save_succeeded(
             .find(|w| w.id == old.id)
             .is_some_and(|w| w.plugin != old.plugin);
         if removed || replaced_plugin {
-            effects.push(PlacementEditorEffect::RemoveGrantsForPlacement {
-                placement_id: old.id.clone(),
-            });
+            revoke_ids.insert(old.id.clone());
         }
+    }
+    for placement_id in revoke_ids {
+        effects.push(PlacementEditorEffect::RemoveGrantsForPlacement { placement_id });
     }
     state.live_config = state.draft_config.clone();
     state.last_base_digest = saved_digest;
@@ -163,6 +165,7 @@ fn finish_save_succeeded(
     state.active_gesture = None;
     state.snap_guides.clear();
     state.conflict_prompt = None;
+    state.replaced_ids.clear();
     state.last_error = None;
     state.validate_selection();
     effects.push(PlacementEditorEffect::RecomputeLayout);
@@ -177,6 +180,7 @@ fn enter_editor(state: &mut PlacementEditorState) {
     state.draft_config = state.live_config.clone();
     state.undo_stack.clear();
     state.redo_stack.clear();
+    state.replaced_ids.clear();
     state.active_gesture = None;
     state.snap_guides.clear();
     state.last_error = None;
@@ -216,6 +220,7 @@ fn replace_widget(
         .iter_mut()
         .find(|w| w.id == widget.id)
     {
+        state.replaced_ids.insert(widget.id.clone());
         *existing = widget.clone();
     } else {
         state.draft_config.widgets.push(widget.clone());
@@ -423,13 +428,20 @@ fn update_field(
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 
+fn can_begin_drag(state: &PlacementEditorState, id: &str, pointer: [f32; 2]) -> bool {
+    if !state.editing || !is_finite_pair(pointer) {
+        return false;
+    }
+    state.draft_config.widgets.iter().any(|w| w.id == id)
+}
+
 fn begin_drag(
     state: &mut PlacementEditorState,
     id: &str,
     kind: DragGestureKind,
     pointer: [f32; 2],
 ) {
-    if !state.editing || !state.draft_config.widgets.iter().any(|w| w.id == id) {
+    if !can_begin_drag(state, id, pointer) {
         return;
     }
     state.selected_id = Some(id.to_owned());
@@ -449,6 +461,9 @@ fn update_drag(
     alt_held: bool,
     effects: &mut Vec<PlacementEditorEffect>,
 ) {
+    if !is_finite_pair(pointer) {
+        return;
+    }
     let Some(gesture) = state.active_gesture.clone() else {
         return;
     };
@@ -726,6 +741,7 @@ fn cancel_draft(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEdi
     state.undo_stack.clear();
     state.redo_stack.clear();
     state.conflict_prompt = None;
+    state.replaced_ids.clear();
     state.last_error = None;
     state.validate_selection();
     effects.push(PlacementEditorEffect::RestoreLiveArrangement);
@@ -764,6 +780,7 @@ fn reload_from_conflict(
     state.last_base_digest = prompt.disk_digest;
     state.undo_stack.clear();
     state.redo_stack.clear();
+    state.replaced_ids.clear();
     state.active_gesture = None;
     state.snap_guides.clear();
     state.last_error = None;

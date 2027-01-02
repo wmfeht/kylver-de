@@ -122,8 +122,9 @@ fn append_toggle_controls(panel: El, selected: &PlacementInspectorModel, ctx: Ui
     let p = &selected.placement;
     panel
         .child(
-            row()
+            col()
                 .gap(ctx.look.space.xs)
+                .w_full()
                 .child(ctx.button("desktop-inspector-anchor".to_owned(), "Cycle anchor", false))
                 .child(ctx.button("desktop-inspector-workspace".to_owned(), "Workspace", false))
                 .child(ctx.button(

@@ -368,3 +368,100 @@ fn coordinator_swap_stops_on_package_digest_change_and_reports_mount_failure() {
         SwapOutcome::StoppedTrustChangedMountFailed { .. }
     ));
 }
+
+#[test]
+fn replace_widget_same_plugin_revokes_grants_on_save_and_guards_non_finite_drag() {
+    let mut cfg = DesktopWidgetsConfig {
+        enabled: true,
+        ..DesktopWidgetsConfig::default()
+    };
+    cfg.widgets.push(test_widget("a", "DP-1"));
+    let state = PlacementEditorState::new(cfg, "d1".to_owned());
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::EnterEditor);
+
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::BeginDrag {
+            id: "a".to_owned(),
+            kind: DragGestureKind::Move {
+                start_offset: [40.0, 40.0],
+            },
+            pointer: [f32::NAN, 10.0],
+        },
+    );
+    assert!(state.active_gesture.is_none());
+    assert!(state.undo_stack.is_empty());
+
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::BeginDrag {
+            id: "a".to_owned(),
+            kind: DragGestureKind::Move {
+                start_offset: [40.0, 40.0],
+            },
+            pointer: [50.0, 50.0],
+        },
+    );
+    let (state, _) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::UpdateDrag {
+            pointer: [f32::INFINITY, 60.0],
+            alt_held: false,
+        },
+    );
+    assert_eq!(state.draft_config.widgets[0].offset, [40.0, 40.0]);
+    let (state, _) = reduce_placement_editor(state, PlacementEditorAction::Escape);
+
+    let mut same_plugin = test_widget("a", "DP-1");
+    same_plugin.opacity = 0.4;
+    let (state, _) =
+        reduce_placement_editor(state, PlacementEditorAction::ReplaceWidget(same_plugin));
+    let (_, effects) = reduce_placement_editor(
+        state,
+        PlacementEditorAction::SaveSucceeded {
+            saved_digest: "d2".to_owned(),
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        PlacementEditorEffect::RemoveGrantsForPlacement { placement_id } if placement_id == "a"
+    )));
+}
+
+#[test]
+fn submit_draft_rejects_removed_external_config_unless_keep_draft() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join(DESKTOP_WIDGETS_CONFIG_FILE);
+    let (mut coord, _) = coord_with_widget(Some(cfg_path.clone()));
+    std::fs::remove_file(&cfg_path).expect("remove config");
+
+    let mut draft = DesktopWidgetsConfig {
+        enabled: true,
+        ..DesktopWidgetsConfig::default()
+    };
+    draft.widgets.push(test_widget("w1", "DP-1"));
+    let draft_json = serde_json::to_string(&draft).expect("draft json");
+    assert!(
+        coord
+            .handle_control_command(ControlCommand {
+                target: "desktop-widgets",
+                action: "submit-draft",
+                args: std::slice::from_ref(&draft_json),
+                now_ms: 500,
+                peer_authenticated: true,
+            })
+            .is_err()
+    );
+    let keep_args = vec![draft_json, "keep_draft".to_owned()];
+    assert!(
+        coord
+            .handle_control_command(ControlCommand {
+                target: "desktop-widgets",
+                action: "submit-draft",
+                args: &keep_args,
+                now_ms: 501,
+                peer_authenticated: true,
+            })
+            .is_ok()
+    );
+}
