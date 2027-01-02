@@ -214,7 +214,7 @@ fn reconciler_entry_matches_output(
         return false;
     }
     let allowed_in_overview = overview_here && entry.in_overview;
-    if win.stashed && !allowed_in_overview {
+    if win.is_hidden() && !allowed_in_overview {
         return false;
     }
     allowed_in_overview || matches_output_workspace(state, query, win, entry.outgoing)

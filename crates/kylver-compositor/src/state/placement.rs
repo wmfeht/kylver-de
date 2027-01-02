@@ -499,7 +499,7 @@ impl KylverState {
             || self.core.grabbed_window() == Some(id)
             || win.fullscreen
             || (win.maximized && !allow_pending_client_max)
-            || win.stashed
+            || win.is_hidden()
             || self.modal_windows.contains(&id)
         {
             return false;

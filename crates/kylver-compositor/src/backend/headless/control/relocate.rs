@@ -76,7 +76,7 @@ impl LoopData {
         let slot = target.app_id.strip_prefix("org.kylver.Fixture")?;
         let client = self.window_client(window)?;
         if !matches!(slot, "1" | "2" | "3" | "4")
-            || target.stashed
+            || target.is_hidden()
             || target.modal_parent.is_some()
             || client.get_data::<ClientState>()?.security_context.is_some()
         {

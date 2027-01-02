@@ -104,7 +104,7 @@ fn resolve_window_frame_target(
     let Some(win) = state.core.window(win_id) else {
         return RecordingFrameTarget::FinalizeWindowRemoved(win_id);
     };
-    if win.stashed {
+    if win.is_hidden() {
         return RecordingFrameTarget::SkipFrame;
     }
     let Some(geom) = crate::image_capture::resolve_window_geometry(state, win_id) else {

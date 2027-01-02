@@ -249,7 +249,7 @@ fn is_candidate_eligible_for_direction(
     other: &WindowState,
     floating_ws: bool,
 ) -> bool {
-    if other.id == cur.id || other.stashed {
+    if other.id == cur.id || other.is_hidden() {
         return false;
     }
     if other.workspace != cur.workspace || other.desired_pose.hidden {

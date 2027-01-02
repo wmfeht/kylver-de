@@ -9,7 +9,7 @@ return {
 			padding_x = 8,
 			title_align = "left",
 			button_side = "right",
-			buttons = { "pin", "maximize", "close" },
+			buttons = { "pin", "minimize", "maximize", "close" },
 			button_style = "icons",
 			button_size = 32,
 			button_gap = 4,

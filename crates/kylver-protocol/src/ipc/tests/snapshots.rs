@@ -480,3 +480,11 @@ fn layers_and_shell_status_requests_round_trip() {
     );
     assert_round_trip(&ControlRequest::ShellStatus);
 }
+
+#[test]
+fn window_minimized_defaults_to_false_for_older_snapshots() {
+    let mut legacy = serde_json::to_value(stashed_terminal()).expect("serialize");
+    legacy.as_object_mut().expect("window").remove("minimized");
+    let window: WindowSummary = serde_json::from_value(legacy).expect("legacy window");
+    assert!(window.stashed && !window.minimized);
+}

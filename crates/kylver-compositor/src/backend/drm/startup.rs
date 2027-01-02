@@ -666,6 +666,10 @@ fn activate_supervisors_and_sd_notify(
         "kylver DRM compositor listening on {}",
         display_ctx.socket_name
     ));
+    display_ctx
+        .state
+        .shell
+        .set_runtime_environment(&prepared.session_env_pairs);
     prepared.shell_supervisor.start_initial(
         &display_ctx.display.handle(),
         &display_ctx.socket_name,

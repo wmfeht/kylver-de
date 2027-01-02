@@ -20,6 +20,7 @@ mod input_actions;
 mod layout_engine;
 mod maximize;
 mod maximize_focus;
+mod minimize;
 mod multi_output;
 mod output_floating;
 mod output_grabs;

@@ -149,6 +149,14 @@ impl XwmHandler for KylverState {
         }
     }
 
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.set_x11_minimized(&window, true);
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.set_x11_minimized(&window, false);
+    }
+
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         self.set_x11_maximized(&window, true);
     }

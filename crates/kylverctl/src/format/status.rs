@@ -449,6 +449,9 @@ fn render_windows_table(windows: &[WindowSummary]) -> String {
             if w.fullscreen {
                 flags.push("fullscreen");
             }
+            if w.minimized {
+                flags.push("[minimized]");
+            }
             if w.stashed {
                 flags.push(format_stash_indicator(&w.suspend_state));
             }

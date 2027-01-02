@@ -54,6 +54,7 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
         def.titlebar.buttons,
         vec![
             TitlebarButton::Pin,
+            TitlebarButton::Minimize,
             TitlebarButton::Maximize,
             TitlebarButton::Close
         ]
@@ -72,7 +73,11 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
     assert_eq!(compact.titlebar.button_style, ButtonStyle::Pills);
     assert_eq!(
         compact.titlebar.buttons,
-        vec![TitlebarButton::Maximize, TitlebarButton::Close]
+        vec![
+            TitlebarButton::Minimize,
+            TitlebarButton::Maximize,
+            TitlebarButton::Close
+        ]
     );
     let tabs = compact.tab_strip;
     assert_eq!(tabs.style, TabStyle::Compact);

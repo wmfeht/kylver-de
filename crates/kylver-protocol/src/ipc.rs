@@ -1115,6 +1115,14 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
     },
+    MinimizeWindow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    RestoreWindow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     StashWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
@@ -1314,6 +1322,8 @@ pub struct WindowSummary {
     pub settling: bool,
     #[serde(default)]
     pub stashed: bool,
+    #[serde(default)]
+    pub minimized: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub suspend_state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1338,6 +1348,13 @@ pub struct WindowSummary {
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+impl WindowSummary {
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.stashed || self.minimized
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1389,6 +1406,8 @@ pub struct OutputSummary {
     pub active_workspace: u32,
     #[serde(default)]
     pub active_layout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_runtime: Option<String>,
     #[serde(default)]
     pub workspaces: Vec<WorkspaceSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1463,6 +1482,7 @@ impl Default for OutputSummary {
             enabled: true,
             active_workspace: 0,
             active_layout: String::new(),
+            layout_runtime: None,
             workspaces: Vec::new(),
             wallpaper: None,
             wallpaper_fit: None,

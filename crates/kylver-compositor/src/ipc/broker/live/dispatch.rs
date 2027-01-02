@@ -374,8 +374,12 @@ pub(super) fn queue_capture_window(
     }
     let window = WindowId(window_id);
     let (_kind, surface) = window_kind_and_surface(state, window)?;
-    if state.core.window(window).is_none_or(|win| win.stashed) {
-        return Err(ActionError::new(ErrorCode::Blocked, "window is stashed"));
+    if state
+        .core
+        .window(window)
+        .is_none_or(kylver_core::WindowState::is_hidden)
+    {
+        return Err(ActionError::new(ErrorCode::Blocked, "window is hidden"));
     }
     let geom = resolve_window_geometry(state, window)
         .ok_or_else(|| ActionError::new(ErrorCode::Blocked, "window has no capturable geometry"))?;

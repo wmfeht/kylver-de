@@ -485,6 +485,16 @@ pub enum WindowSubcommand {
         id: Option<u64>,
     },
 
+    Minimize {
+        #[arg(value_name = "ID")]
+        id: Option<u64>,
+    },
+
+    Restore {
+        #[arg(value_name = "ID")]
+        id: Option<u64>,
+    },
+
     Stash {
         #[arg(value_name = "ID")]
         id: Option<u64>,
@@ -504,6 +514,8 @@ impl WindowSubcommand {
             Self::Focus { id } => ControlRequest::WindowFocus { id: *id },
             Self::Close { id } => ControlRequest::WindowClose { id: *id },
             Self::Float { id } => ControlRequest::WindowToggleFloat { id: *id },
+            Self::Minimize { id } => ControlRequest::MinimizeWindow { id: *id },
+            Self::Restore { id } => ControlRequest::RestoreWindow { id: *id },
             Self::Stash { id } => ControlRequest::StashWindow { id: *id },
             Self::Unstash { id } => ControlRequest::UnstashWindow { id: *id },
         }

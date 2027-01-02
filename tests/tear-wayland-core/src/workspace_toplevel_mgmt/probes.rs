@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod minimize;
+
 use kylver_compositor::security_context::SecurityContextHost;
 use kylver_compositor::state::KylverState;
 use kylver_core::{Action, OutputId, Size};
@@ -1238,7 +1240,7 @@ fn probe_ft_fullscreen_and_rect_errors() -> Result<(), Failure> {
         "ft-fs-stash-ignored",
         "stashed window must ignore set_fullscreen",
     )?;
-    h.unset_minimized();
+    h.activate(&obs.data.seats[0]);
     no_err("ft-fs-unstash", env.pump_app_obs(&mut app, &mut obs))?;
 
     // Valid second output moves & fullscreens in one step, then None/unset.
@@ -1440,7 +1442,7 @@ fn probe_ft_lockscreen_and_stop() -> Result<(), Failure> {
     )?;
     let lw = env.state.core.window(win_id).unwrap();
     check(
-        !lw.maximized && !lw.stashed && !lw.fullscreen,
+        !lw.maximized && !lw.stashed && !lw.minimized && !lw.fullscreen,
         "lock-no-mut",
         "locked window must not mutate",
     )?;
@@ -1883,7 +1885,7 @@ fn probe_zero_output_limbo_blocks_restore_stashed_fallback() -> Result<(), Failu
 
     let restored = env.add_output("DP-RESTORED", 0, None);
     no_err("zs-restore-out", env.pump_app_obs(&mut app, &mut obs))?;
-    h.unset_minimized();
+    h.activate(&seat);
     no_err("zs-unstash", env.pump_app_obs(&mut app, &mut obs))?;
     check(
         env.state
@@ -1909,6 +1911,7 @@ pub fn run_probe(_app: &mut WorkspaceToplevelMgmtApp, kind: ProbeKind) -> Result
             probe_ext_ws_commit_cap_and_isolation()
         }
         ProbeKind::ExtWorkspaceUrgencyAndStop => probe_ext_ws_urgency_and_stop(),
+        ProbeKind::MinimizeAndRestore => minimize::probe_minimize(),
         ProbeKind::ForeignToplevelVersionGating => probe_ft_version_gating(),
         ProbeKind::ForeignToplevelParentLifecycle => probe_ft_parent_lifecycle(),
         ProbeKind::ForeignToplevelActivateEdgeCases => probe_ft_activate_edge_cases(),

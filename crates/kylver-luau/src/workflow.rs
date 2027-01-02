@@ -72,6 +72,15 @@ pub struct LuauWorkflowPlugin {
     binding_meta: BTreeMap<KeyChord, BindingMeta>,
 }
 
+impl WorkflowContext {
+    fn minimize_focused(&self) -> Option<Action> {
+        self.focused_id.map(|id| Action::SetMinimized {
+            id,
+            minimized: true,
+        })
+    }
+}
+
 impl LuauWorkflowPlugin {
     pub fn load_dir(plugin_dir: &Path) -> Result<Self, LuauError> {
         Self::load_dir_with_budget_and_overrides(
@@ -196,7 +205,7 @@ impl LuauWorkflowPlugin {
             let handler: Function = self.lua.registry_value(reg_key)?;
             let lua_ctx = build_workflow_ctx(&self.lua, ctx, &self.effective_defaults)?;
             let ret: Value = handler.call(lua_ctx)?;
-            parse_returned_actions(&self.manifest.id, ret)
+            parse_returned_actions(&self.manifest.id, ret, ctx)
         })?
         else {
             return Ok(None);

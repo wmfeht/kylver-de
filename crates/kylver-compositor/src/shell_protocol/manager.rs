@@ -20,19 +20,27 @@ use super::{
 };
 use crate::state::KylverState;
 
+pub(super) fn is_runtime(client: &Client) -> bool {
+    client
+        .get_data::<crate::state::ClientState>()
+        .is_some_and(|data| data.is_layout_runtime)
+}
+
 pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShellManagerV1) {
     let client_id = client.id();
     info!(
         ?client_id,
         "trusted kylver-shell bound kylver_shell_manager_v1"
     );
-    state.shell.register_manager(client_id, manager.clone());
-
-    let snapshot = state.shell_compositor_snapshot();
-    if let Ok(json) = serde_json::to_string(&snapshot) {
-        state.shell.broadcast_state_snapshot(json);
+    if is_runtime(client) {
+        if !state.shell.runtime.bind(&client_id, &manager) {
+            return;
+        }
+    } else {
+        state.shell.register_manager(client_id, manager.clone());
     }
-    state.push_shell_keybinds_snapshot();
+    state.shell.invalidate_snapshot();
+    state.push_shell_state_snapshot();
     let theme_toml = state.theme_toml_payload();
     if !theme_toml.is_empty() {
         send_theme_changed(&manager, &theme_toml);
@@ -81,6 +89,14 @@ pub(super) fn request(
                 },
             );
         }
+        command if is_runtime(client) => {
+            if state.core.is_locked() || !state.shell.runtime.owns(&client.id()) {
+                return;
+            }
+            if matches!(command, FocusWindow { .. } | CloseWindow { .. }) {
+                handle_window_command(state, command);
+            }
+        }
         command => handle_command(state, client, command),
     }
 }
@@ -123,6 +139,7 @@ pub(super) fn disconnect(
     state.shell.remove_manager(resource);
     state.on_shell_launch_client_disconnected(client_id);
     if !state.shell.is_connected() {
+        state.shell.runtime.stop();
         state.on_shell_activity_disconnected();
     }
 }

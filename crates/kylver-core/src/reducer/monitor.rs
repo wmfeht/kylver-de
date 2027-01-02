@@ -93,7 +93,7 @@ fn is_focus_valid_on_key(state: &CompositorState, id: WindowId, key: WorkspaceKe
         && state
             .windows
             .get(&id)
-            .is_some_and(|w| !w.stashed && w.workspace_key() == key)
+            .is_some_and(|w| !w.is_hidden() && w.workspace_key() == key)
 }
 
 fn reconcile_focus_after_topology_change(ctx: &mut ReduceCtx<'_, '_>) {
@@ -686,7 +686,7 @@ pub(crate) fn handle_move_window_to_output(
         .state
         .windows
         .get(&window)
-        .filter(|w| !w.stashed)
+        .filter(|w| !w.is_hidden())
         .map(|w| w.workspace_key())
     else {
         return;

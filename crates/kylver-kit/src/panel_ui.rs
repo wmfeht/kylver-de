@@ -392,7 +392,8 @@ pub fn panel_card_frame_with_effects(
     card
 }
 
-fn apply_panel_card_border(
+#[must_use]
+pub fn apply_panel_card_border(
     card: El,
     (default_width, default_color): (f32, Color),
     effects: Option<&SurfaceEffects>,

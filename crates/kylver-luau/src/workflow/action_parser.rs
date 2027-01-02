@@ -14,18 +14,23 @@ use crate::layout::lua_to_layout_value;
 pub(super) fn parse_returned_actions(
     plugin_id: &str,
     value: Value,
+    ctx: &super::WorkflowContext,
 ) -> mlua::Result<Option<Vec<Action>>> {
     match value {
         Value::Nil => Ok(None),
         Value::Table(tbl) => {
             // Allow returning either a single action table `{ type = "..." }` or a list of them.
             if tbl.get::<Option<String>>("type")?.is_some() {
-                return Ok(Some(vec![parse_single_action(plugin_id, &tbl)?]));
+                return Ok(Some(
+                    parse_single_action(plugin_id, &tbl, ctx)?
+                        .into_iter()
+                        .collect(),
+                ));
             }
             let mut out = Vec::new();
             for item in tbl.sequence_values::<Table>() {
                 let action_tbl = item?;
-                out.push(parse_single_action(plugin_id, &action_tbl)?);
+                out.extend(parse_single_action(plugin_id, &action_tbl, ctx)?);
             }
             Ok(Some(out))
         }
@@ -36,9 +41,20 @@ pub(super) fn parse_returned_actions(
     }
 }
 
-fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
+fn parse_single_action(
+    plugin_id: &str,
+    tbl: &Table,
+    ctx: &super::WorkflowContext,
+) -> mlua::Result<Option<Action>> {
     let kind: String = tbl.get("type")?;
-    match kind.as_str() {
+    if kind == "minimize_focused" {
+        return Ok(ctx.minimize_focused());
+    }
+    parse_action(plugin_id, tbl, &kind).map(Some)
+}
+
+fn parse_action(plugin_id: &str, tbl: &Table, kind: &str) -> mlua::Result<Action> {
+    match kind {
         "open_settings" => Ok(Action::OpenSettings {
             page: tbl.get("page")?,
         }),
@@ -69,7 +85,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             tbl.get("index")?,
         )?)),
         "audio_volume_step" => Ok(Action::Audio(AudioAction::VolumeStep {
-            delta_pct: parse_step(&kind, tbl.get("delta_pct")?)?,
+            delta_pct: parse_step(kind, tbl.get("delta_pct")?)?,
         })),
         "brightness_step" | "kbd_brightness_step" => {
             Ok(Action::Brightness(BrightnessAction::Step {
@@ -78,7 +94,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
                 } else {
                     BrightnessTarget::Keyboard
                 },
-                delta_pct: parse_step(&kind, tbl.get("delta_pct")?)?,
+                delta_pct: parse_step(kind, tbl.get("delta_pct")?)?,
             }))
         }
         other => parse_simple_action(plugin_id, other),
@@ -100,6 +116,7 @@ fn parse_simple_action(plugin_id: &str, kind: &str) -> mlua::Result<Action> {
         "lock_session" => Ok(Action::LockSession),
         "quit" => Ok(Action::Quit),
         "toggle_overview" => Ok(Action::ToggleOverview),
+        "restore_last_minimized" => Ok(Action::RestoreLastMinimized),
         "stash_focused" => Ok(Action::StashFocused),
         "toggle_fullscreen" => Ok(Action::ToggleFullscreen),
         "switch_focus_floating_tiling" => Ok(Action::SwitchFocusBetweenFloatingAndTiling),

@@ -5,6 +5,7 @@ pub mod capture_hud;
 pub mod capture_overlay;
 pub mod clipboard_modal;
 pub mod decoration_bridge;
+pub mod dock;
 pub mod emoji_picker;
 pub mod hdr_popover;
 pub mod lock_screen;

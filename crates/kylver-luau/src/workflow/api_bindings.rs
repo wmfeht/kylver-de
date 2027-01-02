@@ -256,7 +256,12 @@ impl ActionBindings<'_> {
         self.field::<u32>("switch_workspace", "workspace")?;
         self.field::<u32>("move_to_workspace", "workspace")?;
         self.with_args("spawn", "program")?;
-        self.simple(&["toggle_overview", "stash_focused"])?;
+        self.simple(&[
+            "toggle_overview",
+            "stash_focused",
+            "minimize_focused",
+            "restore_last_minimized",
+        ])?;
         self.field::<String>("focus_direction", "dir")?;
         self.field::<String>("move_direction", "dir")?;
         self.simple(&["cycle_workspace_layout"])?;

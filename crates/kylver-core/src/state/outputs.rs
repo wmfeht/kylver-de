@@ -141,7 +141,7 @@ impl CompositorState {
     pub fn is_window_visible(&self, id: WindowId) -> bool {
         self.windows
             .get(&id)
-            .is_some_and(|w| !w.stashed && self.is_workspace_key_visible(w.workspace_key()))
+            .is_some_and(|w| !w.is_hidden() && self.is_workspace_key_visible(w.workspace_key()))
     }
 
     #[must_use]
@@ -286,7 +286,7 @@ impl CompositorState {
     fn has_fullscreen_on_key(&self, key: WorkspaceKey) -> bool {
         self.windows
             .values()
-            .any(|w| !w.stashed && w.workspace_key() == key && w.fullscreen)
+            .any(|w| !w.is_hidden() && w.workspace_key() == key && w.fullscreen)
     }
 
     pub(crate) fn fallback_independent_output(&self, excluding: OutputId) -> Option<OutputId> {

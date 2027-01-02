@@ -180,7 +180,7 @@ fn snapshot_windows(state: &KylverState) -> BTreeMap<WindowId, WindowSnapshot> {
                 app_id,
                 output,
                 maximized: win.maximized,
-                minimized: win.stashed,
+                minimized: win.minimized,
                 activated: focused == Some(id),
                 fullscreen: win.fullscreen,
                 parent,
@@ -735,44 +735,59 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleData> for Kyl
         if state.core.is_locked() {
             return;
         }
-        match request {
-            zwlr_foreign_toplevel_handle_v1::Request::Activate { seat } => {
-                if Seat::<Self>::from_resource(&seat).is_some_and(|s| s == state.seat) {
-                    handle_activate(state, data.window_id);
-                }
+        handle_window_request(state, data.window_id, request);
+    }
+}
+
+fn handle_window_request(
+    state: &mut KylverState,
+    id: WindowId,
+    request: zwlr_foreign_toplevel_handle_v1::Request,
+) {
+    use zwlr_foreign_toplevel_handle_v1::Request;
+    match request {
+        Request::Activate { seat } => {
+            if Seat::<KylverState>::from_resource(&seat).is_some_and(|s| s == state.seat) {
+                handle_activate(state, id);
             }
-            zwlr_foreign_toplevel_handle_v1::Request::Close => {
-                let _ = state.close_window(data.window_id);
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::SetMaximized => {
-                state.dispatch(Action::SetMaximized {
-                    id: data.window_id,
-                    maximized: true,
-                });
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::UnsetMaximized => {
-                state.dispatch(Action::SetMaximized {
-                    id: data.window_id,
-                    maximized: false,
-                });
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::SetMinimized => {
-                state.dispatch(Action::StashWindow(data.window_id));
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::UnsetMinimized => {
-                restore_stashed_window(state, data.window_id);
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { output } => {
-                handle_set_fullscreen(state, data.window_id, output);
-            }
-            zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen => {
-                state.dispatch(Action::SetFullscreen {
-                    id: data.window_id,
-                    fullscreen: false,
-                });
-            }
-            _ => {}
         }
+        Request::Close => {
+            let _ = state.close_window(id);
+        }
+        Request::SetMaximized => {
+            state.dispatch(Action::SetMaximized {
+                id,
+                maximized: true,
+            });
+        }
+        Request::UnsetMaximized => {
+            state.dispatch(Action::SetMaximized {
+                id,
+                maximized: false,
+            });
+        }
+        Request::SetMinimized => {
+            state.dispatch(Action::SetMinimized {
+                id,
+                minimized: true,
+            });
+        }
+        Request::UnsetMinimized => {
+            state.dispatch(Action::SetMinimized {
+                id,
+                minimized: false,
+            });
+        }
+        Request::SetFullscreen { output } => {
+            handle_set_fullscreen(state, id, output);
+        }
+        Request::UnsetFullscreen => {
+            state.dispatch(Action::SetFullscreen {
+                id,
+                fullscreen: false,
+            });
+        }
+        _ => {}
     }
 }
 

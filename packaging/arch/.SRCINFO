@@ -56,6 +56,7 @@ pkgbase = kylver-de
 	provides = kylver-portal
 	provides = kylver-recorder
 	provides = kylver-shell
+	provides = kylver-dock
 	provides = kylver-settings
 	provides = kylverctl
 	provides = xdg-desktop-portal-impl

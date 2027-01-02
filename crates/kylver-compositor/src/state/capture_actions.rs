@@ -99,8 +99,13 @@ impl KylverState {
         let Some(win) = self.core.window(win_id) else {
             return Err(format!("window {} not found for capture", win_id.0));
         };
-        if win.stashed {
-            return Err(format!("window {} is stashed", win_id.0));
+        if win.is_hidden() {
+            let reason = if win.minimized {
+                "minimized"
+            } else {
+                "stashed"
+            };
+            return Err(format!("window {} is {reason}", win_id.0));
         }
         let geom = crate::image_capture::resolve_window_geometry(self, win_id)
             .ok_or_else(|| format!("window {} not found for capture", win_id.0))?;

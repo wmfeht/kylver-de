@@ -115,7 +115,7 @@ fn has_visible_window_on_active_ws(state: &KylverState) -> bool {
         .window_order()
         .iter()
         .filter_map(|&id| state.core.window(id))
-        .any(|w| w.workspace == active_ws && !w.stashed)
+        .any(|w| w.workspace == active_ws && !w.stashed && !w.minimized)
 }
 
 fn check_focus_consistency(app: &XdgApp) -> Result<(), Failure> {

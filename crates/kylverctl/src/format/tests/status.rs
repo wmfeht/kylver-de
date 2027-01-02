@@ -379,6 +379,11 @@ fn formats_stashed_windows_overview_ghost_status_and_stash_confirmations() {
 fn check_stashed_windows() {
     let windows = vec![
         WindowSummary {
+            id: 9,
+            minimized: true,
+            ..WindowSummary::default()
+        },
+        WindowSummary {
             id: 10,
             app_id: "firefox".to_owned(),
             title: "Docs".to_owned(),
@@ -430,9 +435,15 @@ fn check_stashed_windows() {
     );
     let table =
         format_response(&ControlRequest::WindowList, &win_resp, false).expect("stashed table");
-    assert!(table.contains("[stashed: frozen]"));
-    assert!(table.contains("[stashed: suspended]"));
-    assert!(table.contains("[stashed: active]"));
+    assert_contains(
+        &table,
+        &[
+            "[minimized]",
+            "[stashed: frozen]",
+            "[stashed: suspended]",
+            "[stashed: active]",
+        ],
+    );
 }
 
 fn check_ghost_overview() {

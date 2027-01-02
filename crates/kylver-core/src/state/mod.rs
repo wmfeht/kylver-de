@@ -68,6 +68,7 @@ pub struct WindowState {
     pub configured_maximized: bool,
     pub configured_suspended: bool,
     pub stashed: bool,
+    pub minimized: bool,
     pub stash_origin_workspace: Option<u32>,
     pub stash_origin_output: Option<OutputId>,
     pub stash_origin_output_name: Option<String>,
@@ -80,6 +81,11 @@ pub struct WindowState {
 }
 
 impl WindowState {
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.minimized || self.stashed
+    }
+
     #[must_use]
     pub const fn workspace_key(&self) -> WorkspaceKey {
         WorkspaceKey::new(self.output, self.workspace)
@@ -116,6 +122,7 @@ pub struct CompositorState {
     pub(crate) workspace_layouts: BTreeMap<WorkspaceKey, String>,
     pub(crate) next_id: u64,
     pub(crate) order: Vec<WindowId>,
+    pub(crate) minimized_order: Vec<WindowId>,
     pub(crate) stash_order: Vec<WindowId>,
     pub(crate) windows: BTreeMap<WindowId, WindowState>,
     pub(crate) window_decorations: BTreeMap<WindowId, WindowDecorations>,
@@ -178,6 +185,7 @@ impl CompositorState {
             workspace_layouts: BTreeMap::new(),
             next_id: 1,
             order: Vec::new(),
+            minimized_order: Vec::new(),
             stash_order: Vec::new(),
             windows: BTreeMap::new(),
             window_decorations: BTreeMap::new(),
@@ -514,7 +522,7 @@ impl CompositorState {
                 win.id != *grabbed_id
                     && !win.floating
                     && !win.fullscreen
-                    && !win.stashed
+                    && !win.is_hidden()
                     && win.workspace_key() == grabbed_ws
                     && win.desired_pose.rect != win.tiled_rect
             })
@@ -528,11 +536,6 @@ impl CompositorState {
             Some(ActiveGrab::Move { hovered_target, .. }) => *hovered_target,
             _ => None,
         }
-    }
-
-    #[must_use]
-    pub fn window_order(&self) -> &[WindowId] {
-        &self.order
     }
 
     #[must_use]
@@ -577,7 +580,11 @@ impl CompositorState {
     }
 
     pub fn set_fullscreen_restore_maximized(&mut self, id: WindowId, maximized: bool) {
-        let Some(win) = self.windows.get(&id).filter(|w| w.fullscreen && !w.stashed) else {
+        let Some(win) = self
+            .windows
+            .get(&id)
+            .filter(|w| w.fullscreen && !w.is_hidden())
+        else {
             return;
         };
         let key = win.workspace_key();

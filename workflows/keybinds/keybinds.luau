@@ -41,6 +41,8 @@ type KylverActions = {
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 	toggle_overview: () -> ActionSpec,
 	stash_focused: () -> ActionSpec,
+	minimize_focused: () -> ActionSpec,
+	restore_last_minimized: () -> ActionSpec,
 	focus_direction: (dir: Direction) -> ActionSpec,
 	cycle_workspace_layout: () -> ActionSpec,
 	move_direction: (dir: Direction) -> ActionSpec,
@@ -141,6 +143,12 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 	bind_defaults("overview_toggle", { "Mod+O" }, function(_ctx)
 		return { kylver.action.toggle_overview() }
+	end)
+	bind_defaults("window_minimize", { "Mod+M" }, function(_ctx)
+		return { kylver.action.minimize_focused() }
+	end)
+	bind_defaults("window_restore_last_minimized", { "Mod+Shift+M" }, function(_ctx)
+		return { kylver.action.restore_last_minimized() }
 	end)
 	bind_defaults("window_stash_toggle", { "Mod+S" }, function(_ctx)
 		return { kylver.action.stash_focused() }

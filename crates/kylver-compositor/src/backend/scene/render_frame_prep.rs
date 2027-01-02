@@ -154,6 +154,7 @@ impl StageBSceneHost {
                 .keys()
                 .copied()
                 .chain(state.core.window_order().iter().copied())
+                .chain(state.core.minimized_window_order().iter().copied())
                 .chain(state.core.stashed_window_order().iter().copied()),
         );
         self.prune_closed_windows(&live_ids);

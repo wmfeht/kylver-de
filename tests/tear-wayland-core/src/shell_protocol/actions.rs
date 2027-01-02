@@ -21,6 +21,7 @@ pub fn execute_action(app: &mut ShellProtoApp, action: ShellProtoAction) -> Resu
         ShellProtoAction::ConnectShell => connect_shell(app),
         ShellProtoAction::DisconnectShell => disconnect_shell(app),
         ShellProtoAction::DestroyShellManager => destroy_shell_manager(app),
+        ShellProtoAction::ProbeDockSnapshot => probe_dock_snapshot(app),
         ShellProtoAction::CreatePanel {
             role,
             layer,
@@ -65,6 +66,43 @@ pub fn execute_action(app: &mut ShellProtoApp, action: ShellProtoAction) -> Resu
         ShellProtoAction::DestroyRuneSurface { idx } => destroy_rune_surface(app, idx),
         ShellProtoAction::ProbeDuplicateRuneAttach => probe_duplicate_rune_attach(app),
     }
+}
+
+fn probe_dock_snapshot(app: &mut ShellProtoApp) -> Result<(), Failure> {
+    let Some(shell) = &app.shell else {
+        return Ok(());
+    };
+    let before = shell.base.data.state_snapshots.len();
+    let resets = shell.base.data.gpu_resets;
+    let bound = shell.base.data.shell_mgr.is_some();
+    let mut snapshot = app.state.compositor_snapshot();
+    snapshot.outputs = vec![OutputSummary {
+        name: format!("dock-{before}"),
+        active_layout: "floating".into(),
+        layout_runtime: Some("dock".into()),
+        enabled: true,
+        ..Default::default()
+    }];
+    let mut json = serde_json::to_string(&snapshot)
+        .map_err(|err| Failure::assert("dock-snapshot-serialize", err.to_string()))?;
+    json.push_str(&" ".repeat(8192));
+    app.state.shell.broadcast_state_snapshot(json.clone());
+    app.state.shell.broadcast_state_snapshot(json.clone());
+    app.state.shell.send_gpu_reset();
+    app.pump_all();
+    let data = &app.shell.as_ref().expect("connected shell").base.data;
+    let expected = bound.then_some(json);
+    if data.state_snapshots[before..] != *expected.as_slice()
+        || data.gpu_resets != resets + usize::from(bound)
+    {
+        return Err(Failure::assert(
+            "dock-render-events",
+            format!(
+                "expected one intact large snapshot and GPU reset per live manager; bound={bound}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn with_panel(

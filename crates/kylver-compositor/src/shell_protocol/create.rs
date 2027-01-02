@@ -109,6 +109,15 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         panel_resource.closed();
         return;
     };
+    if super::manager::is_runtime(client) {
+        let dock = role == PanelRole::Panel
+            && layer == PanelLayer::Top
+            && panel_id == format!("dock:{output_name}");
+        if !dock || !state.shell.runtime.owns(&client.id()) {
+            panel_resource.closed();
+            return;
+        }
+    }
     let record = build_panel_record(
         PanelRecordInit {
             id: numeric_id,

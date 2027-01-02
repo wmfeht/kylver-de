@@ -218,7 +218,7 @@ impl KylverState {
             let Some(win_state) = self.core.window(wid) else {
                 continue;
             };
-            if win_state.stashed
+            if win_state.is_hidden()
                 || !self
                     .core
                     .is_workspace_key_visible(win_state.workspace_key())

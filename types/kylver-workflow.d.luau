@@ -42,6 +42,8 @@ export type KylverActions = {
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 	toggle_overview: () -> ActionSpec,
 	stash_focused: () -> ActionSpec,
+	minimize_focused: () -> ActionSpec,
+	restore_last_minimized: () -> ActionSpec,
 	focus_direction: (dir: Direction) -> ActionSpec,
 	cycle_workspace_layout: () -> ActionSpec,
 	move_direction: (dir: Direction) -> ActionSpec,

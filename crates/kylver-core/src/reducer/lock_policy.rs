@@ -163,7 +163,7 @@ pub(crate) fn handle_session_unlocked(ctx: &mut ReduceCtx<'_, '_>) {
             ctx.state
                 .windows
                 .get(id)
-                .is_some_and(|w| !w.stashed && w.workspace_key() == active_key)
+                .is_some_and(|w| !w.is_hidden() && w.workspace_key() == active_key)
         })
         .or_else(|| focus::preferred_fullscreen_on_key(ctx.state, active_key))
         .or_else(|| focus::mru_focus_on_key(ctx.state, active_key))

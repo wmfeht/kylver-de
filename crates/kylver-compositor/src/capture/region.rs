@@ -162,6 +162,9 @@ fn window_bounds(id: u64, windows: &[WindowSummary]) -> Result<[i64; 4], String>
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| format!("window {id} not found for capture"))?;
+    if win.minimized {
+        return Err(format!("window {id} is minimized"));
+    }
     if win.stashed {
         return Err(format!("window {id} is stashed"));
     }

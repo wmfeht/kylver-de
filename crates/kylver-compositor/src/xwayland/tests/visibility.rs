@@ -69,12 +69,31 @@ fn x11_hidden_policy_tracks_workspace_overview_capture_and_multimonitor() {
         workspace: 3,
     });
     let windows = [win_ws1, win_ws2, win_ws3];
+    check_minimized(&mut state, win_ws1);
     check_workspace_switch(&mut state, windows);
     check_overview(&mut state, windows);
     check_capture(&mut state, win_ws2, win_ws3);
     check_secondary_output(&mut state, windows);
     check_slide(&mut state, win_ws2, win_ws3);
     check_stash(&mut state, win_ws1);
+}
+
+fn check_minimized(state: &mut KylverState, id: WindowId) {
+    state.dispatch(Action::SetMinimized {
+        id,
+        minimized: true,
+    });
+    assert!(state.should_hide_x11_window(id));
+    state.dispatch(Action::OpenOverview);
+    assert!(state.should_hide_x11_window(id));
+    state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
+    state.dispatch(Action::SetMinimized {
+        id,
+        minimized: false,
+    });
+    assert!(!state.should_hide_x11_window(id));
 }
 
 fn check_workspace_switch(state: &mut KylverState, [win_ws1, win_ws2, win_ws3]: [WindowId; 3]) {

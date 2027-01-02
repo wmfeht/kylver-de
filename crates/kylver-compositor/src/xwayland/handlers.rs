@@ -79,6 +79,13 @@ impl KylverState {
         keyboard.set_focus(self, Some(FocusTarget::X11(surface)), s2);
     }
 
+    pub(super) fn set_x11_minimized(&mut self, window: &X11Surface, minimized: bool) {
+        if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
+            self.dispatch(Action::SetMinimized { id, minimized });
+            self.sync_x11_hidden_states();
+        }
+    }
+
     pub(super) fn set_x11_maximized(&mut self, window: &X11Surface, maximized: bool) {
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
             self.apply_managed_x11_maximize(id, maximized);

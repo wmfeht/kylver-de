@@ -6,6 +6,7 @@ use super::action_parser::read_finite_f32;
 use super::*;
 
 mod bundled;
+mod minimize;
 mod validation;
 
 fn test_ctx() -> WorkflowContext {

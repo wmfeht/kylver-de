@@ -31,3 +31,17 @@ pub(super) fn windows(state: &KylverState) -> ControlResponse {
 pub(super) fn panels(state: &KylverState) -> ControlResponse {
     snapshot("panels", "shell panels", &state.shell.panel_summaries())
 }
+
+pub(super) fn layers(state: &KylverState) -> ControlResponse {
+    snapshot(
+        "layers",
+        "layer surfaces",
+        &state.layer_shell.summaries(|oid| {
+            state
+                .outputs
+                .get(oid)
+                .map(|out| out.info.name.clone())
+                .unwrap_or_default()
+        }),
+    )
+}

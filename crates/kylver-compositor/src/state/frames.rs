@@ -126,12 +126,12 @@ impl KylverState {
 
     #[must_use]
     pub fn is_window_visible(&self, win_id: WindowId) -> bool {
-        if self.core.is_overview_active() || self.reconciler.is_workspace_sliding() {
-            return true;
-        }
-        self.core
-            .window(win_id)
-            .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()))
+        self.core.is_overview_active()
+            || self.core.window(win_id).is_some_and(|w| {
+                !w.is_hidden()
+                    && (self.reconciler.is_workspace_sliding()
+                        || self.core.is_workspace_key_visible(w.workspace_key()))
+            })
     }
 
     #[must_use]

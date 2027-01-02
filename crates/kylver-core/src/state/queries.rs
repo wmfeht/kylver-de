@@ -16,7 +16,7 @@ pub(crate) struct TiledSlotQuery {
 }
 
 fn is_active_tiled_on_key(win: &WindowState, key: WorkspaceKey) -> bool {
-    !win.stashed && win.workspace_key() == key && !win.floating
+    !win.is_hidden() && win.workspace_key() == key && !win.floating
 }
 
 fn build_layout_window(
@@ -59,11 +59,21 @@ fn has_positive_extent(rect: Rect) -> bool {
 
 impl CompositorState {
     #[must_use]
+    pub fn window_order(&self) -> &[WindowId] {
+        &self.order
+    }
+
+    #[must_use]
+    pub fn minimized_window_order(&self) -> &[WindowId] {
+        &self.minimized_order
+    }
+
+    #[must_use]
     pub fn windows_back_to_front(&self) -> Vec<&WindowState> {
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| !w.stashed && self.is_workspace_key_visible(w.workspace_key()))
+            .filter(|w| !w.is_hidden() && self.is_workspace_key_visible(w.workspace_key()))
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
@@ -81,7 +91,7 @@ impl CompositorState {
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| !w.stashed && w.workspace_key() == key)
+            .filter(|w| !w.is_hidden() && w.workspace_key() == key)
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
@@ -100,7 +110,7 @@ impl CompositorState {
             .filter(|id| {
                 self.windows
                     .get(id)
-                    .is_some_and(|w| !w.stashed && w.workspace_key() == key)
+                    .is_some_and(|w| !w.is_hidden() && w.workspace_key() == key)
             })
             .collect()
     }
@@ -158,7 +168,7 @@ impl CompositorState {
             let Some(win) = self.windows.get(&id) else {
                 continue;
             };
-            if win.stashed || win.workspace_key() != key {
+            if win.is_hidden() || win.workspace_key() != key {
                 continue;
             }
             let order = windows.len();
@@ -172,7 +182,7 @@ impl CompositorState {
         let focused = self.focused.filter(|id| {
             self.windows
                 .get(id)
-                .is_some_and(|w| !w.stashed && w.workspace_key() == key)
+                .is_some_and(|w| !w.is_hidden() && w.workspace_key() == key)
         });
         let (output_size, top_inset) = self.output_metrics(key.output);
         LayoutInput {

@@ -202,6 +202,11 @@ pub enum Action {
         id: WindowId,
         hints: WindowSizeHints,
     },
+    RestoreLastMinimized,
+    SetMinimized {
+        id: WindowId,
+        minimized: bool,
+    },
     FocusWindow {
         id: WindowId,
     },

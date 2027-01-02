@@ -4,6 +4,7 @@ mod create;
 mod events;
 mod frames;
 mod hdr;
+mod layout_runtime;
 mod manager;
 mod outputs;
 mod panel;
@@ -73,6 +74,7 @@ pub struct ShellProtocolState {
     next_command_seq: u32,
     managers: Vec<(ClientId, KylverShellManagerV1)>,
     manager_connect_seq: u64,
+    runtime: layout_runtime::RuntimeHost,
     panels: BTreeMap<PanelId, ShellPanelRecord>,
     removed_panel_ids: Vec<PanelId>,
     pub(crate) pending_frame_dones: Vec<(PanelId, u32, u32)>,
@@ -98,6 +100,7 @@ impl ShellProtocolState {
             next_command_seq: 1,
             managers: Vec::new(),
             manager_connect_seq: 0,
+            runtime: layout_runtime::RuntimeHost::default(),
             panels: BTreeMap::new(),
             removed_panel_ids: Vec::new(),
             pending_frame_dones: Vec::new(),
@@ -146,9 +149,11 @@ impl ShellProtocolState {
     #[must_use]
     pub fn is_shell_client(&self, client: &smithay::reexports::wayland_server::Client) -> bool {
         let id = client.id();
-        self.managers
-            .iter()
-            .any(|(cid, mgr)| *cid == id && mgr.is_alive())
+        self.runtime.owns(&id)
+            || self
+                .managers
+                .iter()
+                .any(|(cid, mgr)| *cid == id && mgr.is_alive())
     }
 
     #[must_use]
@@ -253,6 +258,7 @@ impl ShellProtocolState {
         &mut self,
     ) -> (Vec<ClientId>, Vec<ShellPanelRecord>) {
         let mut client_ids: Vec<ClientId> = Vec::new();
+        self.runtime.stop();
         for (cid, _) in self.managers.drain(..) {
             if !client_ids.contains(&cid) {
                 client_ids.push(cid);
@@ -418,6 +424,7 @@ pub fn spawn_trusted_shell_with_args(
             socket_name,
             extra_env,
         },
+        crate::state::ClientState::trusted_shell(),
     )
 }
 

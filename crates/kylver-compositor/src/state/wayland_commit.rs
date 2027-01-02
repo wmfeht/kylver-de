@@ -740,11 +740,17 @@ impl KylverState {
         };
         if awaiting_initial || (!is_removed && self.has_mapping_buffer(surface, snap)) {
             if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
-                let _ = self.register_wayland_toplevel(
+                let id = self.register_wayland_toplevel(
                     unmapped.surface,
                     unmapped.requested_maximized,
                     unmapped.requested_fullscreen,
                 );
+                if unmapped.requested_minimized {
+                    self.dispatch(Action::SetMinimized {
+                        id,
+                        minimized: true,
+                    });
+                }
             }
             return false;
         }
@@ -810,7 +816,7 @@ impl KylverState {
         let Some(win) = self.core.window(win_id) else {
             return false;
         };
-        let blocked_state = win.fullscreen || win.maximized || win.stashed;
+        let blocked_state = win.fullscreen || win.maximized || win.is_hidden();
         if blocked_state {
             return false;
         }

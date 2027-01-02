@@ -234,15 +234,15 @@ description = "Run all local pre-push quality checks"
 depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check", "test-install-sh"]
 
 [tasks.build]
-description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-settings, and kylverctl"
+description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-dock, kylver-settings, and kylverctl"
 run = "cargo build --release -p kylver -p kylver-broker -p kylver-portal -p kylver-recorder -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:debug"]
-description = "Build debug binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-settings, and kylverctl"
+description = "Build debug binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-dock, kylver-settings, and kylverctl"
 run = "cargo build -p kylver -p kylver-broker -p kylver-portal -p kylver-recorder -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:release"]
-description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-settings, and kylverctl"
+description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-recorder, kylver-shell, kylver-dock, kylver-settings, and kylverctl"
 run = "cargo build --release -p kylver -p kylver-broker -p kylver-portal -p kylver-recorder -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."run:debug"]

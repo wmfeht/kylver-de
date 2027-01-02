@@ -188,6 +188,7 @@ impl Default for TitlebarRecipe {
             button_side: ButtonSide::Right,
             buttons: vec![
                 TitlebarButton::Pin,
+                TitlebarButton::Minimize,
                 TitlebarButton::Maximize,
                 TitlebarButton::Close,
             ],
@@ -944,6 +945,7 @@ mod tests {
             f_spec.titlebar.buttons,
             vec![
                 TitlebarButton::Pin,
+                TitlebarButton::Minimize,
                 TitlebarButton::Maximize,
                 TitlebarButton::Close
             ]

@@ -56,6 +56,7 @@ pub const BINARIES: &[&str] = &[
     "kylver-portal",
     "kylver-recorder",
     "kylver-shell",
+    "kylver-dock",
     "kylver-settings",
     "kylverctl",
 ];
@@ -625,7 +626,8 @@ fn run_component_install(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'
 fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
     if !resolved.args.skip_build {
         let explicit_libav = env::var(RECORDER_REQUIRE_LIBAV_ENV).ok();
-        let env_prefix = match resolve_recorder_require_libav(BINARIES, explicit_libav.as_deref())?
+        let packages = packages_for_components(Component::ALL);
+        let env_prefix = match resolve_recorder_require_libav(&packages, explicit_libav.as_deref())?
         {
             Some(val) => format!("{RECORDER_REQUIRE_LIBAV_ENV}={val} "),
             None => String::new(),
@@ -634,7 +636,7 @@ fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_
             ctx.stdout,
             "[dry-run] Would run: {env_prefix}{} -p {} (in {})",
             resolved.profile.cargo_command_label(),
-            BINARIES.join(" -p "),
+            packages.join(" -p "),
             resolved.repo_root.display()
         )?;
     }
@@ -655,8 +657,11 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
             "Building {} binaries...",
             resolved.profile.as_str()
         )?;
-        ctx.builder
-            .build(&resolved.repo_root, resolved.profile, BINARIES)?;
+        ctx.builder.build(
+            &resolved.repo_root,
+            resolved.profile,
+            &packages_for_components(Component::ALL),
+        )?;
     }
 
     // Validate all required sources before mutating any destination paths on disk.

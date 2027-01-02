@@ -62,6 +62,9 @@ pub const fn x11_hidden_transition(currently_hidden: bool, desired_hidden: bool)
 impl KylverState {
     #[must_use]
     pub fn should_hide_x11_window(&self, win_id: WindowId) -> bool {
+        if self.core.window(win_id).is_some_and(|w| w.minimized) {
+            return true;
+        }
         let window_visible = self.is_window_visible(win_id) && !self.core.is_window_stashed(win_id);
         should_hide_x11_window(
             window_visible,

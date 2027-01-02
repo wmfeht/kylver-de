@@ -285,7 +285,9 @@ impl KylverState {
             .window_order()
             .iter()
             .filter_map(|&id| self.core.window(id))
-            .filter(|w| w.workspace_key() == key && w.id != focused && !w.stashed && w.fullscreen)
+            .filter(|w| {
+                w.workspace_key() == key && w.id != focused && !w.is_hidden() && w.fullscreen
+            })
             .map(|w| w.id)
             .collect();
         for fs_id in obstructing {
@@ -309,7 +311,7 @@ impl KylverState {
         let win = self
             .core
             .window(focused)
-            .filter(|w| !w.floating && !w.stashed)?;
+            .filter(|w| !w.floating && !w.is_hidden())?;
         let key = win.workspace_key();
         self.core
             .is_workspace_key_visible(key)

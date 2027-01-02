@@ -425,7 +425,7 @@ fn check_ft_observer(app: &WorkspaceToplevelMgmtApp, kind: ObserverKind) -> Resu
         if win.maximized {
             states.push(ToplevelState::Maximized);
         }
-        if win.stashed {
+        if win.minimized {
             states.push(ToplevelState::Minimized);
         }
         if focused == Some(wid) {

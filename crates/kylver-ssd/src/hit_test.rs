@@ -801,6 +801,10 @@ mod tests {
                 layout.maximize_button().expect("maximize"),
                 SsdHitZone::ButtonMaximize,
             ),
+            (
+                layout.minimize_button().expect("minimize"),
+                SsdHitZone::ButtonMinimize,
+            ),
             (layout.float_button().expect("pin"), SsdHitZone::ButtonFloat),
         ] {
             let (lx, ly) = rect_center(rect);
@@ -994,7 +998,11 @@ mod tests {
         chrome.titlebar.padding_x = Some(6.0);
         chrome.titlebar.button_size = Some(24.0);
         chrome.titlebar.button_gap = Some(4.0);
-        chrome.titlebar.buttons = vec![TitlebarButton::Maximize, TitlebarButton::Close];
+        chrome.titlebar.buttons = vec![
+            TitlebarButton::Minimize,
+            TitlebarButton::Maximize,
+            TitlebarButton::Close,
+        ];
         let metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &chrome).without_border();
         let layout = compute_titlebar_layout(480.0, SsdWindowState::Focused, &metrics);
         let close = layout
@@ -1003,6 +1011,7 @@ mod tests {
             .find(|s| s.kind == TitlebarButton::Close)
             .expect("close slot");
         assert!(close.rect.y < 4.0);
+        let minimize = layout.minimize_button().expect("minimize");
         let mut spec = sample_spec(
             ChromeMode::Titlebar,
             WindowPose {
@@ -1011,6 +1020,10 @@ mod tests {
             },
         );
         spec.chrome = chrome;
+        assert_eq!(
+            hit_test_window_local(&spec, &metrics, minimize.x + minimize.width * 0.5, 3.0),
+            Some(SsdHitZone::ButtonMinimize)
+        );
         assert_eq!(
             hit_test_window_local(&spec, &metrics, close.rect.x + close.rect.width * 0.5, 3.0),
             Some(SsdHitZone::ButtonClose)

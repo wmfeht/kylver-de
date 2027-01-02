@@ -768,6 +768,7 @@ impl KylverState {
         self.core
             .window_order()
             .iter()
+            .chain(self.core.minimized_window_order())
             .copied()
             .find(|&id| self.window_matches_app_id(id, needle))
     }

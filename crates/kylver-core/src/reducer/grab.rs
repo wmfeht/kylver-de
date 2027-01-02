@@ -22,7 +22,7 @@ fn is_grabbable_window(
         return None;
     }
     let win = state.windows.get(&id)?;
-    if win.stashed || win.fullscreen {
+    if win.is_hidden() || win.fullscreen {
         return None;
     }
     let key = win.workspace_key();
@@ -80,7 +80,8 @@ fn snapshot_workspace_tiled_rects(
         .iter()
         .filter_map(|&id| {
             let w = state.windows.get(&id)?;
-            (!w.stashed && w.workspace_key() == key && !w.floating).then_some((id, w.tiled_rect))
+            (!w.is_hidden() && w.workspace_key() == key && !w.floating)
+                .then_some((id, w.tiled_rect))
         })
         .collect()
 }

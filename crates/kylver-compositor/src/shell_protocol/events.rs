@@ -87,7 +87,7 @@ impl ShellProtocolState {
         if self.last_snapshot_json.as_deref() == Some(json.as_str()) {
             return;
         }
-        for (_, manager) in &self.managers {
+        for manager in self.render_clients() {
             send_state_snapshot(manager, &json);
         }
         self.last_snapshot_json = Some(json);
@@ -114,7 +114,7 @@ impl ShellProtocolState {
 
     pub fn broadcast_theme_changed(&mut self, toml_payload: &str) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
-        for (_, manager) in &self.managers {
+        for manager in self.render_clients() {
             send_theme_changed(manager, toml_payload);
         }
     }
@@ -198,7 +198,7 @@ impl ShellProtocolState {
     pub fn send_gpu_reset(&mut self) {
         self.atlas_resync_needed = false;
         self.managers.retain(|(_, mgr)| mgr.is_alive());
-        for (_, manager) in &self.managers {
+        for manager in self.render_clients() {
             manager.gpu_reset();
         }
     }

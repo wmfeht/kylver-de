@@ -71,6 +71,12 @@ pub enum DefaultValue {
     String(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutRuntime {
+    Dock,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
@@ -86,6 +92,8 @@ pub struct PluginManifest {
     pub icon: Option<String>,
     #[serde(default)]
     pub focus_policy: FocusPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<LayoutRuntime>,
     #[serde(default)]
     pub capabilities: Vec<Capability>,
     #[serde(default)]
@@ -123,6 +131,21 @@ impl PluginManifest {
                 message: "manifest `id` must not be empty".to_owned(),
             });
         }
+        if self.runtime.is_some() && self.kind != PluginKind::Layout {
+            return Err(LuauError::InvalidManifest {
+                id: self.id.clone(),
+                message: "only layouts may require a runtime".to_owned(),
+            });
+        }
+        self.validate_entry()?;
+        validate_settings_schema(&self.id, &self.settings_schema)?;
+        if self.kind == PluginKind::Layout {
+            self.validate_layout_settings()?;
+        }
+        Ok(())
+    }
+
+    fn validate_entry(&self) -> Result<(), LuauError> {
         let entry_path = Path::new(&self.entry);
         if entry_path.is_absolute()
             || entry_path.components().any(|c| {
@@ -140,21 +163,22 @@ impl PluginManifest {
                 ),
             });
         }
-        validate_settings_schema(&self.id, &self.settings_schema)?;
-        if self.kind == PluginKind::Layout {
-            for field in &self.settings_schema {
-                if matches!(
-                    field.kind,
-                    SettingFieldKind::StringList | SettingFieldKind::ObjectList { .. }
-                ) {
-                    return Err(LuauError::InvalidManifest {
-                        id: self.id.clone(),
-                        message: format!(
-                            "layout settings_schema field `{}` does not support list kinds",
-                            field.key
-                        ),
-                    });
-                }
+        Ok(())
+    }
+
+    fn validate_layout_settings(&self) -> Result<(), LuauError> {
+        for field in &self.settings_schema {
+            if matches!(
+                field.kind,
+                SettingFieldKind::StringList | SettingFieldKind::ObjectList { .. }
+            ) {
+                return Err(LuauError::InvalidManifest {
+                    id: self.id.clone(),
+                    message: format!(
+                        "layout settings_schema field `{}` does not support list kinds",
+                        field.key
+                    ),
+                });
             }
         }
         Ok(())
@@ -182,6 +206,30 @@ mod tests {
         let manifest: PluginManifest = toml::from_str(&raw).expect("parse manifest");
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    #[test]
+    fn layout_runtime_is_optional_and_restricted_to_known_services() {
+        assert_eq!(
+            layout_manifest("")
+                .expect("layout without a runtime")
+                .runtime,
+            None
+        );
+        assert_eq!(
+            layout_manifest(r#"runtime = "dock""#)
+                .expect("layout with dock")
+                .runtime,
+            Some(LayoutRuntime::Dock)
+        );
+        let raw = r#"id = "example"
+name = "Example"
+kind = "layout"
+runtime = "/bin/sh""#;
+        assert!(toml::from_str::<PluginManifest>(raw).is_err());
+        let mut extension = layout_manifest(r#"runtime = "dock""#).expect("dock manifest");
+        extension.kind = PluginKind::Extension;
+        assert!(extension.validate().is_err());
     }
 
     #[test]
