@@ -632,12 +632,21 @@ fn one_shot_retry_drain_drop_eviction_and_cap() {
     assert!(inst.drain_next(120).expect("drained").is_err());
     assert_eq!(inst.dispatched_one_shot_count(), 0);
 
+    let mut fired = Vec::new();
     for i in 0..40u64 {
         activate(&mut inst, "am", "ArmMany", 200 + i * 10);
-        let _ = inst.fire_due_one_shots(300 + i * 10);
+        fired.extend(inst.fire_due_one_shots(300 + i * 10));
         assert!(inst.dispatched_one_shot_count() <= 32);
     }
     assert_eq!(inst.dispatched_one_shot_count(), 32);
+    let evicted = [fired[0].clone(), fired[7].clone()];
+    for ev in evicted {
+        inst.dispatch_event(ev, 700).expect("evicted ignored");
+    }
+    assert_eq!(shots_count(&inst), Some(0.0));
+    inst.dispatch_event(fired[8].clone(), 710).expect("k8 ok");
+    inst.dispatch_event(fired[10].clone(), 720).expect("k10 ok");
+    assert_eq!(shots_count(&inst), Some(2.0));
 }
 
 #[test]
@@ -648,13 +657,12 @@ fn evicted_one_shot_clears_dispatched_entry() {
     let shot = inst.fire_due_one_shots(60).pop().expect("shot");
     inst.enqueue(shot).expect("enqueue shot");
     assert_eq!(inst.dispatched_one_shot_count(), 1);
-    for i in 0..31u64 {
+    for _ in 0..31 {
         inst.enqueue(QueuedEvent::Activate {
             node_key: "cancel".into(),
             tag: "Cancel".into(),
         })
         .expect("fill queue");
-        let _ = i;
     }
     inst.enqueue(QueuedEvent::PointerDiscrete {
         key: "p".into(),
