@@ -432,6 +432,7 @@ impl MemfdPanelHost {
             .panels
             .get_mut(&req.panel_id)
             .ok_or(GpuError::PanelNotFound(req.panel_id))?;
+        sync_superseded_pending_commit(panel)?;
         let mut frame = PanelFrame {
             ctx: &self.ctx,
             idle_renderers: &mut self.idle_renderers,

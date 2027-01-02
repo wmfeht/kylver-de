@@ -82,7 +82,7 @@ pub struct IsolatedGroupTarget {
 
 #[derive(Default)]
 pub struct IsolatedGroupTargetPool {
-    targets: Vec<IsolatedGroupTarget>,
+    targets: Vec<Option<IsolatedGroupTarget>>,
     allocated_bytes: usize,
     budget_bytes: usize,
 }
@@ -136,19 +136,51 @@ impl IsolatedGroupTargetPool {
     }
 
     pub fn begin_frame(&mut self) {
-        for target in &mut self.targets {
-            target.in_use = false;
+        for slot in &mut self.targets {
+            if let Some(target) = slot.as_mut() {
+                target.in_use = false;
+            }
         }
     }
 
     fn find_reusable_slot(&self, width: u32, height: u32) -> Option<usize> {
-        self.targets
-            .iter()
-            .position(|t| !t.in_use && t.width >= width && t.height >= height)
+        self.targets.iter().position(
+            |slot| matches!(slot, Some(t) if !t.in_use && t.width == width && t.height == height),
+        )
+    }
+
+    fn evict_unused_for_bytes(&mut self, needed_bytes: usize) -> bool {
+        while self
+            .allocated_bytes
+            .checked_add(needed_bytes)
+            .is_none_or(|total| total > self.budget_bytes)
+        {
+            let Some(evict_idx) = self
+                .targets
+                .iter()
+                .position(|slot| matches!(slot, Some(t) if !t.in_use))
+            else {
+                return false;
+            };
+            if let Some(evicted) = self.targets[evict_idx].take() {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(evicted.byte_size);
+            }
+        }
+        true
+    }
+
+    fn store_target(&mut self, target: IsolatedGroupTarget) -> usize {
+        if let Some(idx) = self.targets.iter().position(Option::is_none) {
+            self.targets[idx] = Some(target);
+            return idx;
+        }
+        let idx = self.targets.len();
+        self.targets.push(Some(target));
+        idx
     }
 
     pub fn release_slot(&mut self, idx: usize) {
-        if let Some(target) = self.targets.get_mut(idx) {
+        if let Some(Some(target)) = self.targets.get_mut(idx) {
             target.in_use = false;
         }
     }
@@ -164,13 +196,15 @@ impl IsolatedGroupTargetPool {
             return None;
         }
         if let Some(idx) = self.find_reusable_slot(width, height) {
-            self.targets[idx].in_use = true;
+            if let Some(target) = self.targets[idx].as_mut() {
+                target.in_use = true;
+            }
             return Some(idx);
         }
-        let next_total = self.allocated_bytes.checked_add(bytes)?;
-        if next_total > self.budget_bytes {
+        if !self.evict_unused_for_bytes(bytes) {
             return None;
         }
+        let next_total = self.allocated_bytes.checked_add(bytes)?;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kylver-desktop-isolated-group"),
             size: wgpu::Extent3d {
@@ -188,8 +222,7 @@ impl IsolatedGroupTargetPool {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let idx = self.targets.len();
-        self.targets.push(IsolatedGroupTarget {
+        let idx = self.store_target(IsolatedGroupTarget {
             width,
             height,
             byte_size: bytes,
@@ -203,7 +236,7 @@ impl IsolatedGroupTargetPool {
 
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<&IsolatedGroupTarget> {
-        self.targets.get(idx)
+        self.targets.get(idx).and_then(Option::as_ref)
     }
 
     pub fn clear_for_reset(&mut self) {

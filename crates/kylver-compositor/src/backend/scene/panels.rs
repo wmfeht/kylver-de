@@ -521,24 +521,40 @@ impl StageBSceneHost {
         self.desktop_mesh.begin_frame();
         let mut encoded_count = 0_usize;
         let mut deferred = Vec::new();
+        let mut device_lost = false;
         let multi_output = state.core.outputs().len() > 1;
+        let focused_output = state.core.focused_output();
         let core_output = state.core.output(output_id).cloned();
         for panel in state.shell.panels_mut() {
             if panel.role != PanelRole::Desktop || !panel.visible {
                 continue;
             }
-            if multi_output && !desktop_panel_on_output(panel, output_id, core_output.as_ref()) {
+            if multi_output
+                && !panel_matches_output(panel, (output_id, core_output.as_ref(), focused_output))
+            {
                 continue;
             }
-            let encoded = encode_single_desktop_panel(
+            match encode_single_desktop_panel(
                 panel,
                 (panel_host, &mut self.desktop_mesh),
                 encoder,
                 &mut deferred,
-            )?;
-            encoded_count += usize::from(encoded);
+            ) {
+                Ok(encoded) => encoded_count += usize::from(encoded),
+                Err(GpuError::DeviceLost) => {
+                    device_lost = true;
+                    break;
+                }
+                Err(err) => {
+                    warn!(panel = %panel.id, error = %err, "skipping desktop panel encode error");
+                }
+            }
         }
         queue_deferred_frame_dones(state, deferred, Vec::new());
+        if device_lost {
+            state.shell.flush_frame_dones();
+            return Err(GpuError::DeviceLost);
+        }
         Ok(encoded_count)
     }
 }
@@ -549,6 +565,17 @@ fn desktop_panel_needs_render(panel: &ShellPanelRecord) -> bool {
         .desktop
         .as_ref()
         .is_some_and(|d| d.retained.is_some() && (d.needs_render || has_commit))
+}
+
+fn ack_optional_commit(
+    panel: &ShellPanelRecord,
+    superseded: &[FrameCommitMeta],
+    commit: Option<&FrameCommitMeta>,
+    deferred: Option<&mut Vec<(PanelId, u32, u32)>>,
+) {
+    if let Some(c) = commit {
+        ack_commit_batch(panel, superseded, c, deferred);
+    }
 }
 
 fn encode_single_desktop_panel(
@@ -567,6 +594,7 @@ fn encode_single_desktop_panel(
         .as_ref()
         .map_or_else(Vec::new, |_| queue_superseded_commits(panel, panel_host));
     let Some(plane) = panel.desktop.as_ref().and_then(|d| d.retained.as_ref()) else {
+        ack_optional_commit(panel, &superseded, commit.as_ref(), None);
         return Ok(false);
     };
     let req = kylver_gpu::DesktopPanelEncodeReq {
@@ -574,28 +602,35 @@ fn encode_single_desktop_panel(
         commit: commit.as_ref(),
         plane,
     };
-    let ok = panel_host.encode_desktop_panel(req, mesh_host, encoder)?;
-    if let Some(ref c) = commit {
-        panel.last_frame_seq = Some(c.frame_seq);
-        ack_commit_batch(panel, &superseded, c, Some(deferred));
+    match panel_host.encode_desktop_panel(req, mesh_host, encoder) {
+        Ok(ok) => {
+            if let Some(ref c) = commit {
+                panel.last_frame_seq = Some(c.frame_seq);
+            }
+            ack_optional_commit(panel, &superseded, commit.as_ref(), Some(deferred));
+            if ok && let Some(ref mut desktop) = panel.desktop {
+                desktop.needs_render = false;
+            }
+            Ok(ok)
+        }
+        Err(err) => {
+            ack_optional_commit(panel, &superseded, commit.as_ref(), None);
+            Err(err)
+        }
     }
-    if ok && let Some(ref mut desktop) = panel.desktop {
-        desktop.needs_render = false;
-    }
-    Ok(ok)
 }
 
-fn desktop_panel_on_output(
+fn panel_matches_output(
     panel: &ShellPanelRecord,
-    output_id: OutputId,
-    core_output: Option<&OutputCoreState>,
+    target: (OutputId, Option<&OutputCoreState>, OutputId),
 ) -> bool {
+    let (output_id, core_output, focused_output) = target;
     if let Some(eid) = panel.effective_output_id() {
         return eid == output_id;
     }
     match panel.output_name.as_deref() {
         Some(pname) => core_output.is_some_and(|out| out.name == pname),
-        None => true,
+        None => focused_output == output_id,
     }
 }
 
@@ -608,13 +643,7 @@ pub(super) fn panel_belongs_to_output(
     if state.core.outputs().len() <= 1 {
         return true;
     }
-    if let Some(eid) = panel.effective_output_id() {
-        return eid == output_id;
-    }
-    match panel.output_name.as_deref() {
-        Some(pname) => core_output.is_some_and(|out| out.name == pname),
-        None => state.core.focused_output() == output_id,
-    }
+    panel_matches_output(panel, (output_id, core_output, state.core.focused_output()))
 }
 
 fn is_capture_ui_panel(panel: &ShellPanelRecord) -> bool {

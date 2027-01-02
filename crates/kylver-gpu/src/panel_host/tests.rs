@@ -1039,3 +1039,65 @@ fn unregister_old_panel_does_not_erase_newer_key_owner() {
     assert!(host.unregister_panel(new_id).is_some());
     assert_eq!(host.panel_id_by_key("luau-panel"), None);
 }
+
+#[test]
+fn encode_desktop_panel_drains_superseded_pending_commit_before_encode_dirty_panels() {
+    let width = 64_u32;
+    let height = 64_u32;
+    let ctx = VulkanHostContext::new_headless_fallback().expect("init fallback Vulkan ctx");
+    let mut mesh_host = crate::desktop_mesh::DesktopMeshHost::new(&ctx).expect("desktop mesh host");
+    let mut host = MemfdPanelHost::new_offscreen(ctx);
+    let id = PanelId(403);
+    host.register_panel(id, "desktop-superseded", width, height)
+        .expect("register desktop panel");
+    let (writer, reader) = make_ring_pair("kylver-desktop-superseded");
+    host.attach_ring(id, reader).expect("attach ring");
+
+    let mut rt = label_runtime("DESK", [0.9, 0.8, 0.2], width, height);
+    let superseded = write_runtime_commit(&mut rt, &writer, 0, 1);
+    host.queue_commit(id, superseded)
+        .expect("queue superseded commit");
+    assert!(host.panel(id).expect("panel").pending_commit.is_some());
+
+    let plane = crate::desktop_mesh::RetainedDesktopPlane::from_revision(
+        kylver_protocol::desktop_widgets::DesktopSceneRevision {
+            header: kylver_protocol::desktop_widgets::DesktopSceneHeader {
+                scene_seq: 1,
+                generation: 1,
+                resource_epoch: 1,
+                widget_count: 0,
+                mesh_count: 0,
+                track_count: 0,
+                draw_range_count: 0,
+            },
+            widgets: Vec::new(),
+            meshes: Vec::new(),
+            tracks: Vec::new(),
+            draw_ranges: Vec::new(),
+        },
+    )
+    .expect("empty retained plane");
+
+    let mut encoder = host
+        .context()
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    mesh_host.begin_frame();
+    let ok = host
+        .encode_desktop_panel(
+            crate::DesktopPanelEncodeReq {
+                panel_id: id,
+                commit: None,
+                plane: &plane,
+            },
+            &mut mesh_host,
+            &mut encoder,
+        )
+        .expect("encode desktop panel");
+    assert!(ok);
+    assert!(host.panel(id).expect("panel").pending_commit.is_none());
+    let encoded_dirty = host
+        .encode_dirty_panels(&mut encoder)
+        .expect("encode dirty panels");
+    assert_eq!(encoded_dirty, 0);
+}

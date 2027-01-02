@@ -5,8 +5,8 @@ use kylver_core::desktop_widgets::mesh::{MeshGrid, MeshPoint};
 use kylver_core::desktop_widgets::mesh_solve::RasterOptions;
 use kylver_protocol::desktop_widgets::{
     DesktopMeshRecord, DesktopSceneHeader, DesktopSceneRevision, DesktopTrackRecord,
-    DesktopWidgetRecord, MeshPointWire, TrackEasingWire, TrackKindWire, TrackPropertyKind,
-    WIDGET_FLAG_PRIVATE, WIDGET_FLAG_VISIBLE, WireRect,
+    DesktopWidgetRecord, DrawRangeKind, MeshPointWire, TrackEasingWire, TrackKindWire,
+    TrackPropertyKind, WIDGET_FLAG_PRIVATE, WIDGET_FLAG_VISIBLE, WireRect,
 };
 
 use super::*;
@@ -318,6 +318,49 @@ fn isolated_target_pool_enforces_budget_and_prevents_aliasing() {
         })
     );
 
+    assert_eq!(
+        resolve_clamped_group_geometry(WireRect::new(120.0, 10.0, 20.0, 20.0), (100, 100), false),
+        None
+    );
+    assert_eq!(
+        compute_group_scissor(WireRect::new(-40.0, 10.0, 20.0, 20.0), (100, 100)),
+        None
+    );
+}
+
+#[test]
+fn skipped_group_push_preserves_enclosing_stack() {
+    assert_eq!(
+        simulate_group_skip_depth(
+            &[
+                DrawRangeKind::GroupPush,
+                DrawRangeKind::GroupPush,
+                DrawRangeKind::GroupPush,
+                DrawRangeKind::Mesh,
+                DrawRangeKind::GroupPop,
+                DrawRangeKind::GroupPop,
+                DrawRangeKind::Mesh,
+                DrawRangeKind::GroupPop,
+            ],
+            &[1],
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        simulate_group_skip_depth(
+            &[
+                DrawRangeKind::GroupPush,
+                DrawRangeKind::GroupPush,
+                DrawRangeKind::GroupPop,
+            ],
+            &[1],
+        ),
+        (1, 0)
+    );
+}
+
+#[test]
+fn isolated_target_pool_requires_exact_size_and_evicts_unused_under_budget() {
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };
@@ -327,15 +370,31 @@ fn isolated_target_pool_enforces_budget_and_prevents_aliasing() {
     let b = gpu_pool.acquire_slot(ctx.device(), 64, 64).expect("slot b");
     assert_ne!(a, b);
     gpu_pool.release_slot(a);
+    let smaller = gpu_pool
+        .acquire_slot(ctx.device(), 32, 32)
+        .expect("smaller slot must not reuse larger target");
+    assert_ne!(smaller, a);
+    assert_ne!(smaller, b);
     let reused = gpu_pool
         .acquire_slot(ctx.device(), 64, 64)
-        .expect("reuse slot a");
+        .expect("reuse exact-size slot a");
     assert_eq!(reused, a);
     gpu_pool.begin_frame();
     let fresh = gpu_pool
         .acquire_slot(ctx.device(), 64, 64)
         .expect("fresh frame slot");
     assert_eq!(fresh, a);
+
+    let mut tight_pool = IsolatedGroupTargetPool::with_budget(64 * 64 * 4);
+    let large = tight_pool
+        .acquire_slot(ctx.device(), 64, 64)
+        .expect("initial tight slot");
+    tight_pool.release_slot(large);
+    let evicted = tight_pool
+        .acquire_slot(ctx.device(), 32, 32)
+        .expect("evict unused mismatched slot under tight budget");
+    assert_eq!(tight_pool.get(evicted).expect("slot").width, 32);
+    assert!(tight_pool.allocated_bytes() <= tight_pool.budget_bytes());
 }
 
 #[test]

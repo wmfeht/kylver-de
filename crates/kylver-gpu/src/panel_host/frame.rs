@@ -114,6 +114,36 @@ impl PanelFrame<'_> {
         Ok(guard)
     }
 
+    fn prepare_desktop_renderer(
+        &mut self,
+        panel: &mut MemfdPanelSurface,
+        has_commit: bool,
+    ) -> Result<(), GpuError> {
+        let needs_prepare = has_commit
+            || (!panel.instances.is_empty() && (panel.needs_rerender || panel.renderer.is_none()));
+        if !needs_prepare {
+            return Ok(());
+        }
+        if !has_commit {
+            self.ensure_panel_renderer(panel)?;
+        }
+        let Some(renderer) = panel.renderer.as_mut() else {
+            return Ok(());
+        };
+        let device = self.ctx.device();
+        let queue = self.ctx.queue();
+        let viewport = (panel.width, panel.height);
+        let _ranges = renderer.prepare_lists(
+            device,
+            queue,
+            panel.atlas.atlas_mut(),
+            &[panel.instances.as_slice()],
+            viewport,
+        );
+        renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
+        Ok(())
+    }
+
     pub(super) fn encode_desktop_interleaved(
         &mut self,
         panel: &mut MemfdPanelSurface,
@@ -142,28 +172,14 @@ impl PanelFrame<'_> {
             panel.last_glass = commit.glass;
             panel.last_wants_next_frame = commit.wants_next_frame;
         }
-        let device = self.ctx.device();
-        let queue = self.ctx.queue();
-        let viewport = (panel.width, panel.height);
-        if let Some(renderer) = panel.renderer.as_mut()
-            && has_commit
-        {
-            let _ranges = renderer.prepare_lists(
-                device,
-                queue,
-                panel.atlas.atlas_mut(),
-                &[panel.instances.as_slice()],
-                viewport,
-            );
-            renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
-        }
+        self.prepare_desktop_renderer(panel, has_commit)?;
         let instance_count = u32::try_from(panel.instances.len()).unwrap_or(u32::MAX);
         mesh_host.render_desktop_panel(
             crate::desktop_mesh::DesktopPanelDrawTarget {
                 ctx: self.ctx,
                 encoder,
                 target_view: panel.target.render_view(),
-                viewport,
+                viewport: (panel.width, panel.height),
                 renderer: panel.renderer.as_ref(),
                 instance_count,
                 clear_root: true,

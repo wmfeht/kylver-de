@@ -66,6 +66,50 @@ struct MeshDrawCtx<'a> {
     entry: &'a RetainedMeshEntry,
 }
 
+#[derive(Default)]
+struct GroupDispatchState {
+    stack: Vec<GroupFrame>,
+    skip_depth: usize,
+}
+
+fn consume_skipped_range(skip_depth: &mut usize, kind: DrawRangeKind) -> bool {
+    if *skip_depth == 0 {
+        return false;
+    }
+    match kind {
+        DrawRangeKind::GroupPush => *skip_depth += 1,
+        DrawRangeKind::GroupPop => *skip_depth -= 1,
+        DrawRangeKind::Mesh | DrawRangeKind::RuneRange => {}
+    }
+    true
+}
+
+#[cfg(test)]
+fn step_group_skip(depths: &mut (usize, usize), kind: DrawRangeKind, skip: bool) {
+    if consume_skipped_range(&mut depths.1, kind) {
+        return;
+    }
+    match kind {
+        DrawRangeKind::GroupPush if skip => depths.1 += 1,
+        DrawRangeKind::GroupPush => depths.0 += 1,
+        DrawRangeKind::GroupPop => depths.0 = depths.0.saturating_sub(1),
+        DrawRangeKind::Mesh | DrawRangeKind::RuneRange => {}
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+pub(super) fn simulate_group_skip_depth(
+    kinds: &[DrawRangeKind],
+    skip_at: &[usize],
+) -> (usize, usize) {
+    let mut depths = (0_usize, 0_usize);
+    for (idx, &kind) in kinds.iter().enumerate() {
+        step_group_skip(&mut depths, kind, skip_at.contains(&idx));
+    }
+    depths
+}
+
 impl DesktopMeshHost {
     pub fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
         let device = ctx.device();
@@ -108,13 +152,13 @@ impl DesktopMeshHost {
             self.draw_flat_meshes_then_rune(&mut target, plane);
             return;
         }
-        let mut stack: Vec<GroupFrame> = Vec::new();
+        let mut dispatch = GroupDispatchState::default();
         for widget in plane.widgets() {
             let slice = widget_draw_slice(widget, plane);
-            self.draw_widget_ranges(&mut target, (widget, slice, plane.meshes()), &mut stack);
+            self.draw_widget_ranges(&mut target, (widget, slice, plane.meshes()), &mut dispatch);
         }
-        while let Some(frame) = stack.pop() {
-            self.composite_group_to_parent(&mut target, &stack, frame);
+        while let Some(frame) = dispatch.stack.pop() {
+            self.composite_group_to_parent(&mut target, &dispatch.stack, frame);
         }
     }
 
@@ -159,7 +203,7 @@ impl DesktopMeshHost {
             &[DesktopDrawRangeRecord],
             &[RetainedMeshEntry],
         ),
-        stack: &mut Vec<GroupFrame>,
+        dispatch: &mut GroupDispatchState,
     ) {
         let (widget, slice, meshes) = args;
         if (widget.flags & WIDGET_FLAG_VISIBLE) == 0 {
@@ -172,7 +216,7 @@ impl DesktopMeshHost {
                 remaining_in_widget: &slice[idx + 1..],
                 meshes,
             };
-            self.dispatch_draw_range(target, ctx, stack);
+            self.dispatch_draw_range(target, ctx, dispatch);
         }
     }
 
@@ -180,17 +224,20 @@ impl DesktopMeshHost {
         &mut self,
         target: &mut DesktopPanelDrawTarget<'_>,
         ctx: RangeDrawCtx<'_>,
-        stack: &mut Vec<GroupFrame>,
+        dispatch: &mut GroupDispatchState,
     ) {
+        if consume_skipped_range(&mut dispatch.skip_depth, ctx.rec.kind) {
+            return;
+        }
         match ctx.rec.kind {
-            DrawRangeKind::GroupPush => self.push_group_range(target, &ctx, stack),
+            DrawRangeKind::GroupPush => self.push_group_range(target, &ctx, dispatch),
             DrawRangeKind::GroupPop => {
-                if let Some(frame) = stack.pop() {
-                    self.composite_group_to_parent(target, stack, frame);
+                if let Some(frame) = dispatch.stack.pop() {
+                    self.composite_group_to_parent(target, &dispatch.stack, frame);
                 }
             }
-            DrawRangeKind::Mesh => self.draw_mesh_range(target, &ctx, stack),
-            DrawRangeKind::RuneRange => self.draw_rune_range(target, &ctx, stack),
+            DrawRangeKind::Mesh => self.draw_mesh_range(target, &ctx, &dispatch.stack),
+            DrawRangeKind::RuneRange => self.draw_rune_range(target, &ctx, &dispatch.stack),
         }
     }
 
@@ -198,9 +245,10 @@ impl DesktopMeshHost {
         &mut self,
         target: &mut DesktopPanelDrawTarget<'_>,
         ctx: &RangeDrawCtx<'_>,
-        stack: &mut Vec<GroupFrame>,
+        dispatch: &mut GroupDispatchState,
     ) {
         let Some(scissor) = compute_group_scissor(ctx.rec.clip_rect, target.viewport) else {
+            dispatch.skip_depth += 1;
             return;
         };
         let contains_rune = group_contains_rune_range(ctx.remaining_in_widget);
@@ -209,6 +257,7 @@ impl DesktopMeshHost {
             self.group_pool
                 .acquire_slot(target.ctx.device(), geom.alloc_size.0, geom.alloc_size.1)
         else {
+            dispatch.skip_depth += 1;
             return;
         };
         if let Some(group_target) = self.group_pool.get(slot) {
@@ -218,7 +267,7 @@ impl DesktopMeshHost {
                 "kylver-desktop-group-clear",
             );
         }
-        stack.push(GroupFrame {
+        dispatch.stack.push(GroupFrame {
             slot,
             dst_rect: geom.dst_rect,
             offset: geom.offset,
