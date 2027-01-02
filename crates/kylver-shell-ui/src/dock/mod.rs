@@ -9,6 +9,7 @@ use kylver_protocol::{
 };
 use kylver_services::theme::ThemeService;
 use kylver_shell_core::{CpuPanelRuntime, PanelRuntimeError, WaylandEvent};
+use kylver_tokens::{SemanticTokens, WindowStyleState};
 use rune::{PointerButton, TouchPhase};
 
 mod catalog;
@@ -29,10 +30,22 @@ pub struct DockTheme(Rc<KylverLook>);
 impl DockTheme {
     #[must_use]
     pub fn from_service(theme: &ThemeService) -> Self {
-        let tokens = theme.snapshot().tokens;
-        let mut look = KylverLook::from_tokens(&tokens);
-        if tokens.effects.shell_inherit_decorations {
-            look = look.with_decoration(crate::resolve_shell_decoration_chrome(&tokens));
+        Self::from_tokens(&theme.snapshot().tokens)
+    }
+
+    fn from_tokens(tokens: &SemanticTokens) -> Self {
+        let inherit = tokens.effects.shell_inherit_decorations;
+        let at_rest = inherit && tokens.effects.dock_use_at_rest;
+        let mut look = KylverLook::from_tokens_with_focus(tokens, !at_rest);
+        if inherit {
+            let style = if at_rest {
+                WindowStyleState::AtRest
+            } else {
+                WindowStyleState::Focused
+            };
+            look = look.with_decoration(crate::decoration_bridge::decoration_for_state(
+                tokens, style,
+            ));
         }
         Self(Rc::new(look))
     }

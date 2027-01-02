@@ -32,6 +32,7 @@ const fn stock_effects(spec: EffectsSpec) -> SurfaceEffectsTokens {
         bar_border: true,
         bar_decoration_effects: false,
         shell_inherit_decorations: true,
+        dock_use_at_rest: true,
     }
 }
 

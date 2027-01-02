@@ -9,7 +9,7 @@ return {
 			padding_x = 6,
 			title_align = "left",
 			button_side = "right",
-			buttons = { "maximize", "close" },
+			buttons = { "minimize", "maximize", "close" },
 			button_style = "pills",
 			button_size = 24,
 			button_gap = 4,

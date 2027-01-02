@@ -209,6 +209,72 @@ fn enable_default_inherited_bar_effects(rt: &mut Panel) {
     step_expect_frame(rt, "inherited from Default floating");
 }
 
+fn dock_search_hit(rt: &mut Panel) -> kylver_settings::search_results::SearchResult {
+    use kylver_settings::search::SearchQuery;
+    use kylver_settings::search_results::collect_search_results;
+    rt.inspect_state(|s| {
+        collect_search_results(s, &SearchQuery::parse("dock at rest"))
+            .into_iter()
+            .find(|hit| hit.id == "dock-window-style")
+            .expect("dock window style search result")
+    })
+}
+
+#[test]
+fn dock_window_style_preserves_other_effects_at_narrow_width() {
+    let mut rt = open_appearance_page_at_size((360.0, MIN_HEIGHT));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("dock window style");
+        true
+    });
+    enable_default_inherited_bar_effects(&mut rt);
+    let mut expected = rt.inspect_state(|s| s.theme_snapshot.tokens.effects);
+    assert!(expected.dock_use_at_rest);
+    assert_eq!(dock_search_hit(&mut rt).current_value, "At rest");
+    assert_row_contains_all(
+        &rt,
+        "settings-row-dock-window-style",
+        &["Dock window style", "Focused", "At rest"],
+    );
+    for (index, label) in [(0, "Focused"), (1, "At rest")] {
+        let key = format!("dock-window-style-{index}");
+        let [x, _, w, _] = rt.runtime().presented(&key).expect("segment").0;
+        assert!(x >= 0.0 && x + w <= 360.0);
+        click_control(&mut rt, &key, label);
+        expected.dock_use_at_rest = index == 1;
+        rt.inspect_state(|s| assert_eq!(s.theme_snapshot.tokens.effects, expected));
+        let hit = dock_search_hit(&mut rt);
+        assert_eq!(hit.current_value, label);
+        assert_eq!(hit.focus_key, key);
+    }
+}
+
+#[test]
+fn dock_window_style_shows_saved_choice_and_prerequisite() {
+    let mut rt = open_appearance_page_at_size((360.0, MIN_HEIGHT));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("dock window style");
+        s.patch_effects(SurfaceEffectsOverride {
+            shell_inherit_decorations: Some(false),
+            dock_use_at_rest: Some(false),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "dock prerequisite");
+    let hit = dock_search_hit(&mut rt);
+    assert_eq!(hit.focus_key, "settings-switch-shell-inherit-decorations");
+    let parent = hit.parent.expect("shell inheritance prerequisite");
+    assert!(!parent.satisfied);
+    assert_row_contains_all(
+        &rt,
+        "settings-row-dock-window-style",
+        &["Focused", &parent.reason],
+    );
+    click_control(&mut rt, &hit.focus_key, "enable shell decorations");
+    assert_eq!(dock_search_hit(&mut rt).focus_key, "dock-window-style-0");
+}
+
 fn assert_saved_effect_values(rt: &mut Panel) {
     rt.inspect_state(|s| {
         let fx = &s.theme_snapshot.tokens.effects;

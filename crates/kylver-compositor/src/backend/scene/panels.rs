@@ -766,6 +766,10 @@ fn panel_wants_shadow(
     is_fullscreen_panel: bool,
     is_full_width_bar: bool,
 ) -> bool {
+    // The dock paints the selected window style's shadows into its own frame.
+    if panel.panel_key.starts_with("dock:") {
+        return false;
+    }
     let floating_layer = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay);
     let not_edge_spanning = !is_fullscreen_panel && !is_full_width_bar;
     floating_layer && not_edge_spanning && !is_capture_ui_panel(panel)

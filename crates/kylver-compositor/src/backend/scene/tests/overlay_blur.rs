@@ -260,6 +260,43 @@ fn full_output_overlays_without_chrome_region_never_blur_monitor() {
 }
 
 #[test]
+fn dock_keeps_shelf_blur_without_a_second_shadow() {
+    let output_size = (1280, 720);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let key = "dock:DP-1";
+    let (_surface, panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key,
+            role: PanelRole::Panel,
+            layer: PanelLayer::Top,
+            geom: (0, 288, 1280, 432),
+        },
+    );
+    panel.set_blur_rect(400, 360, 480, 64, 14);
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        3,
+    );
+    let glass = PanelGlassSpec {
+        blur_px: 14,
+        opacity_u8: 153,
+    };
+    let draw = build_spec_for_key(&state, key, glass, output_size);
+    let [shelf] = draw.blur_regions.as_slice() else {
+        panic!("expected one shelf")
+    };
+    assert_eq!(
+        (shelf.blur_px, shelf.opacity_u8),
+        (glass.blur_px, glass.opacity_u8)
+    );
+    assert_eq!((shelf.shadow_radius_px, shelf.shadow_color[3]), (0., 0.));
+}
+
+#[test]
 fn full_output_overlays_with_custom_blur_rect_blur_only_card_with_radius_and_shadow() {
     let output_size = (3840, 2160);
     let (mut display, mut state, conn, mut queue, mut client) =

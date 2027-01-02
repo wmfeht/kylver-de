@@ -338,6 +338,7 @@ fn effects_to_override(e: &crate::tokens::SurfaceEffectsTokens) -> SurfaceEffect
         bar_border: Some(e.bar_border),
         bar_decoration_effects: Some(e.bar_decoration_effects),
         shell_inherit_decorations: Some(e.shell_inherit_decorations),
+        dock_use_at_rest: Some(e.dock_use_at_rest),
     }
 }
 

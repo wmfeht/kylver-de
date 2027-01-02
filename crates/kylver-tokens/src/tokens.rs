@@ -363,6 +363,8 @@ pub struct SurfaceEffectsTokens {
     pub bar_decoration_effects: bool,
     #[serde(default)]
     pub shell_inherit_decorations: bool,
+    #[serde(default = "default_true")]
+    pub dock_use_at_rest: bool,
 }
 
 impl Default for SurfaceEffectsTokens {
@@ -388,6 +390,7 @@ impl SurfaceEffectsTokens {
             bar_border: true,
             bar_decoration_effects: false,
             shell_inherit_decorations: false,
+            dock_use_at_rest: true,
         }
     }
 
@@ -413,6 +416,7 @@ impl SurfaceEffectsTokens {
             bar_border: self.bar_border,
             bar_decoration_effects: self.bar_decoration_effects,
             shell_inherit_decorations: self.shell_inherit_decorations,
+            dock_use_at_rest: self.dock_use_at_rest,
         }
     }
 }

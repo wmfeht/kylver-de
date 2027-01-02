@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+mod appearance;
+mod hover;
+
 use super::*;
 use kylver_protocol::ipc::WindowSummary;
 
@@ -178,7 +181,7 @@ fn menu_and_shelf_produce_memfd_frames_across_scales() {
     }
 }
 
-fn render_menu(dock: Dock) -> image::RgbaImage {
+fn render_dock(dock: Dock) -> image::RgbaImage {
     let mut panel = dock
         .runtime("dock:test".into())
         .expect("create themed panel");
@@ -186,7 +189,11 @@ fn render_menu(dock: Dock) -> image::RgbaImage {
     panel
         .step_frame(0., Default::default())
         .expect("render dock")
-        .expect("menu frame");
+        .expect("dock frame");
+    rasterize(&panel)
+}
+
+fn rasterize(panel: &CpuPanelRuntime<Dock>) -> image::RgbaImage {
     let rt = panel.runtime();
     let el = rt
         .elements()
@@ -209,11 +216,11 @@ fn render_menu(dock: Dock) -> image::RgbaImage {
     .degraded(true);
     let mut buf = vec![0; 800 * 432 * 4];
     let mut target = rune::render::cpu_boot::Target::new(&mut buf, 800, 432);
-    let _ = rune::render::cpu_boot::paint(&scene, &mut target, 1).expect("rasterize menu");
+    let _ = rune::render::cpu_boot::paint(&scene, &mut target, 1).expect("rasterize dock");
     for pixel in buf.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    image::RgbaImage::from_raw(800, 432, buf).expect("menu pixels")
+    image::RgbaImage::from_raw(800, 432, buf).expect("dock pixels")
 }
 
 fn sample_windows() -> Vec<WindowSummary> {
@@ -253,7 +260,7 @@ fn rendered_shelf_matches_hit_region_in_both_themes() {
         } else {
             fixture(sample_windows())
         };
-        dock.look = Rc::new(KylverLook::from_tokens(&tokens));
+        dock.look = DockTheme::from_tokens(&tokens).0;
         let idx = dock
             .items
             .iter()
@@ -261,12 +268,22 @@ fn rendered_shelf_matches_hit_region_in_both_themes() {
             .expect("focused app");
         dock.button(point(&dock, idx), PointerButton::Secondary, true);
         dock.key(&Key::Down);
-        let image = render_menu(dock);
+        let image = render_dock(dock);
         assert_ne!(image.get_pixel(400, 365), image.get_pixel(0, 0));
         if let Some(path) = &dir {
             image
                 .save(path.join(format!("{name}.png")))
                 .expect("save dock");
+            let mut dock = fixture_with_catalog(sample_windows(), Catalog::load());
+            let mut tokens = tokens;
+            tokens.transparency.enabled = Some(true);
+            tokens.transparency.surface_opacity = 0.72;
+            dock.look = DockTheme::from_tokens(&tokens).0;
+            let (x, y) = point(&dock, idx);
+            dock.motion(x, y);
+            render_dock(dock)
+                .save(path.join(format!("{name}-hover.png")))
+                .expect("save tooltip");
         }
     }
 }
@@ -301,7 +318,7 @@ fn menu_actions_are_legible_across_bundled_palettes() {
         let look = KylverLook::from_tokens(&tokens);
         for preferred in [look.text_strong, look.text_danger] {
             let ink = view::menu_ink(&look, preferred);
-            for bg in [look.bg_base, look.bg_elevated] {
+            for bg in [look.bg_overlay, look.bg_elevated] {
                 let ratio = crate::linear_contrast_ratio(ink, bg);
                 assert!(ratio >= 4.5, "{}: {ratio}", tokens.name);
             }

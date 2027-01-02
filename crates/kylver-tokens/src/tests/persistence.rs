@@ -41,6 +41,7 @@ foo = "bar"
     assert_glow(&snap);
     assert_enabled_shadow(&snap.tokens.effects);
     assert_custom_borders(&snap.tokens.effects);
+    assert!(!snap.tokens.effects.dock_use_at_rest);
     assert!(!snap.tokens.motion.animations_enabled);
     assert_eq!(snap.tokens.motion.workspace_slide_gap, 48.0);
 
@@ -161,6 +162,7 @@ fn persist_style_patch(store: &ThemeStore) {
                 bar_border: Some(false),
                 bar_decoration_effects: Some(true),
                 shell_inherit_decorations: Some(true),
+                dock_use_at_rest: Some(false),
                 ..SurfaceEffectsOverride::default()
             }),
             motion: Some(MotionOverride {

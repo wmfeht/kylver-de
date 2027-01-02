@@ -3,6 +3,30 @@
 use super::*;
 
 #[test]
+fn dock_use_at_rest_survives_sparse_updates_and_full_theme_export() {
+    let mut tokens = SemanticTokens::dark_default();
+    assert!(tokens.effects.dock_use_at_rest);
+    for preset in crate::bundled_presets() {
+        assert!(preset.effects.dock_use_at_rest, "{}", preset.name);
+    }
+    for enabled in [false, true] {
+        let mut expected = tokens.effects;
+        expected.dock_use_at_rest = enabled;
+        ThemeOverride::from_toml_str(&format!("[effects]\ndock_use_at_rest = {enabled}"))
+            .expect("parse dock override")
+            .apply_to(&mut tokens);
+        assert_eq!(tokens.effects, expected);
+
+        let payload = toml::to_string(&tokens_to_full_override(&tokens)).expect("serialize theme");
+        let full = ThemeOverride::from_toml_str(&payload).expect("parse theme");
+        assert_eq!(
+            full.effects.expect("effects").dock_use_at_rest,
+            Some(enabled)
+        );
+    }
+}
+
+#[test]
 fn surface_effects_tokens_backwards_compat_and_explicit_toggles() {
     // Legacy [effects] table without explicit toggle/border flags deserializes cleanly.
     let legacy: SurfaceEffectsTokens = toml::from_str(
@@ -22,6 +46,7 @@ glow_spread = 2.0
     assert!(legacy.panel_border);
     assert!(legacy.bar_border);
     assert_legacy_decorations(&legacy);
+    assert!(legacy.dock_use_at_rest);
 
     check_explicit_effects_round_trip();
 

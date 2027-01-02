@@ -148,6 +148,8 @@ pub struct SurfaceEffectsOverride {
     pub bar_decoration_effects: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell_inherit_decorations: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_use_at_rest: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

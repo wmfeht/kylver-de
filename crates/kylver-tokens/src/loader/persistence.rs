@@ -536,6 +536,7 @@ fn merge_effects(table: &mut toml::Table, patch: &ThemeOverride) {
                 "shell_inherit_decorations",
                 effects.shell_inherit_decorations,
             );
+            insert_opt_bool(sub, "dock_use_at_rest", effects.dock_use_at_rest);
         });
     }
 }

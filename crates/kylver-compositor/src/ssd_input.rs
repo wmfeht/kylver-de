@@ -1350,27 +1350,38 @@ mod tests {
     }
 
     #[test]
-    fn minimize_button_dispatches_minimize_without_stashing() {
-        let (_display, state) = create_test_state(Size::new(1280, 720));
-        let id = WindowId(42);
-        let zone = SsdHitZone::ButtonMinimize;
-        let hit = SsdButtonHit {
-            window_id: id,
-            zone,
-            pointer: (100.0, 30.0),
-        };
-        let outcome = left_button_ssd_outcome(&state, hit, SsdNegotiationPolicy::default());
-        assert_eq!(
-            outcome,
-            button_outcome(
+    fn bundled_titlebars_minimize_the_clicked_window_without_stashing() {
+        for pack in ["kylver.default", "kylver.compact", "kylver.left"] {
+            let (_display, mut state) = create_test_state(Size::new(1280, 720));
+            enable_floating_layout(&mut state);
+            state
+                .decoration_registry
+                .set_active(pack)
+                .expect("bundled decoration");
+            let id = add_floating_window(&mut state, Rect::new(100., 80., 480., 320.));
+            let spec = build_ssd_window_spec(&state, id, None).expect("titlebar");
+            let theme = state.theme_store.snapshot();
+            let metrics =
+                SsdMetrics::from_tokens_and_chrome(&theme.tokens, &spec.chrome).without_border();
+            let rect = spec.pose.rect;
+            let layout = compute_titlebar_layout(rect.width, spec.state, &metrics);
+            let button = layout.minimize_button().expect("minimize must fit");
+            let x = rect.x + button.x + button.width * 0.5;
+            let y = rect.y + button.y + button.height * 0.5;
+            let outcome = route_ssd_button_press(&state, x, y, true);
+            let action = Action::SetMinimized {
                 id,
-                zone,
-                Some(Action::SetMinimized {
-                    id,
-                    minimized: true
-                })
-            )
-        );
+                minimized: true,
+            };
+            assert_eq!(
+                outcome,
+                button_outcome(id, SsdHitZone::ButtonMinimize, Some(action.clone())),
+                "{pack}"
+            );
+            state.dispatch(action);
+            let window = state.core.window(id).expect("window");
+            assert!(window.minimized && !window.stashed, "{pack}");
+        }
     }
 
     fn assert_resize_handles(state: &KylverState, win_id: WindowId, rect: Rect) {

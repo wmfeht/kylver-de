@@ -230,6 +230,7 @@ impl SurfaceEffectsOverride {
             &mut target.shell_inherit_decorations,
             self.shell_inherit_decorations,
         );
+        replace_if_set(&mut target.dock_use_at_rest, self.dock_use_at_rest);
     }
 }
 

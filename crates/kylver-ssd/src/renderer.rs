@@ -916,6 +916,7 @@ mod tests {
             for (zone, expected_rect) in [
                 (SsdHitZone::ButtonClose, layout.close_button()),
                 (SsdHitZone::ButtonMaximize, layout.maximize_button()),
+                (SsdHitZone::ButtonMinimize, layout.minimize_button()),
                 (SsdHitZone::ButtonFloat, layout.float_button()),
             ] {
                 let Some(expected) = expected_rect else {
@@ -1339,6 +1340,10 @@ mod tests {
                 (
                     SsdHitZone::ButtonMaximize,
                     tb.maximize_button().expect("maximize"),
+                ),
+                (
+                    SsdHitZone::ButtonMinimize,
+                    tb.minimize_button().expect("minimize"),
                 ),
                 (SsdHitZone::ButtonFloat, tb.float_button().expect("float")),
             ] {

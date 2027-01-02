@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::lock_screen::ensure_hue_contrast;
-use kylver_kit::{IconName, KylverLook};
+use kylver_kit::{IconName, KylverLook, panel_ui::apply_panel_card_border};
+use kylver_shell_core::{TOOLTIP_MAX_WIDTH, tooltip_text_style};
 use rune::{Align, Color, Cx, El, el, text};
 
 use super::{
@@ -15,14 +16,14 @@ fn surface(area: Area, look: &KylverLook) -> El {
         .absolute(area.x, area.y)
         .size(area.w, area.h)
         .radius(radius)
-        .fill(look.transparency.panel_fill(look.bg_base));
-    let card = match look
-        .active_panel_decoration()
-        .and_then(|c| c.border.as_ref())
-    {
-        Some(border) => border.apply_to(base),
-        None => base.border(1., look.border_base),
-    };
+        .fill(look.transparency.panel_fill(look.bg_overlay));
+    let border = look.transparency.frosted_border(look.border_base);
+    let card = apply_panel_card_border(
+        base,
+        (1., border),
+        Some(&look.effects),
+        look.active_panel_decoration(),
+    );
     look.apply_panel_effects(card)
 }
 
@@ -54,7 +55,7 @@ fn artwork(dock: &Dock, index: usize, slot: f32) -> El {
         return el()
             .size(side, side)
             .center()
-            .fill(look.bg_raised)
+            .fill(look.transparency.panel_fill(look.bg_raised))
             .border(1., look.border_base)
             .radius(look.round(5.))
             .child(icon(dock, item, side * 0.75));
@@ -91,31 +92,38 @@ fn tile(dock: &Dock, layout: Layout, i: usize) -> El {
         .absolute(x, 0.)
         .size(layout.slot, HEIGHT)
         .a11y_selected(item.focused);
-    if dock.hover == Some(i) {
-        let fill = el()
-            .absolute(2., 4.)
-            .size(layout.slot - 4., HEIGHT - 8.)
-            .radius(dock.look.round(9.))
-            .fill(dock.look.bg_elevated);
-        tile = tile.child(fill);
-        if let Some(after) = dock.drop_after() {
-            let edge = if after { layout.slot - 1. } else { -1. };
-            tile = tile.child(
-                el().absolute(edge, 12.)
-                    .size(2., HEIGHT - 24.)
-                    .radius(1.)
-                    .fill(dock.look.accent)
-                    .a11y_hidden(),
-            );
-        }
-    }
+    let hovered = dock.hover == Some(i);
+    let highlight = if hovered {
+        dock.look.kit.c.hover
+    } else {
+        Color::TRANSPARENT
+    };
+    let backdrop = el()
+        .absolute(2., 4.)
+        .size(layout.slot - 4., HEIGHT - 8.)
+        .radius(dock.look.round(9.))
+        .fill(highlight)
+        .a11y_hidden();
     let center = el()
         .absolute(0., 0.)
         .size(layout.slot, HEIGHT - 4.)
         .center()
         .child(artwork(dock, i, layout.slot));
-    tile.child(center)
-        .child(marker(item, layout.slot, &dock.look))
+    tile = tile
+        .child(backdrop)
+        .child(center)
+        .child(marker(item, layout.slot, &dock.look));
+    if hovered && let Some(after) = dock.drop_after() {
+        let edge = if after { layout.slot - 1. } else { -1. };
+        tile = tile.child(
+            el().absolute(edge, 12.)
+                .size(2., HEIGHT - 24.)
+                .radius(1.)
+                .fill(dock.look.accent)
+                .a11y_hidden(),
+        );
+    }
+    tile
 }
 
 fn shelf(dock: &Dock, layout: Layout) -> El {
@@ -150,7 +158,7 @@ fn label(name: &str, color: Color, look: &KylverLook) -> El {
 }
 
 pub(super) fn menu_ink(look: &KylverLook, preferred: Color) -> Color {
-    ensure_hue_contrast(look, preferred, &[look.bg_base, look.bg_elevated], 4.5)
+    ensure_hue_contrast(look, preferred, &[look.bg_overlay, look.bg_elevated], 4.5)
 }
 
 fn menu(dock: &Dock, layout: Layout, menu: &super::state::Menu) -> El {
@@ -159,13 +167,13 @@ fn menu(dock: &Dock, layout: Layout, menu: &super::state::Menu) -> El {
     let count = dock.visible_rows(menu.anchor);
     let area = layout.popup(menu.anchor, count);
     let mut panel = surface(area, look)
-        .fill(look.bg_base)
+        .key("dock-menu")
         .role("menu")
         .label(item.label.clone());
     let focus = ensure_hue_contrast(
         look,
         look.text_accent,
-        &[look.bg_base, look.bg_elevated],
+        &[look.bg_overlay, look.bg_elevated],
         3.,
     );
     for (index, row) in item.rows.iter().enumerate().skip(menu.first).take(count) {
@@ -184,7 +192,7 @@ fn menu(dock: &Dock, layout: Layout, menu: &super::state::Menu) -> El {
             .px(PAD);
         if menu.selected == Some(index) {
             button = button
-                .fill(look.bg_elevated)
+                .fill(look.transparency.panel_fill(look.bg_elevated))
                 .border(1., focus)
                 .radius(look.round(5.));
         }
@@ -204,20 +212,37 @@ pub fn view(dock: &Dock, _cx: &mut Cx<Dock>) -> El {
         .as_deref()
         .or_else(|| dock.hover.map(|i| dock.items[i].label.as_str()));
     let Some(message) = message else { return root };
-    let mut area = layout.popup(dock.hover.unwrap_or(layout.range.0), 1);
-    area.h = ROW;
-    area.y = layout.shelf.y - PAD - ROW;
-    let tip = surface(area, &dock.look)
-        .fill(dock.look.bg_base)
+    root.child(tooltip(dock, layout, message))
+}
+
+fn tooltip(dock: &Dock, layout: Layout, message: &str) -> El {
+    let look = &dock.look;
+    let font = tooltip_text_style(look.font_scale(), Some(&look.families.sans));
+    let palette = crate::tooltip::resolve_tooltip_palette(look);
+    let line = message.replace(['\r', '\n'], " ");
+    let (width, height) = rune::text::measure(&line, &[], font, None);
+    let anchor = dock.hover.unwrap_or(layout.range.0);
+    let area = layout.above(
+        anchor,
+        (width.ceil() + 2. * PAD + 2.).min(TOOLTIP_MAX_WIDTH),
+        height.ceil() + 8.,
+    );
+    el().key("dock-tooltip")
+        .role("tooltip")
+        .label(line.clone())
+        .absolute(area.x, area.y)
+        .size(area.w, area.h)
+        .radius(look.round(5.))
+        .fill(palette.bg)
         .center()
         .px(PAD)
         .child(
-            label(
-                message,
-                menu_ink(&dock.look, dock.look.text_strong),
-                &dock.look,
-            )
-            .align(Align::Center),
-        );
-    root.child(tip)
+            text(&line)
+                .w_full()
+                .min_w(0.)
+                .font(font)
+                .color(palette.fg)
+                .align(Align::Center)
+                .ellipsis("…"),
+        )
 }

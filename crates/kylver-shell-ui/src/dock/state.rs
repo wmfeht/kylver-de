@@ -58,13 +58,16 @@ impl Layout {
     }
 
     pub fn popup(&self, anchor: usize, rows: usize) -> Area {
+        self.above(anchor, 232., rows as f32 * ROW + 2. * PAD)
+    }
+
+    pub fn above(&self, anchor: usize, width: f32, h: f32) -> Area {
         let center = self.item_x(anchor) + self.slot / 2.;
-        let h = rows as f32 * ROW + 2. * PAD;
         let available = self.shelf.w + 2. * self.shelf.x;
-        let w = 232_f32.min((available - 2. * PAD).max(1.));
+        let w = width.min((available - 2. * PAD).max(1.));
         Area {
             x: (center - w / 2.)
-                .clamp(0., (available - w - PAD).max(0.))
+                .clamp(PAD, (available - w - PAD).max(PAD))
                 .round(),
             y: self.shelf.y - PAD - h,
             w,

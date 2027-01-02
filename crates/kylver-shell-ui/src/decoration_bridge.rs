@@ -10,10 +10,17 @@ use kylver_tokens::{
 
 #[must_use]
 pub fn resolve_shell_decoration_chrome(tokens: &SemanticTokens) -> Option<ShellDecorationChrome> {
+    decoration_for_state(tokens, WindowStyleState::Focused)
+}
+
+pub(crate) fn decoration_for_state(
+    tokens: &SemanticTokens,
+    state: WindowStyleState,
+) -> Option<ShellDecorationChrome> {
     let animations_enabled = tokens.motion.normalized().animations_enabled;
     let outer_base = tokens.window_outer_base_radius();
     let corner_radius = Some(tokens.scaled_radius(outer_base).max(0.0));
-    let resolved = resolve_window_style(WindowStyleState::Focused, tokens);
+    let resolved = resolve_window_style(state, tokens);
 
     Some(ShellDecorationChrome {
         pack_id: "window_styles".to_owned(),

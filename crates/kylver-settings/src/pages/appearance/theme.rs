@@ -21,7 +21,7 @@ use crate::host::{ThemeCatalogEntry, format_theme_display_name};
 use crate::pages::linked::{self, LinkNav, LinkTarget};
 use crate::pages::tone::tone_selector;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::{HitSpec, SearchResult};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState, ThemeFilter};
 
 const CURRENT_THEME_META: SearchMeta = SearchMeta::new(
@@ -54,6 +54,15 @@ const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
     "Use the Focused border, glow and shadow for bar widgets, panels, menus and notifications.",
     "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow focused",
 );
+const DOCK_STYLE_META: SearchMeta = SearchMeta::new(
+    "dock-window-style",
+    "Dock window style",
+    "Choose which window style supplies the dock’s border, glow and shadow.",
+    "focused at rest inactive unfocused shell decorations",
+);
+const DOCK_STYLES: [&str; 2] = ["Focused", "At rest"];
+const DOCK_PREREQUISITE: &str =
+    "Turn on “Apply decorations to shell surfaces” to use this style on the dock.";
 const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
     "appearance-bar-decoration-effects",
     "Bar shadow and glow",
@@ -73,11 +82,15 @@ const THEME_METAS: &[SearchMeta] = &[
     WALLPAPER_META,
     DECORATION_META,
     SHELL_INHERIT_META,
+    DOCK_STYLE_META,
     BAR_DECORATION_META,
 ];
 
 pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     let mut hits = Vec::new();
+    if DOCK_STYLE_META.matches(query) {
+        hits.push(dock_style_hit(&state.theme_snapshot.tokens));
+    }
     if BAR_DECORATION_META.matches(query) {
         let summary = linked::bar_shadow_glow_summary(state);
         hits.push(SearchResult::from_spec(HitSpec {
@@ -127,7 +140,7 @@ pub(super) fn theme_card_section(
         rows.push(Some(decoration(state, look, menu_layer)));
     }
 
-    if SHELL_INHERIT_META.matches(query) {
+    if SHELL_INHERIT_META.matches(query) || DOCK_STYLE_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             SHELL_INHERIT_META.row_spec().indented(),
@@ -141,7 +154,63 @@ pub(super) fn theme_card_section(
         )));
     }
 
+    if DOCK_STYLE_META.matches(query) {
+        rows.push(Some(dock_style_row(look, tokens)));
+    }
+
     group_card(look, rows)
+}
+
+fn dock_style_hit(tokens: &SemanticTokens) -> SearchResult {
+    let enabled = tokens.effects.shell_inherit_decorations;
+    let index = usize::from(tokens.effects.dock_use_at_rest);
+    SearchResult::from_spec(HitSpec {
+        id: DOCK_STYLE_META.id.to_owned(),
+        page: SettingsPage::Appearance,
+        destination: "Appearance · Window decoration pack".into(),
+        title: DOCK_STYLE_META.label.to_owned(),
+        current_value: DOCK_STYLES[index].to_owned(),
+        scroll_key: format!("settings-row-{}", DOCK_STYLE_META.id),
+        focus_key: format!("{}-{index}", DOCK_STYLE_META.id),
+    })
+    .with_parent(ParentDependency {
+        label: SHELL_INHERIT_META.label,
+        satisfied: enabled,
+        state_label: on_off(enabled).into(),
+        reason: DOCK_PREREQUISITE.into(),
+        scroll_key: format!("settings-row-{}", SHELL_INHERIT_META.id),
+        focus_key: format!("settings-switch-{}", SHELL_INHERIT_META.id),
+    })
+}
+
+fn dock_style_row(look: &KylverLook, tokens: &SemanticTokens) -> El {
+    let selected = usize::from(tokens.effects.dock_use_at_rest);
+    let mut spec = DOCK_STYLE_META.row_spec().indented();
+    if !tokens.effects.shell_inherit_decorations {
+        spec.description = DOCK_PREREQUISITE;
+        return option_row(
+            look,
+            spec,
+            badge_pill(look, DOCK_STYLES[selected], BadgeTone::Muted),
+        );
+    }
+    let choices = DOCK_STYLES
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let pick: PickHandler = Rc::new(move |s, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    dock_use_at_rest: Some(index == 1),
+                    ..SurfaceEffectsOverride::default()
+                });
+            });
+            (label, index == selected, pick)
+        })
+        .collect();
+    let control = segmented_toggles(look, DOCK_STYLE_META.id, choices)
+        .role("group")
+        .label(DOCK_STYLE_META.label);
+    option_row(look, spec, control)
 }
 
 pub(super) fn bar_shadow_glow_section(
