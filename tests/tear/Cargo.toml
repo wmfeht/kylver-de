@@ -1,23 +1,103 @@
-[package]
-name = "kylver-tear-models"
+# SPDX-License-Identifier: MIT
+
+# Separate from the root workspace so tear-host stays out of the production Cargo.lock and cargo deny.
+[workspace]
+resolver = "3"
+members = [
+    "compositor",
+    "core",
+    "portal-capture",
+    "ui",
+    "wayland-core",
+    "wayland-input",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
-[workspace]
-
-[dependencies]
+[workspace.dependencies]
 kylver-broker = { path = "../../crates/kylver-broker" }
+kylver-compositor = { path = "../../crates/kylver-compositor" }
 kylver-core = { path = "../../crates/kylver-core" }
+kylver-gpu = { path = "../../crates/kylver-gpu" }
+kylver-kit = { path = "../../crates/kylver-kit" }
 kylver-luau = { path = "../../crates/kylver-luau" }
+kylver-portal = { path = "../../crates/kylver-portal" }
 kylver-protocol = { path = "../../crates/kylver-protocol" }
 kylver-services = { path = "../../crates/kylver-services" }
+kylver-settings = { path = "../../crates/kylver-settings" }
+kylver-shell-core = { path = "../../crates/kylver-shell-core" }
+kylver-shell-ui = { path = "../../crates/kylver-shell-ui" }
+kylver-ssd = { path = "../../crates/kylver-ssd" }
 kylver-tokens = { path = "../../crates/kylver-tokens" }
+
+ash = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+moxcms = "0.8"
+pipewire = "0.9"
+png = "0.18"
+reis = { version = "0.7", features = ["tokio"] }
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "svg", "retained-paint"] }
+rustix = { version = "1.1", default-features = false, features = ["event", "fs", "net", "pipe", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "backend_drm",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "xwayland",
+] }
 tear-host = { git = "https://github.com/anomalyco/tear", tag = "v0.3.1" }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.rune]
+opt-level = 0
+
+[profile.dev.package.rune-kit]
+opt-level = 0
+
+[profile.dev.package.smithay]
+opt-level = 0
+
+[profile.dev.package.kylver-compositor]
+opt-level = 0
+
+[profile.dev.package.kylver-gpu]
+opt-level = 0
+
+[profile.dev.package.kylver-kit]
+opt-level = 0
+
+[profile.dev.package.kylver-portal]
+opt-level = 0
+
+[profile.dev.package.kylver-settings]
+opt-level = 0
+
+[profile.dev.package.kylver-shell-core]
+opt-level = 0
+
+[profile.dev.package.kylver-shell-ui]
+opt-level = 0
+
+[profile.dev.package.kylver-ssd]
+opt-level = 0

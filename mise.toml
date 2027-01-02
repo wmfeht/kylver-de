@@ -120,7 +120,7 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear/Cargo.toml
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-models
 target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-models" "$@"
 '''
@@ -131,8 +131,8 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear-ui/Cargo.toml
-target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-ui/target}"
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-ui
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-ui" "$@"
 '''
 
@@ -142,8 +142,8 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear-compositor/Cargo.toml
-target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-compositor/target}"
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-compositor
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-compositor" "$@"
 '''
 
@@ -153,8 +153,8 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear-wayland-core/Cargo.toml
-target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-wayland-core/target}"
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-wayland-core
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-wayland-core" "$@"
 '''
 
@@ -164,8 +164,8 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear-wayland-input/Cargo.toml
-target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-wayland-input/target}"
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-wayland-input
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-wayland-input" "$@"
 '''
 
@@ -175,22 +175,25 @@ raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --manifest-path tests/tear-portal-capture/Cargo.toml
-target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-portal-capture/target}"
+cargo build --manifest-path tests/tear/Cargo.toml -p kylver-tear-portal-capture
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
 tear test --host "${target_dir}/debug/kylver-tear-portal-capture" "$@"
 '''
 
 [tasks.test-tear-all]
 description = "Run all Tear model-based test suites across the entire repository"
-depends = [
-  "test-tear",
-  "test-tear-ui",
-  "test-tear-compositor",
-  "test-tear-wayland-core",
-  "test-tear-wayland-input",
-  "test-tear-portal-capture",
-]
-
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear/Cargo.toml --workspace
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear/target}"
+status=0
+for suite in models ui compositor wayland-core wayland-input portal-capture; do
+  echo "==> kylver-tear-${suite}"
+  tear test --host "${target_dir}/debug/kylver-tear-${suite}" || status=$?
+done
+exit "$status"
+'''
 [tasks.deny]
 description = "Check crate layering rules, licenses, advisories, and sources"
 run = "cargo deny --all-features --workspace check"

@@ -106,7 +106,7 @@ available:
 ```bash
 mise run test-compositor      # headless Wayland compositor integration tests
 mise run test-harness         # headless Rune shell/bar/widget integration tests
-mise run test-tear-all        # Tear model-based suites (core, shell/UI, compositor/GPU)
+mise run test-tear-all        # Tear model-based suites (core, shell/UI, compositor/GPU, Wayland, portals)
 ```
 
 For full packaging and login-session verification:

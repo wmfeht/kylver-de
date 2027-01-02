@@ -1,0 +1,27 @@
+[package]
+name = "kylver-tear-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+image.workspace = true
+kylver-compositor.workspace = true
+kylver-core.workspace = true
+kylver-gpu.workspace = true
+kylver-luau.workspace = true
+kylver-protocol = { workspace = true, features = ["client", "server"] }
+kylver-ssd.workspace = true
+kylver-tokens.workspace = true
+moxcms.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smithay.workspace = true
+tear-host.workspace = true
+tempfile.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
