@@ -6,6 +6,7 @@ use rune::Color;
 use crate::lock_screen::{composite_srgb_over, linear_contrast_ratio};
 
 pub const MIN_TEXT_CONTRAST_RATIO: f32 = 4.5;
+pub const MIN_NON_TEXT_CONTRAST_RATIO: f32 = 3.0;
 pub const MIN_HIT_TARGET_PX: f32 = 24.0;
 pub const EDITOR_ACTION_HEIGHT_PX: f32 = 32.0;
 pub const EDITOR_HANDLE_SIZE_PX: f32 = 24.0;
@@ -33,11 +34,17 @@ impl DesktopChromePalette {
         let base = opaque(look.bg_base);
         let raised = opaque(look.bg_raised);
         let elevated = opaque(look.bg_elevated);
-        let text_strong = ensure_contrast(look.text_strong, elevated, look.text_strong);
-        let text_base = ensure_contrast(look.text_base, raised, text_strong);
-        let text_muted = ensure_contrast(look.text_muted, elevated, text_base);
-        let text_danger = ensure_contrast(look.text_danger, elevated, text_strong);
-        let border_focus = opaque(look.border_accent);
+        let bgs = [raised, elevated];
+        let text_strong = ensure_contrast_on_all(look.text_strong, &bgs, look.text_strong);
+        let text_base = ensure_contrast_on_all(look.text_base, &bgs, text_strong);
+        let text_muted = ensure_contrast_on_all(look.text_muted, &bgs, text_base);
+        let text_danger = ensure_contrast_on_all(look.text_danger, &bgs, text_strong);
+        let border_focus = ensure_ratio_on_all(
+            look.border_accent,
+            &bgs,
+            text_strong,
+            MIN_NON_TEXT_CONTRAST_RATIO,
+        );
 
         Self {
             canvas_scrim: Color {
@@ -66,20 +73,48 @@ pub fn opaque(c: Color) -> Color {
     Color { a: 1.0, ..c }
 }
 
+fn passes_all(ink: Color, backgrounds: &[Color], min_ratio: f32) -> bool {
+    backgrounds.iter().all(|bg| {
+        let eff_bg = composite_srgb_over(*bg, Color::BLACK);
+        linear_contrast_ratio(ink, eff_bg) >= min_ratio
+    })
+}
+
+fn min_ratio_across(ink: Color, backgrounds: &[Color]) -> f32 {
+    backgrounds
+        .iter()
+        .map(|bg| {
+            let eff_bg = composite_srgb_over(*bg, Color::BLACK);
+            linear_contrast_ratio(ink, eff_bg)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
 #[must_use]
 pub fn ensure_contrast(preferred: Color, bg: Color, fallback: Color) -> Color {
-    let eff_bg = composite_srgb_over(bg, Color::BLACK);
+    ensure_ratio_on_all(preferred, &[bg], fallback, MIN_TEXT_CONTRAST_RATIO)
+}
+
+#[must_use]
+pub fn ensure_contrast_on_all(preferred: Color, backgrounds: &[Color], fallback: Color) -> Color {
+    ensure_ratio_on_all(preferred, backgrounds, fallback, MIN_TEXT_CONTRAST_RATIO)
+}
+
+fn ensure_ratio_on_all(
+    preferred: Color,
+    backgrounds: &[Color],
+    fallback: Color,
+    min_ratio: f32,
+) -> Color {
     let pref = opaque(preferred);
-    if linear_contrast_ratio(pref, eff_bg) >= MIN_TEXT_CONTRAST_RATIO {
+    if passes_all(pref, backgrounds, min_ratio) {
         return pref;
     }
     let fb = opaque(fallback);
-    if linear_contrast_ratio(fb, eff_bg) >= MIN_TEXT_CONTRAST_RATIO {
+    if passes_all(fb, backgrounds, min_ratio) {
         return fb;
     }
-    let white = linear_contrast_ratio(Color::WHITE, eff_bg);
-    let black = linear_contrast_ratio(Color::BLACK, eff_bg);
-    if white >= black {
+    if min_ratio_across(Color::WHITE, backgrounds) >= min_ratio_across(Color::BLACK, backgrounds) {
         Color::WHITE
     } else {
         Color::BLACK

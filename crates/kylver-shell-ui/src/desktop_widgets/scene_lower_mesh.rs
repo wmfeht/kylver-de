@@ -7,11 +7,14 @@ use kylver_core::desktop_widgets::mesh_solve::RasterOptions;
 use kylver_luau::desktop::DesktopPaint;
 use kylver_protocol::desktop_widgets::{DesktopMeshRecord, MeshPointWire, WireRect};
 
+pub const MAX_CACHED_MESH_TILES: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedMeshTile {
     pub width: u32,
     pub height: u32,
     pub revision: u64,
+    pub opacity_bits: u32,
     pub rgba: Vec<u8>,
 }
 
@@ -35,6 +38,7 @@ pub struct MeshWireRequest {
 #[derive(Debug, Clone, Default)]
 pub struct CpuMeshTileCache {
     tiles: BTreeMap<String, CachedMeshTile>,
+    insertion_order: Vec<String>,
 }
 
 impl CpuMeshTileCache {
@@ -49,26 +53,32 @@ impl CpuMeshTileCache {
     ) -> Result<&CachedMeshTile, String> {
         let clamped_w = req.size.0.clamp(1, MAX_RASTER_DIM);
         let clamped_h = req.size.1.clamp(1, MAX_RASTER_DIM);
+        let opacity = req.opacity.clamp(0.0, 1.0);
+        let opacity_bits = opacity.to_bits();
         let needs_raster = self.tiles.get(req.key).is_none_or(|tile| {
-            tile.revision != req.revision || tile.width != clamped_w || tile.height != clamped_h
+            tile.revision != req.revision
+                || tile.width != clamped_w
+                || tile.height != clamped_h
+                || tile.opacity_bits != opacity_bits
         });
         if needs_raster {
             let opts = RasterOptions {
                 width: clamped_w,
                 height: clamped_h,
-                opacity: req.opacity.clamp(0.0, 1.0),
+                opacity,
                 dither: false,
             };
             let rgba = req
                 .grid
                 .rasterize_rgba8(opts)
                 .map_err(|err| format!("mesh rasterize failed: {err:?}"))?;
-            self.tiles.insert(
+            self.insert_bounded(
                 req.key.to_owned(),
                 CachedMeshTile {
                     width: clamped_w,
                     height: clamped_h,
                     revision: req.revision,
+                    opacity_bits,
                     rgba,
                 },
             );
@@ -76,8 +86,19 @@ impl CpuMeshTileCache {
         Ok(self.tiles.get(req.key).expect("tile just inserted"))
     }
 
+    fn insert_bounded(&mut self, key: String, tile: CachedMeshTile) {
+        self.insertion_order.retain(|existing| existing != &key);
+        while self.tiles.len() >= MAX_CACHED_MESH_TILES && !self.insertion_order.is_empty() {
+            let oldest = self.insertion_order.remove(0);
+            self.tiles.remove(&oldest);
+        }
+        self.insertion_order.push(key.clone());
+        self.tiles.insert(key, tile);
+    }
+
     pub fn retain_keys(&mut self, keep: impl Fn(&str) -> bool) {
         self.tiles.retain(|k, _| keep(k));
+        self.insertion_order.retain(|k| self.tiles.contains_key(k));
     }
 
     #[must_use]

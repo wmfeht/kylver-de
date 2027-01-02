@@ -11,8 +11,8 @@ use super::config::{DesktopWidgetsConfig, load_config};
 use super::coordinator_commands::handle_control_command;
 use super::coordinator_lifecycle::{
     compute_output_input_region, enter_focus, exit_focus_restore_prior, reconcile_output_surfaces,
-    record_instance_fault, retry_placement, schedule_hot_reload, swap_candidate_generation,
-    take_due_hot_reloads,
+    record_instance_fault, restore_after_unlock, retry_placement, schedule_hot_reload,
+    swap_candidate_generation, take_due_hot_reloads,
 };
 use super::coordinator_types::{
     ControlCommand, CoordinatorPaths, CoordinatorState, DesktopPlaneMode, ResourceFootprint,
@@ -130,11 +130,13 @@ impl DesktopWidgetCoordinator {
         self.state.locked = locked;
         if locked {
             self.state.focus = None;
+            self.state.policy.set_locked(true);
             let ids: Vec<String> = self.state.instances.keys().cloned().collect();
             for id in ids {
-                self.state.policy.disable_placement(&id);
                 self.state.inbound.unregister_placement(&id);
             }
+        } else {
+            restore_after_unlock(&mut self.state);
         }
         reconcile_output_surfaces(&mut self.state);
     }
@@ -279,5 +281,46 @@ impl DesktopWidgetCoordinator {
             .packages
             .get(plugin_id)
             .map(|p| p.dir.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_live_instance_for_test(
+        &mut self,
+        inst: super::coordinator_types::LiveWidgetInstance,
+    ) {
+        let id = inst.placement_id.clone();
+        let gen_id = inst.generation;
+        self.state.policy.activate_placement(&id, gen_id);
+        self.state.instances.insert(id, inst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_record_for_test(
+        &self,
+        placement_id: &str,
+        rule_id: &str,
+    ) -> Option<&crate::desktop_permissions::GrantRecord> {
+        self.state.grants.record(placement_id, rule_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_len_for_test(&self, placement_id: &str) -> Option<usize> {
+        self.state
+            .instances
+            .get(placement_id)
+            .map(|i| i.instance.queued_len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_fresh_snapshot_for_test(&self, placement_id: &str) -> bool {
+        self.state
+            .instances
+            .get(placement_id)
+            .is_some_and(|i| i.needs_fresh_snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_inbound_action_for_test(&self, placement_id: &str, action: &str) -> bool {
+        self.state.inbound.has_action(placement_id, action)
     }
 }

@@ -7,12 +7,14 @@ use kylver_core::desktop_widgets::color::Rgba;
 use kylver_core::desktop_widgets::mesh::MAX_RASTER_DIM;
 use kylver_kit::look::KylverLook;
 use kylver_luau::desktop::{
-    DesktopNode, DesktopNodeKind, DesktopPaint, DesktopScene, InteractiveKind,
+    DesktopNode, DesktopNodeKind, DesktopPaint, DesktopScene, EaseKind, InteractiveKind,
+    TrackLoopDirection,
 };
 use kylver_protocol::desktop_widgets::{
     DesktopDrawRangeRecord, DesktopMeshRecord, DesktopSceneHeader, DesktopSceneRevision,
-    DesktopTrackRecord, DesktopWidgetRecord, DrawRangeKind, TrackEasingWire, TrackKindWire,
-    TrackPropertyKind, WIDGET_FLAG_INTERACTIVE, WIDGET_FLAG_PRIVATE, WIDGET_FLAG_VISIBLE, WireRect,
+    DesktopTrackRecord, DesktopWidgetRecord, DrawRangeKind, MAX_MESHES_PER_WIDGET,
+    TRACK_FLAG_ALTERNATE, TRACK_FLAG_REVERSE, TrackEasingWire, TrackKindWire, TrackPropertyKind,
+    WIDGET_FLAG_INTERACTIVE, WIDGET_FLAG_PRIVATE, WIDGET_FLAG_VISIBLE, WireRect,
 };
 use rune::Color;
 
@@ -112,7 +114,7 @@ pub fn lower_desktop_scene(
         input.bounds[3].max(0.0),
     );
     ctx.visit_node(&input.scene.root, root_rect, 1.0)?;
-    Ok(ctx.finish(root_rect))
+    ctx.finish(root_rect)
 }
 
 struct HitSpec<'a> {
@@ -158,7 +160,7 @@ struct LowerBuilder<'a, 'b> {
 }
 
 impl LowerBuilder<'_, '_> {
-    fn finish(self, root_rect: WireRect) -> LoweredDesktopScene {
+    fn finish(self, root_rect: WireRect) -> Result<LoweredDesktopScene, String> {
         let mut flags = WIDGET_FLAG_VISIBLE;
         if self.input.interactive {
             flags |= WIDGET_FLAG_INTERACTIVE;
@@ -166,6 +168,12 @@ impl LowerBuilder<'_, '_> {
         if self.input.private {
             flags |= WIDGET_FLAG_PRIVATE;
         }
+        let mesh_count =
+            u32::try_from(self.meshes.len()).map_err(|_| "mesh count overflow".to_owned())?;
+        let track_count =
+            u32::try_from(self.tracks.len()).map_err(|_| "track count overflow".to_owned())?;
+        let draw_range_count = u32::try_from(self.draw_ranges.len())
+            .map_err(|_| "draw range count overflow".to_owned())?;
         let widget = DesktopWidgetRecord {
             placement_slot: self.input.widget_slot,
             placement_id_hash: stable_hash(self.input.placement_id),
@@ -174,7 +182,7 @@ impl LowerBuilder<'_, '_> {
             opacity: self.input.opacity.clamp(0.0, 1.0),
             flags,
             draw_range_start: 0,
-            draw_range_len: self.draw_ranges.len() as u32,
+            draw_range_len: draw_range_count,
             clip_depth: 1,
         };
         let revision = DesktopSceneRevision {
@@ -183,23 +191,23 @@ impl LowerBuilder<'_, '_> {
                 generation: self.input.generation,
                 resource_epoch: 1,
                 widget_count: 1,
-                mesh_count: self.meshes.len() as u32,
-                track_count: self.tracks.len() as u32,
-                draw_range_count: self.draw_ranges.len() as u32,
+                mesh_count,
+                track_count,
+                draw_range_count,
             },
             widgets: vec![widget],
             meshes: self.meshes,
             tracks: self.tracks,
             draw_ranges: self.draw_ranges,
         };
-        LoweredDesktopScene {
+        Ok(LoweredDesktopScene {
             path: self.input.path,
             revision,
             texts: self.texts,
             hits: self.hits,
             accessible_actions: self.accessible_actions,
             compat_tiles: self.compat_tiles,
-        }
+        })
     }
 
     fn visit_node(
@@ -209,9 +217,10 @@ impl LowerBuilder<'_, '_> {
         parent_opacity: f32,
     ) -> Result<(), String> {
         let eff_opacity = (parent_opacity * node.opacity).clamp(0.0, 1.0);
-        let rect = node.box_rect.map_or(parent_rect, |b| {
+        let raw_rect = node.box_rect.map_or(parent_rect, |b| {
             WireRect::new(b[0], b[1], b[2].max(0.0), b[3].max(0.0))
         });
+        let rect = clip_rect(raw_rect, parent_rect);
         self.record_tracks(node);
         if let Some(children) = container_children(&node.kind) {
             let isolate = node.clip || eff_opacity < 0.999;
@@ -270,9 +279,10 @@ impl LowerBuilder<'_, '_> {
                 Ok(())
             }
             other => {
-                if !self.try_record_interactive(&node.key, other, rect) {
+                if !self.try_record_interactive(node, (rect, eff_opacity)) {
                     self.push_rune_range(rect, eff_opacity);
                 }
+                let _ = other;
                 Ok(())
             }
         }
@@ -299,11 +309,23 @@ impl LowerBuilder<'_, '_> {
 
     fn try_record_interactive(
         &mut self,
-        key: &str,
-        kind: &DesktopNodeKind,
-        rect: WireRect,
+        node: &DesktopNode,
+        (rect, eff_opacity): (WireRect, f32),
     ) -> bool {
-        let spec = match kind {
+        let is_control = matches!(
+            node.kind,
+            DesktopNodeKind::Button { .. }
+                | DesktopNodeKind::Toggle { .. }
+                | DesktopNodeKind::Slider { .. }
+        );
+        if !is_control {
+            return false;
+        }
+        if !is_visible_hit(rect, eff_opacity) {
+            return true;
+        }
+        let key = &node.key;
+        let spec = match &node.kind {
             DesktopNodeKind::Button {
                 label,
                 disabled,
@@ -385,14 +407,21 @@ impl LowerBuilder<'_, '_> {
             return Ok(());
         };
         match self.input.path {
-            LoweringPath::Accelerated => self.emit_mesh_wire(paint, &spec),
+            LoweringPath::Accelerated => self.emit_mesh_wire(paint, &spec)?,
             LoweringPath::StaticCompat => self.emit_mesh_compat(grid, &spec)?,
         }
         Ok(())
     }
 
-    fn emit_mesh_wire(&mut self, paint: &DesktopPaint, spec: &PaintSpec<'_>) {
-        let mesh_index = self.meshes.len() as u8;
+    fn emit_mesh_wire(&mut self, paint: &DesktopPaint, spec: &PaintSpec<'_>) -> Result<(), String> {
+        if self.meshes.len() >= MAX_MESHES_PER_WIDGET {
+            return Err(format!(
+                "widget '{}' exceeded maximum of {MAX_MESHES_PER_WIDGET} meshes",
+                self.input.placement_id
+            ));
+        }
+        let mesh_index =
+            u8::try_from(self.meshes.len()).map_err(|_| "mesh index overflow".to_owned())?;
         let wire_req = MeshWireRequest {
             widget_slot: self.input.widget_slot,
             mesh_index,
@@ -413,6 +442,7 @@ impl LowerBuilder<'_, '_> {
                 clip_radius: spec.radius.max(0.0),
             });
         }
+        Ok(())
     }
 
     fn emit_mesh_compat(
@@ -484,31 +514,96 @@ impl LowerBuilder<'_, '_> {
     }
 
     fn record_tracks(&mut self, node: &DesktopNode) {
-        let Some(loop_spec) = &node.loop_track else {
-            return;
-        };
-        let keyframes = loop_spec
-            .keyframes
-            .iter()
-            .map(|kf| kylver_protocol::desktop_widgets::TrackKeyframeWire {
-                offset: kf.offset,
-                value: kf.value,
-            })
-            .collect();
-        self.tracks.push(DesktopTrackRecord {
-            widget_slot: self.input.widget_slot,
-            node_key_hash: stable_hash(&node.key),
-            property_kind: TrackPropertyKind::Opacity,
-            track_kind: TrackKindWire::Loop,
-            start_ms: 0,
-            duration_ms: loop_spec.period_ms.round().max(1.0) as u64,
-            easing: TrackEasingWire::Linear,
-            flags: 0,
-            rest_value: loop_spec.rest,
-            from_value: loop_spec.rest,
-            target_value: loop_spec.rest,
-            keyframes,
-        });
+        let node_key_hash = stable_hash(&node.key);
+        if let Some(loop_spec) = &node.loop_track {
+            let keyframes = loop_spec
+                .keyframes
+                .iter()
+                .map(|kf| kylver_protocol::desktop_widgets::TrackKeyframeWire {
+                    offset: kf.offset,
+                    value: kf.value,
+                })
+                .collect();
+            let flags = match loop_spec.direction {
+                TrackLoopDirection::Forward => 0,
+                TrackLoopDirection::Reverse => TRACK_FLAG_REVERSE,
+                TrackLoopDirection::Alternate => TRACK_FLAG_ALTERNATE,
+            };
+            self.tracks.push(DesktopTrackRecord {
+                widget_slot: self.input.widget_slot,
+                node_key_hash,
+                property_kind: field_to_property_kind(&loop_spec.field),
+                track_kind: TrackKindWire::Loop,
+                start_ms: 0,
+                duration_ms: loop_spec.period_ms.round().max(1.0) as u64,
+                easing: TrackEasingWire::Linear,
+                flags,
+                rest_value: loop_spec.rest,
+                from_value: loop_spec.rest,
+                target_value: loop_spec.rest,
+                keyframes,
+            });
+        }
+        if let Some(tween) = &node.tween {
+            let easing = ease_to_wire(tween.ease);
+            let duration_ms = tween.ms.round().max(1.0) as u64;
+            let start_ms = tween.delay_ms.round().max(0.0) as u64;
+            for field in &tween.fields {
+                self.tracks.push(DesktopTrackRecord {
+                    widget_slot: self.input.widget_slot,
+                    node_key_hash,
+                    property_kind: field_to_property_kind(field),
+                    track_kind: TrackKindWire::Tween,
+                    start_ms,
+                    duration_ms,
+                    easing,
+                    flags: 0,
+                    rest_value: 1.0,
+                    from_value: 0.0,
+                    target_value: 1.0,
+                    keyframes: Vec::new(),
+                });
+            }
+        }
+    }
+}
+
+fn is_visible_hit(rect: WireRect, opacity: f32) -> bool {
+    opacity > 0.0 && rect.width > 0.0 && rect.height > 0.0
+}
+
+fn clip_rect(child: WireRect, parent: WireRect) -> WireRect {
+    let x0 = child.x.max(parent.x);
+    let y0 = child.y.max(parent.y);
+    let x1 = (child.x + child.width).min(parent.x + parent.width);
+    let y1 = (child.y + child.height).min(parent.y + parent.height);
+    WireRect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn field_to_property_kind(field: &str) -> TrackPropertyKind {
+    match field {
+        "opacity" => TrackPropertyKind::Opacity,
+        "translate_x" | "transform.translate_x" => TrackPropertyKind::TranslateX,
+        "translate_y" | "transform.translate_y" => TrackPropertyKind::TranslateY,
+        "scale_x" | "transform.scale_x" => TrackPropertyKind::ScaleX,
+        "scale_y" | "transform.scale_y" => TrackPropertyKind::ScaleY,
+        "rotate_deg" | "transform.rotate_deg" => TrackPropertyKind::RotateDeg,
+        "fill.points" | "mesh_points" => TrackPropertyKind::MeshPoints,
+        "start_deg" => TrackPropertyKind::ArcStartDeg,
+        "end_deg" => TrackPropertyKind::ArcEndDeg,
+        "trim_start" => TrackPropertyKind::TrimStart,
+        "trim_end" => TrackPropertyKind::TrimEnd,
+        _ => TrackPropertyKind::Opacity,
+    }
+}
+
+const fn ease_to_wire(ease: EaseKind) -> TrackEasingWire {
+    match ease {
+        EaseKind::Linear => TrackEasingWire::Linear,
+        EaseKind::EaseIn => TrackEasingWire::EaseIn,
+        EaseKind::EaseOut => TrackEasingWire::EaseOut,
+        EaseKind::EaseInOut => TrackEasingWire::EaseInOut,
+        EaseKind::Spring => TrackEasingWire::Spring,
     }
 }
 

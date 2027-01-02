@@ -14,15 +14,14 @@ use kylver_services::{
     SystemPamAuthenticator, ThemeService,
 };
 use kylver_shell_core::{
-    CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, CoordinatorPaths, DEFAULT_OUTPUT_HEIGHT,
-    DEFAULT_OUTPUT_WIDTH, DesktopWidgetCoordinator, DisplayCutouts, ExtensionEventGuard,
-    ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    LockRuntimeConfig, LockerMediaRuntime, NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker,
-    OSD_HUD_SURFACE_ID, RealHostBridge, ShellComponent, ShellDispatcher, ShellHost, SurfaceContext,
-    TOOLTIP_SURFACE_ID, collect_desktop_extension_ids, default_config_path,
-    default_grants_store_path, discover_bundled_extensions_dir, discover_user_extensions_dir,
-    is_desktop_widgets_disabled_from_env, spawn_extension_hot_reload_with_bridge,
-    sync_shell_config_to_extensions, wire_service_events_to_extensions,
+    CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
+    DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, LockerMediaRuntime,
+    NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker, OSD_HUD_SURFACE_ID, RealHostBridge,
+    ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, TOOLTIP_SURFACE_ID,
+    collect_desktop_extension_ids, discover_bundled_extensions_dir, discover_user_extensions_dir,
+    spawn_extension_hot_reload_with_bridge, sync_shell_config_to_extensions,
+    wire_service_events_to_extensions,
 };
 #[cfg(test)]
 use kylver_shell_core::{HDR_POPOVER_SURFACE_ID, PanelDriver};
@@ -39,6 +38,7 @@ use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod desktop_widgets;
 mod search_providers_watch;
 
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -513,22 +513,6 @@ fn finish_search_provider_setup(
     }
 }
 
-fn attach_desktop_widgets(cli: &Cli, host: &mut ShellHost) {
-    if is_desktop_widgets_disabled_from_env(cli.no_desktop_widgets) || cli.no_watchers {
-        return;
-    }
-    let coord = DesktopWidgetCoordinator::from_paths(
-        false,
-        CoordinatorPaths {
-            config_path: default_config_path(),
-            grants_path: default_grants_store_path(),
-            bundled_dir: discover_bundled_extensions_dir(),
-            user_dir: discover_user_extensions_dir(),
-        },
-    );
-    host.set_desktop_widgets(Arc::new(Mutex::new(coord)));
-}
-
 fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let (hub, temp_cfg_guard) = build_service_hub(cli)?;
     let cutouts = load_cutouts(cli.cutouts.as_deref(), cli.no_watchers)?;
@@ -577,7 +561,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     mounts.mount_builtins()?;
     let mut extensions = ExtensionRuntime::default();
     extensions.start(cli, &mut mounts)?;
-    attach_desktop_widgets(cli, &mut host);
+    desktop_widgets::attach_if_enabled(cli.no_desktop_widgets, cli.no_watchers, &mut host);
 
     let bar_anchors = host.bar_anchors();
     let host = host.with_bar_factory(status_bar_factory_with_zone_indicators_and_anchors(

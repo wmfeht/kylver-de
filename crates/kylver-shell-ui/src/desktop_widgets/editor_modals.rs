@@ -213,6 +213,14 @@ fn build_permission_rule_card(rule: &PermissionRulePrompt, ctx: UiCtx<'_>) -> El
                     400.0,
                     palette.text_muted,
                 ))
+                .children(
+                    rule.reason
+                        .as_deref()
+                        .filter(|r| !r.trim().is_empty())
+                        .map(|reason| {
+                            ui_text(format!("Reason: {reason}"), small, 400.0, palette.text_base)
+                        }),
+                )
                 .child(
                     row()
                         .gap(look.space.sm)

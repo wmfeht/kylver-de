@@ -8,6 +8,7 @@ use kylver_luau::desktop::{
     DesktopModuleBundle, DesktopScene, DesktopWidgetInstance, FAULT_QUARANTINE_LIMIT,
     FAULT_QUARANTINE_WINDOW_MS,
 };
+use kylver_luau::ext_manifest::IpcReceiveRule;
 use kylver_protocol::desktop_widgets::DesktopCapabilities;
 
 use crate::desktop_permissions::{AuditLog, GrantStore, InboundIpcRegistry, PolicyEnforcer};
@@ -122,10 +123,13 @@ pub struct LiveWidgetInstance {
     pub source: ManifestSource,
     pub package_digest: String,
     pub permissions_fingerprint: String,
+    pub rule_fingerprints: BTreeMap<String, String>,
+    pub inbound_rules: Vec<IpcReceiveRule>,
     pub instance: DesktopWidgetInstance,
     pub last_safe_scene: DesktopScene,
     pub health: WidgetHealthRecord,
     pub fading_out: bool,
+    pub needs_fresh_snapshot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +180,7 @@ pub struct ControlCommand<'a> {
     pub action: &'a str,
     pub args: &'a [String],
     pub now_ms: u64,
+    pub peer_authenticated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +190,9 @@ pub enum SwapOutcome {
         stopped_old_first: bool,
     },
     RejectedKeepPrevious {
+        error: String,
+    },
+    StoppedTrustChangedMountFailed {
         error: String,
     },
     MissingInstance,

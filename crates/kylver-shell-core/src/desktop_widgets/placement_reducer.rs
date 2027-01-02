@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kylver_core::Rect;
 use kylver_core::desktop_widgets::placement::{
-    WidgetAnchor, resolve_widget_rect, snap_widget_rect,
+    SNAP_THRESHOLD_PX, SnapAxis, SnapGuide, WidgetAnchor, resolve_widget_rect, snap_widget_rect,
 };
 
 use super::config::{
-    ConfigAnchor, DesktopWidgetPlacement, is_positive_finite_size, validate_config,
+    ConfigAnchor, DesktopWidgetPlacement, DesktopWidgetsConfig, is_finite_pair,
+    is_positive_finite_size, validate_config,
 };
 use super::config_merge::detect_conflicting_ids;
 use super::placement_types::{
@@ -30,6 +31,9 @@ pub fn reduce_placement_editor(
         PlacementEditorAction::EnterEditor => enter_editor(&mut state),
         PlacementEditorAction::Select(id) => state.selected_id = id,
         PlacementEditorAction::AddWidget(widget) => add_widget(&mut state, widget, &mut effects),
+        PlacementEditorAction::ReplaceWidget(widget) => {
+            replace_widget(&mut state, widget, &mut effects);
+        }
         PlacementEditorAction::RemoveWidget { id } => remove_widget(&mut state, &id, &mut effects),
         PlacementEditorAction::DuplicateWidget { source_id } => {
             duplicate_widget(&mut state, &source_id, &mut effects);
@@ -59,14 +63,10 @@ fn dispatch_property_or_gesture(
         PlacementEditorAction::SetAnchor { id, anchor } => {
             update_field(state, &id, effects, |w| w.anchor = anchor);
         }
-        PlacementEditorAction::SetOffset { id, offset } => {
-            update_field(state, &id, effects, |w| w.offset = offset);
-        }
-        PlacementEditorAction::SetSize { id, size } => {
-            set_size(state, &id, size, effects);
-        }
+        PlacementEditorAction::SetOffset { id, offset } => set_offset(state, &id, offset, effects),
+        PlacementEditorAction::SetSize { id, size } => set_size(state, &id, size, effects),
         PlacementEditorAction::SetOpacity { id, opacity } => {
-            update_field(state, &id, effects, |w| w.opacity = opacity.clamp(0.0, 1.0));
+            set_opacity(state, &id, opacity, effects);
         }
         PlacementEditorAction::SetInteractive { id, interactive } => {
             update_field(state, &id, effects, |w| w.interactive = interactive);
@@ -78,7 +78,7 @@ fn dispatch_property_or_gesture(
             update_field(state, &id, effects, |w| w.enabled = enabled);
         }
         PlacementEditorAction::SetWorkspace { id, workspace } => {
-            update_field(state, &id, effects, |w| w.workspace = workspace);
+            set_workspace(state, &id, workspace, effects);
         }
         PlacementEditorAction::SetPluginSettings { id, settings } => {
             merge_settings(state, &id, settings, effects);
@@ -117,29 +117,56 @@ fn dispatch_session_action(
         PlacementEditorAction::Escape => handle_escape(state, effects),
         PlacementEditorAction::Done => commit_draft(state, effects),
         PlacementEditorAction::SaveSucceeded { saved_digest } => {
-            state.live_config = state.draft_config.clone();
-            state.last_base_digest = saved_digest;
-            state.editing = false;
-            state.active_gesture = None;
-            state.snap_guides.clear();
-            state.conflict_prompt = None;
-            state.last_error = None;
-            effects.push(PlacementEditorEffect::EditorClosed { committed: true });
+            finish_save_succeeded(state, saved_digest, effects);
         }
-        PlacementEditorAction::SaveFailed { error } => {
-            state.last_error = Some(error);
-        }
+        PlacementEditorAction::SaveFailed { error } => state.last_error = Some(error),
         PlacementEditorAction::Cancel => cancel_draft(state, effects),
         PlacementEditorAction::ExternalConfigChanged {
             disk_digest,
             external_config,
-        } => {
-            handle_external_change(state, disk_digest, external_config);
-        }
+        } => handle_external_change(state, disk_digest, external_config),
         PlacementEditorAction::ResolveConflictReload => reload_from_conflict(state, effects),
         PlacementEditorAction::ResolveConflictKeepDraft => state.conflict_prompt = None,
         _ => {}
     }
+}
+
+fn finish_save_succeeded(
+    state: &mut PlacementEditorState,
+    saved_digest: String,
+    effects: &mut Vec<PlacementEditorEffect>,
+) {
+    // Only tear down live grants/policy/IPC once the draft is durably committed.
+    let kept: BTreeSet<&str> = state
+        .draft_config
+        .widgets
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect();
+    for old in &state.live_config.widgets {
+        let removed = !kept.contains(old.id.as_str());
+        let replaced_plugin = state
+            .draft_config
+            .widgets
+            .iter()
+            .find(|w| w.id == old.id)
+            .is_some_and(|w| w.plugin != old.plugin);
+        if removed || replaced_plugin {
+            effects.push(PlacementEditorEffect::RemoveGrantsForPlacement {
+                placement_id: old.id.clone(),
+            });
+        }
+    }
+    state.live_config = state.draft_config.clone();
+    state.last_base_digest = saved_digest;
+    state.editing = false;
+    state.active_gesture = None;
+    state.snap_guides.clear();
+    state.conflict_prompt = None;
+    state.last_error = None;
+    state.validate_selection();
+    effects.push(PlacementEditorEffect::RecomputeLayout);
+    effects.push(PlacementEditorEffect::EditorClosed { committed: true });
 }
 
 fn enter_editor(state: &mut PlacementEditorState) {
@@ -174,6 +201,30 @@ fn add_widget(
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 
+fn replace_widget(
+    state: &mut PlacementEditorState,
+    widget: DesktopWidgetPlacement,
+    effects: &mut Vec<PlacementEditorEffect>,
+) {
+    if !state.editing {
+        enter_editor(state);
+    }
+    state.push_undo();
+    if let Some(existing) = state
+        .draft_config
+        .widgets
+        .iter_mut()
+        .find(|w| w.id == widget.id)
+    {
+        *existing = widget.clone();
+    } else {
+        state.draft_config.widgets.push(widget.clone());
+    }
+    state.selected_id = Some(widget.id);
+    state.last_error = None;
+    effects.push(PlacementEditorEffect::RecomputeLayout);
+}
+
 fn remove_widget(
     state: &mut PlacementEditorState,
     id: &str,
@@ -189,9 +240,7 @@ fn remove_widget(
         state.undo_stack.pop();
         return;
     }
-    if state.selected_id.as_deref() == Some(id) {
-        state.selected_id = None;
-    }
+    state.validate_selection();
     if state
         .active_gesture
         .as_ref()
@@ -200,9 +249,6 @@ fn remove_widget(
         state.active_gesture = None;
         state.snap_guides.clear();
     }
-    effects.push(PlacementEditorEffect::RemoveGrantsForPlacement {
-        placement_id: id.to_owned(),
-    });
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 
@@ -232,18 +278,13 @@ fn duplicate_widget(
     state.push_undo();
     state.draft_config.widgets.push(copy);
     state.selected_id = Some(new_id.clone());
-    // Duplicating a widget creates a fresh placement with zero inherited grants.
     effects.push(PlacementEditorEffect::ZeroGrantsForPlacement {
         placement_id: new_id,
     });
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 
-fn alloc_duplicate_id(
-    base: &str,
-    existing: &std::collections::BTreeSet<String>,
-    seq: &mut u64,
-) -> String {
+fn alloc_duplicate_id(base: &str, existing: &BTreeSet<String>, seq: &mut u64) -> String {
     loop {
         let candidate = format!("{base}-copy-{}", *seq);
         *seq = seq.saturating_add(1);
@@ -269,17 +310,76 @@ fn reset_placement(
     });
 }
 
+fn update_validated(
+    (state, id): (&mut PlacementEditorState, &str),
+    effects: &mut Vec<PlacementEditorEffect>,
+    valid: (bool, &'static str),
+    apply: impl FnOnce(&mut DesktopWidgetPlacement),
+) {
+    if !valid.0 {
+        state.last_error = Some(valid.1.to_owned());
+        return;
+    }
+    update_field(state, id, effects, apply);
+}
+
+fn set_offset(
+    state: &mut PlacementEditorState,
+    id: &str,
+    offset: [f32; 2],
+    effects: &mut Vec<PlacementEditorEffect>,
+) {
+    update_validated(
+        (state, id),
+        effects,
+        (is_finite_pair(offset), "offset must be finite"),
+        |w| w.offset = offset,
+    );
+}
+
 fn set_size(
     state: &mut PlacementEditorState,
     id: &str,
     size: [f32; 2],
     effects: &mut Vec<PlacementEditorEffect>,
 ) {
-    if !is_positive_finite_size(size) {
-        state.last_error = Some("size must be finite and positive".to_owned());
+    update_validated(
+        (state, id),
+        effects,
+        (
+            is_positive_finite_size(size),
+            "size must be finite and positive",
+        ),
+        |w| w.size = size,
+    );
+}
+
+fn set_opacity(
+    state: &mut PlacementEditorState,
+    id: &str,
+    opacity: f32,
+    effects: &mut Vec<PlacementEditorEffect>,
+) {
+    update_validated(
+        (state, id),
+        effects,
+        (opacity.is_finite(), "opacity must be finite"),
+        |w| w.opacity = opacity.clamp(0.0, 1.0),
+    );
+}
+
+fn set_workspace(
+    state: &mut PlacementEditorState,
+    id: &str,
+    workspace: String,
+    effects: &mut Vec<PlacementEditorEffect>,
+) {
+    let trimmed = workspace.trim().to_owned();
+    if trimmed.is_empty() {
+        state.last_error = Some("workspace must not be empty".to_owned());
         return;
     }
-    update_field(state, id, effects, |w| w.size = size);
+    update_field(state, id, effects, |w| w.workspace = trimmed);
 }
 
 fn merge_settings(
@@ -312,10 +412,7 @@ fn update_field(
     effects: &mut Vec<PlacementEditorEffect>,
     apply: impl FnOnce(&mut DesktopWidgetPlacement),
 ) {
-    if !state.editing {
-        return;
-    }
-    if !state.draft_config.widgets.iter().any(|w| w.id == id) {
+    if !state.editing || !state.draft_config.widgets.iter().any(|w| w.id == id) {
         return;
     }
     state.push_undo();
@@ -335,12 +432,13 @@ fn begin_drag(
     if !state.editing || !state.draft_config.widgets.iter().any(|w| w.id == id) {
         return;
     }
-    state.push_undo();
     state.selected_id = Some(id.to_owned());
     state.active_gesture = Some(ActiveGesture {
         widget_id: id.to_owned(),
         kind,
         start_pointer: pointer,
+        pre_drag_config: state.draft_config.clone(),
+        undo_pushed: false,
     });
     state.snap_guides.clear();
 }
@@ -356,41 +454,46 @@ fn update_drag(
     };
     let dx = pointer[0] - gesture.start_pointer[0];
     let dy = pointer[1] - gesture.start_pointer[1];
+    if dx.abs() < f32::EPSILON && dy.abs() < f32::EPSILON {
+        return;
+    }
+    ensure_drag_undo_pushed(state);
+    let drag = DragUpdate {
+        id: &gesture.widget_id,
+        delta: (dx, dy),
+        alt_held,
+    };
     match gesture.kind {
-        DragGestureKind::Move { start_offset } => {
-            apply_move_drag(
-                state,
-                MoveDragInput {
-                    id: &gesture.widget_id,
-                    start_offset,
-                    delta: (dx, dy),
-                    alt_held,
-                },
-            );
-        }
-        DragGestureKind::Resize { start_size } => {
-            let nw = (start_size[0] + dx).max(1.0);
-            let nh = (start_size[1] + dy).max(1.0);
-            if let Some(widget) = state.draft_widget_mut(&gesture.widget_id) {
-                widget.size = [nw, nh];
-            }
-            state.snap_guides.clear();
-        }
+        DragGestureKind::Move { start_offset } => apply_move_drag(state, drag, start_offset),
+        DragGestureKind::Resize {
+            start_size,
+            min_size,
+        } => apply_resize_drag(state, drag, start_size, min_size),
     }
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 
-struct MoveDragInput<'a> {
+fn ensure_drag_undo_pushed(state: &mut PlacementEditorState) {
+    if let Some(active) = state.active_gesture.as_mut()
+        && !active.undo_pushed
+    {
+        let snapshot = active.pre_drag_config.clone();
+        active.undo_pushed = true;
+        state.undo_stack.push(snapshot);
+        state.redo_stack.clear();
+    }
+}
+
+struct DragUpdate<'a> {
     id: &'a str,
-    start_offset: [f32; 2],
     delta: (f32, f32),
     alt_held: bool,
 }
 
-fn apply_move_drag(state: &mut PlacementEditorState, drag: MoveDragInput<'_>) {
+fn apply_move_drag(state: &mut PlacementEditorState, drag: DragUpdate<'_>, start_offset: [f32; 2]) {
     let raw_offset = [
-        drag.start_offset[0] + drag.delta.0,
-        drag.start_offset[1] + drag.delta.1,
+        start_offset[0] + drag.delta.0,
+        start_offset[1] + drag.delta.1,
     ];
     let Some(widget) = state
         .draft_config
@@ -409,21 +512,138 @@ fn apply_move_drag(state: &mut PlacementEditorState, drag: MoveDragInput<'_>) {
         return;
     };
     let anchor = WidgetAnchor::from(widget.anchor);
-    let candidate = resolve_widget_rect(
-        output.usable_rect,
-        (widget.size[0], widget.size[1]),
-        anchor,
-        (raw_offset[0], raw_offset[1]),
-    );
-    let neighbors = state.neighbor_rects(drag.id, &output.identity);
-    let snapped = snap_widget_rect(candidate, output.usable_rect, &neighbors, drag.alt_held);
     let (ax, ay) = anchor.fractions();
     let base_x = output.usable_rect.x + ax * (output.usable_rect.width - widget.size[0]);
     let base_y = output.usable_rect.y + ay * (output.usable_rect.height - widget.size[1]);
+    // Snap from the unclamped candidate so saved offsets preserve out-of-bounds intent.
+    let candidate = Rect::new(
+        base_x + raw_offset[0],
+        base_y + raw_offset[1],
+        widget.size[0],
+        widget.size[1],
+    );
+    let neighbors = state.neighbor_rects(drag.id, &output.identity);
+    let snapped = snap_widget_rect(candidate, output.usable_rect, &neighbors, drag.alt_held);
     if let Some(w) = state.draft_widget_mut(drag.id) {
         w.offset = [snapped.x - base_x, snapped.y - base_y];
     }
     state.snap_guides = snapped.guides;
+}
+
+fn apply_resize_drag(
+    state: &mut PlacementEditorState,
+    drag: DragUpdate<'_>,
+    start_size: [f32; 2],
+    min_size: [f32; 2],
+) {
+    let min_w = if min_size[0].is_finite() {
+        min_size[0].max(1.0)
+    } else {
+        1.0
+    };
+    let min_h = if min_size[1].is_finite() {
+        min_size[1].max(1.0)
+    } else {
+        1.0
+    };
+    let mut nw = (start_size[0] + drag.delta.0).max(min_w);
+    let mut nh = (start_size[1] + drag.delta.1).max(min_h);
+    let mut guides = Vec::new();
+    if let Some((snapped_w, snapped_h)) =
+        try_snap_resize(state, &drag, ((nw, nh), (min_w, min_h)), &mut guides)
+    {
+        nw = snapped_w;
+        nh = snapped_h;
+    }
+    if let Some(w) = state.draft_widget_mut(drag.id) {
+        w.size = [nw, nh];
+    }
+    state.snap_guides = guides;
+}
+
+fn try_snap_resize(
+    state: &PlacementEditorState,
+    drag: &DragUpdate<'_>,
+    (size, min_size): ((f32, f32), (f32, f32)),
+    guides: &mut Vec<SnapGuide>,
+) -> Option<(f32, f32)> {
+    if drag.alt_held {
+        return None;
+    }
+    let w = state
+        .draft_config
+        .widgets
+        .iter()
+        .find(|w| w.id == drag.id)?;
+    let output = resolve_widget_output(state, w)?;
+    let origin = candidate_rect_on_output(w, output);
+    let neighbors = state.neighbor_rects(drag.id, &output.identity);
+    let (x_targets, y_targets) = collect_edge_targets(output.usable_rect, &neighbors);
+    let nw = snap_resize_edge(
+        ResizeSnapSpec {
+            origin: origin.x,
+            size: size.0,
+            min_size: min_size.0,
+            axis: SnapAxis::Vertical,
+        },
+        &x_targets,
+        guides,
+    );
+    let nh = snap_resize_edge(
+        ResizeSnapSpec {
+            origin: origin.y,
+            size: size.1,
+            min_size: min_size.1,
+            axis: SnapAxis::Horizontal,
+        },
+        &y_targets,
+        guides,
+    );
+    Some((nw, nh))
+}
+
+struct ResizeSnapSpec {
+    origin: f32,
+    size: f32,
+    min_size: f32,
+    axis: SnapAxis,
+}
+
+fn collect_edge_targets(usable: Rect, neighbors: &[Rect]) -> (Vec<f32>, Vec<f32>) {
+    let mut xs = vec![
+        usable.x,
+        usable.x + usable.width * 0.5,
+        usable.x + usable.width,
+    ];
+    let mut ys = vec![
+        usable.y,
+        usable.y + usable.height * 0.5,
+        usable.y + usable.height,
+    ];
+    for n in neighbors {
+        xs.extend([n.x, n.x + n.width * 0.5, n.x + n.width]);
+        ys.extend([n.y, n.y + n.height * 0.5, n.y + n.height]);
+    }
+    (xs, ys)
+}
+
+fn snap_resize_edge(spec: ResizeSnapSpec, targets: &[f32], guides: &mut Vec<SnapGuide>) -> f32 {
+    let edge = spec.origin + spec.size;
+    let best = targets
+        .iter()
+        .copied()
+        .map(|t| (t, (t - edge).abs()))
+        .filter(|&(t, dist)| dist <= SNAP_THRESHOLD_PX && t - spec.origin >= spec.min_size)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((target, _)) = best {
+        guides.push(SnapGuide {
+            axis: spec.axis,
+            position: target,
+        });
+        target - spec.origin
+    } else {
+        spec.size
+    }
 }
 
 fn resolve_widget_output<'a>(
@@ -438,32 +658,46 @@ fn resolve_widget_output<'a>(
     }
 }
 
-fn apply_undo(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEditorEffect>) {
+fn step_history(
+    state: &mut PlacementEditorState,
+    effects: &mut Vec<PlacementEditorEffect>,
+    redo: bool,
+) {
     if !state.editing {
         return;
     }
-    if let Some(prev) = state.undo_stack.pop() {
-        let current = std::mem::replace(&mut state.draft_config, prev);
-        state.redo_stack.push(current);
+    state.active_gesture = None;
+    state.snap_guides.clear();
+    let (pop_stack, push_stack) = if redo {
+        (&mut state.redo_stack, &mut state.undo_stack)
+    } else {
+        (&mut state.undo_stack, &mut state.redo_stack)
+    };
+    if let Some(target) = pop_stack.pop() {
+        let current = std::mem::replace(&mut state.draft_config, target);
+        push_stack.push(current);
+        state.validate_selection();
         effects.push(PlacementEditorEffect::RecomputeLayout);
     }
+}
+
+fn apply_undo(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEditorEffect>) {
+    step_history(state, effects, false);
 }
 
 fn apply_redo(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEditorEffect>) {
-    if !state.editing {
-        return;
-    }
-    if let Some(next) = state.redo_stack.pop() {
-        let current = std::mem::replace(&mut state.draft_config, next);
-        state.undo_stack.push(current);
-        effects.push(PlacementEditorEffect::RecomputeLayout);
-    }
+    step_history(state, effects, true);
 }
 
 fn handle_escape(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEditorEffect>) {
-    if state.active_gesture.take().is_some() {
+    if let Some(gesture) = state.active_gesture.take() {
         state.snap_guides.clear();
-        apply_undo(state, effects);
+        state.draft_config = gesture.pre_drag_config;
+        if gesture.undo_pushed {
+            state.undo_stack.pop();
+        }
+        state.validate_selection();
+        effects.push(PlacementEditorEffect::RecomputeLayout);
         return;
     }
     if state.editing {
@@ -493,6 +727,7 @@ fn cancel_draft(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEdi
     state.redo_stack.clear();
     state.conflict_prompt = None;
     state.last_error = None;
+    state.validate_selection();
     effects.push(PlacementEditorEffect::RestoreLiveArrangement);
     effects.push(PlacementEditorEffect::EditorClosed { committed: false });
 }
@@ -500,7 +735,7 @@ fn cancel_draft(state: &mut PlacementEditorState, effects: &mut Vec<PlacementEdi
 fn handle_external_change(
     state: &mut PlacementEditorState,
     disk_digest: String,
-    external_config: super::config::DesktopWidgetsConfig,
+    external_config: DesktopWidgetsConfig,
 ) {
     if !state.editing {
         state.live_config = external_config.clone();
@@ -532,6 +767,7 @@ fn reload_from_conflict(
     state.active_gesture = None;
     state.snap_guides.clear();
     state.last_error = None;
+    state.validate_selection();
     effects.push(PlacementEditorEffect::RecomputeLayout);
 }
 

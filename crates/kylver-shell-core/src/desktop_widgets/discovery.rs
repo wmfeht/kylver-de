@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kylver_luau::ManifestSource;
-use kylver_luau::ext_manifest::{DESKTOP_API_VERSION, ExtensionKind, ExtensionManifest};
-use sha2::{Digest, Sha256};
+use kylver_luau::ext_manifest::{
+    DESKTOP_API_VERSION, ExtensionKind, ExtensionManifest,
+    compute_package_digest as luau_compute_package_digest,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredDesktopPackage {
@@ -88,7 +90,16 @@ fn scan_package_dir(dir: &Path, source: ManifestSource, catalog: &mut DesktopCat
         });
         return;
     }
-    let digest = compute_package_digest(dir, &raw, &manifest.entry);
+    let package_digest = match luau_compute_package_digest(dir) {
+        Ok(digest) => digest,
+        Err(err) => {
+            catalog.errors.push(DiscoveryError {
+                dir: dir.to_path_buf(),
+                message: err.to_string(),
+            });
+            return;
+        }
+    };
     let overrides_bundled =
         source == ManifestSource::User && catalog.packages.contains_key(&manifest.id);
     let id = manifest.id.clone();
@@ -99,7 +110,7 @@ fn scan_package_dir(dir: &Path, source: ManifestSource, catalog: &mut DesktopCat
             manifest,
             dir: dir.to_path_buf(),
             source,
-            package_digest: digest,
+            package_digest,
             overrides_bundled,
         },
     );
@@ -133,19 +144,6 @@ fn check_desktop_contract(manifest: &ExtensionManifest) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[must_use]
-pub fn compute_package_digest(dir: &Path, manifest_raw: &str, entry: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(manifest_raw.as_bytes());
-    hasher.update(b"\0");
-    let entry_path = dir.join(entry);
-    if let Ok(entry_bytes) = std::fs::read(&entry_path) {
-        hasher.update(&entry_bytes);
-    }
-    let sum = hasher.finalize();
-    sum.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[must_use]

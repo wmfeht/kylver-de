@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_luau::desktop::{DesktopValue, QueuedEvent};
 use serde_json::{Value, json};
 
 use crate::desktop_permissions::{
-    GrantBinding, GrantDecision, GrantKey, InboundCallRequest, PEER_AUTH_CHANNEL_NAME,
+    GrantBinding, GrantDecision, GrantKey, InboundAck, InboundCallRequest, PEER_AUTH_CHANNEL_NAME,
     PlacementInteractionState,
 };
 
-use super::config::{DesktopWidgetsConfig, save_config_atomic};
-use super::coordinator_lifecycle::{enter_focus, reconcile_output_surfaces};
+use super::config::{DesktopWidgetsConfig, ExternalChangeStatus, load_config, save_config_atomic};
+use super::config_merge::check_external_change;
+use super::coordinator_lifecycle::{
+    enter_focus, reconcile_output_surfaces, register_granted_inbound_rules,
+};
 use super::coordinator_types::{ControlCommand, CoordinatorState, DESKTOP_INBOUND_TARGET_PREFIX};
 use super::export_import::{
     SanitizedWidgetExport, apply_import, preview_import, sanitize_for_export,
 };
 use super::placement_reducer::reduce_placement_editor;
 use super::placement_resolve::resolve_layout;
-use super::placement_types::{PlacementEditorAction, PlacementEditorEffect};
+use super::placement_types::{
+    ExternalConflictPrompt, PlacementEditorAction, PlacementEditorEffect,
+};
 
 pub(crate) fn handle_control_command(
     state: &mut CoordinatorState,
@@ -157,6 +163,9 @@ fn submit_draft_command(state: &mut CoordinatorState, args: &[String]) -> Result
     let raw = args
         .first()
         .ok_or_else(|| "submit-draft requires JSON DesktopWidgetsConfig argument".to_owned())?;
+    let keep_draft = args
+        .get(1)
+        .is_some_and(|s| matches!(s.as_str(), "keep_draft" | "keep-draft"));
     let draft: DesktopWidgetsConfig =
         serde_json::from_str(raw).map_err(|err| format!("invalid draft config: {err}"))?;
     let prev = std::mem::take(&mut state.editor);
@@ -164,55 +173,86 @@ fn submit_draft_command(state: &mut CoordinatorState, args: &[String]) -> Result
     next.draft_config = draft;
     let (next, effects) = reduce_placement_editor(next, PlacementEditorAction::Done);
     state.editor = next;
-    let mut saved = false;
-    for effect in effects {
-        if let PlacementEditorEffect::SaveConfig(cfg) = effect {
-            let Some(path) = state.paths.config_path.clone() else {
-                let prev = std::mem::take(&mut state.editor);
-                let (next, _) = reduce_placement_editor(
-                    prev,
-                    PlacementEditorAction::SaveFailed {
-                        error: "no config path configured".to_owned(),
-                    },
-                );
-                state.editor = next;
-                return Err("no config path configured".to_owned());
-            };
-            match save_config_atomic(&path, &cfg) {
-                Ok(digest) => {
-                    let prev = std::mem::take(&mut state.editor);
-                    let (next, _) = reduce_placement_editor(
-                        prev,
-                        PlacementEditorAction::SaveSucceeded {
-                            saved_digest: digest,
-                        },
-                    );
-                    state.editor = next;
-                    saved = true;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let prev = std::mem::take(&mut state.editor);
-                    let (next, _) = reduce_placement_editor(
-                        prev,
-                        PlacementEditorAction::SaveFailed { error: msg.clone() },
-                    );
-                    state.editor = next;
-                    return Err(msg);
-                }
-            }
-        }
-    }
-    if saved {
-        reconcile_output_surfaces(state);
-        Ok(json!({ "ok": true, "saved": true }))
-    } else {
-        Err(state
+    let Some(cfg) = effects.into_iter().find_map(|e| match e {
+        PlacementEditorEffect::SaveConfig(c) => Some(c),
+        _ => None,
+    }) else {
+        return Err(state
             .editor
             .last_error
             .clone()
-            .unwrap_or_else(|| "draft validation failed".to_owned()))
+            .unwrap_or_else(|| "draft validation failed".to_owned()));
+    };
+    persist_draft_checked(state, cfg, keep_draft)
+}
+
+fn persist_draft_checked(
+    state: &mut CoordinatorState,
+    cfg: DesktopWidgetsConfig,
+    keep_draft: bool,
+) -> Result<Value, String> {
+    let Some(path) = state.paths.config_path.clone() else {
+        record_save_failure(state, "no config path configured");
+        return Err("no config path configured".to_owned());
+    };
+    if !keep_draft
+        && let Ok(ExternalChangeStatus::Modified {
+            disk_digest,
+            conflicting_ids,
+        }) = check_external_change(
+            &path,
+            &state.editor.last_base_digest,
+            &state.editor.live_config,
+            &cfg,
+        )
+    {
+        if let Ok(disk) = load_config(&path) {
+            state.editor.conflict_prompt = Some(ExternalConflictPrompt {
+                disk_digest,
+                conflicting_ids: conflicting_ids.clone(),
+                external_config: disk.config,
+            });
+        }
+        return Err(format!(
+            "external config conflict on widgets: {}",
+            conflicting_ids.join(", ")
+        ));
     }
+    match save_config_atomic(&path, &cfg) {
+        Ok(digest) => finish_draft_save(state, digest),
+        Err(err) => {
+            let msg = err.to_string();
+            record_save_failure(state, &msg);
+            Err(msg)
+        }
+    }
+}
+
+fn record_save_failure(state: &mut CoordinatorState, error: &str) {
+    let prev = std::mem::take(&mut state.editor);
+    let (next, _) = reduce_placement_editor(
+        prev,
+        PlacementEditorAction::SaveFailed {
+            error: error.to_owned(),
+        },
+    );
+    state.editor = next;
+}
+
+fn finish_draft_save(state: &mut CoordinatorState, saved_digest: String) -> Result<Value, String> {
+    let prev = std::mem::take(&mut state.editor);
+    let (next, effects) =
+        reduce_placement_editor(prev, PlacementEditorAction::SaveSucceeded { saved_digest });
+    state.editor = next;
+    for effect in effects {
+        if let PlacementEditorEffect::RemoveGrantsForPlacement { placement_id } = effect {
+            state.policy.disable_placement(&placement_id);
+            state.inbound.unregister_placement(&placement_id);
+            state.grants.remove_placement(&placement_id);
+        }
+    }
+    reconcile_output_surfaces(state);
+    Ok(json!({ "ok": true, "saved": true }))
 }
 
 fn set_grant_decision(
@@ -226,14 +266,21 @@ fn set_grant_decision(
     let rule_id = args
         .get(1)
         .ok_or_else(|| "missing rule_id argument".to_owned())?;
-    let inst = state
-        .instances
-        .get(placement_id)
-        .ok_or_else(|| format!("unknown active placement `{placement_id}`"))?;
+    let (origin, package_digest, rule_fingerprint) = {
+        let inst = state
+            .instances
+            .get(placement_id)
+            .ok_or_else(|| format!("unknown active placement `{placement_id}`"))?;
+        let fp = inst
+            .rule_fingerprints
+            .get(rule_id)
+            .ok_or_else(|| format!("unknown rule `{rule_id}` on placement `{placement_id}`"))?;
+        (inst.source, inst.package_digest.clone(), fp.clone())
+    };
     let binding = GrantBinding {
-        origin: inst.source,
-        package_digest: inst.package_digest.clone(),
-        normalized_rule_fingerprint: rule_id.clone(),
+        origin,
+        package_digest,
+        normalized_rule_fingerprint: rule_fingerprint,
     };
     let rev = state
         .grants
@@ -246,7 +293,9 @@ fn set_grant_decision(
             decision,
         )
         .map_err(|err| err.to_string())?;
-    if decision != GrantDecision::Granted {
+    if decision == GrantDecision::Granted {
+        register_granted_inbound_rules(state, placement_id);
+    } else {
         state.policy.revoke_rule(placement_id, rule_id);
         state.inbound.unregister_rule(placement_id, rule_id);
     }
@@ -313,10 +362,23 @@ fn import_command(state: &mut CoordinatorState, args: &[String]) -> Result<Value
         .to_owned();
     let imported =
         apply_import(&export, &output, &existing, confirm).map_err(|err| err.to_string())?;
+    let action = if preview.replaces_existing_id {
+        PlacementEditorAction::ReplaceWidget(imported)
+    } else {
+        PlacementEditorAction::AddWidget(imported)
+    };
     let prev = std::mem::take(&mut state.editor);
-    let (next, _) = reduce_placement_editor(prev, PlacementEditorAction::AddWidget(imported));
+    let (next, _) = reduce_placement_editor(prev, action);
     state.editor = next;
-    Ok(json!({ "ok": true, "preview": false, "id": export.id }))
+    if let Some(err) = state.editor.last_error.clone() {
+        return Err(err);
+    }
+    Ok(json!({
+        "ok": true,
+        "preview": false,
+        "id": export.id,
+        "replaced": preview.replaces_existing_id,
+    }))
 }
 
 fn handle_inbound_ipc(
@@ -340,13 +402,31 @@ fn handle_inbound_ipc(
         endpoint,
         action: cmd.action.to_owned(),
         caller_channel: PEER_AUTH_CHANNEL_NAME.to_owned(),
-        peer_authenticated: true,
+        peer_authenticated: cmd.peer_authenticated,
         args: cmd.args.to_vec(),
         payload_bytes,
         now_ms: cmd.now_ms,
     };
     match state.inbound.submit(&req) {
-        crate::desktop_permissions::InboundAck::Accepted => Ok(json!({ "accepted": true })),
-        crate::desktop_permissions::InboundAck::Denied { reason } => Err(reason.to_string()),
+        InboundAck::Accepted => {
+            let rule = state
+                .inbound
+                .rule_id_for_action(placement_id, cmd.action)
+                .ok_or_else(|| "inbound rule vanished after acceptance".to_owned())?
+                .to_owned();
+            let args = cmd
+                .args
+                .iter()
+                .map(|a| DesktopValue::String(a.clone()))
+                .collect();
+            let inst = state
+                .instances
+                .get_mut(placement_id)
+                .ok_or_else(|| "target placement missing".to_owned())?;
+            inst.instance
+                .enqueue(QueuedEvent::IpcReceive { rule, args })?;
+            Ok(json!({ "accepted": true }))
+        }
+        InboundAck::Denied { reason } => Err(reason.to_string()),
     }
 }

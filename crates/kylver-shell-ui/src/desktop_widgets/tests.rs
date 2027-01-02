@@ -175,10 +175,13 @@ fn chrome_palette_enforces_style_guide_contrast_and_targets() {
 
     let look = KylverLook::from_tokens(&SemanticTokens::default());
     let palette = DesktopChromePalette::from_look(&look);
-    assert!(linear_contrast_ratio(palette.text_strong, palette.surface_elevated) >= 4.5);
-    assert!(linear_contrast_ratio(palette.text_base, palette.surface_raised) >= 4.5);
-    assert!(linear_contrast_ratio(palette.text_muted, palette.surface_elevated) >= 4.5);
-    assert!(linear_contrast_ratio(palette.text_danger, palette.surface_elevated) >= 4.5);
+    for bg in [palette.surface_raised, palette.surface_elevated] {
+        assert!(linear_contrast_ratio(palette.text_strong, bg) >= 4.5);
+        assert!(linear_contrast_ratio(palette.text_base, bg) >= 4.5);
+        assert!(linear_contrast_ratio(palette.text_muted, bg) >= 4.5);
+        assert!(linear_contrast_ratio(palette.text_danger, bg) >= 4.5);
+        assert!(linear_contrast_ratio(palette.border_focus, bg) >= MIN_NON_TEXT_CONTRAST_RATIO);
+    }
 }
 
 fn sample_inspector() -> PlacementInspectorModel {
@@ -270,4 +273,113 @@ fn editor_overlay_renders_inspector_chooser_permissions_and_conflict() {
 
     let el = render_desktop_editor_overlay(&model, &look);
     assert_eq!(el.key.as_deref(), Some("desktop-editor-overlay"));
+}
+
+#[test]
+fn mesh_tile_cache_invalidates_on_opacity_and_caps_entries() {
+    let mesh = sample_mesh();
+    let mut cache = CpuMeshTileCache::new();
+    let first = cache
+        .get_or_rasterize(TileRasterRequest {
+            key: "k1",
+            revision: 1,
+            grid: &mesh,
+            size: (16, 16),
+            opacity: 1.0,
+        })
+        .expect("full opacity")
+        .rgba[3];
+    let half = cache
+        .get_or_rasterize(TileRasterRequest {
+            key: "k1",
+            revision: 1,
+            grid: &mesh,
+            size: (16, 16),
+            opacity: 0.5,
+        })
+        .expect("half opacity")
+        .rgba[3];
+    assert!(half < first);
+
+    for i in 0..(MAX_CACHED_MESH_TILES + 6) {
+        cache
+            .get_or_rasterize(TileRasterRequest {
+                key: &format!("tile-{i}"),
+                revision: 1,
+                grid: &mesh,
+                size: (4, 4),
+                opacity: 1.0,
+            })
+            .expect("insert bounded");
+    }
+    assert_eq!(cache.len(), MAX_CACHED_MESH_TILES);
+}
+
+fn lower_test_scene(
+    scene: &DesktopScene,
+    look: &KylverLook,
+) -> Result<LoweredDesktopScene, String> {
+    lower_desktop_scene(
+        &LowerSceneInput {
+            scene,
+            look,
+            widget_slot: 0,
+            placement_id: "test",
+            scene_seq: 1,
+            generation: 1,
+            bounds: [0.0, 0.0, 640.0, 640.0],
+            z_order: 1,
+            opacity: 1.0,
+            interactive: true,
+            private: false,
+            focused_key: None,
+            hovered_key: None,
+            pressed_key: None,
+            path: LoweringPath::Accelerated,
+        },
+        None,
+    )
+}
+
+#[test]
+fn scene_lowering_excludes_zero_opacity_hits() {
+    let look = KylverLook::from_tokens(&SemanticTokens::default());
+    let mut hidden_scene = sample_scene();
+    hidden_scene.root.opacity = 0.0;
+    let lowered_hidden = lower_test_scene(&hidden_scene, &look).expect("lower hidden");
+    assert!(lowered_hidden.hits.is_empty());
+    assert!(lowered_hidden.accessible_actions.is_empty());
+}
+
+#[test]
+fn scene_lowering_rejects_excess_meshes() {
+    let look = KylverLook::from_tokens(&SemanticTokens::default());
+    let mesh_children: Vec<DesktopNode> = (0..9)
+        .map(|i| {
+            leaf_node(
+                &format!("m{i}"),
+                [0.0, 0.0, 100.0, 100.0],
+                DesktopNodeKind::Rect {
+                    radius: 0.0,
+                    fill: Some(DesktopPaint::Mesh(sample_mesh())),
+                    stroke: None,
+                },
+            )
+        })
+        .collect();
+    let too_many = DesktopScene {
+        root: leaf_node(
+            "root",
+            [0.0, 0.0, 100.0, 100.0],
+            DesktopNodeKind::Scene {
+                children: mesh_children,
+            },
+        ),
+        node_count: 10,
+        mesh_count: 9,
+        track_count: 0,
+        path_segments: 0,
+        hit_rects: Vec::new(),
+    };
+    assert!(lower_test_scene(&too_many, &look).is_err());
 }

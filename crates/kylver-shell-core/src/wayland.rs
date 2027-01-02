@@ -684,74 +684,12 @@ impl Dispatch<KylverShellPanelV1, (String, ObjectId)> for WaylandShellState {
                 });
             }
             other => {
-                if let Some(ev) = translate_desktop_panel_event(panel_id, surface_id, other) {
+                if let Some(ev) = panel::translate_desktop_panel_event(panel_id, surface_id, other)
+                {
                     state.events.push_back(ev);
                 }
             }
         }
-    }
-}
-
-fn translate_desktop_panel_event(
-    panel_id: &str,
-    surface_id: &ObjectId,
-    event: kylver_shell_panel_v1::Event,
-) -> Option<WaylandEvent> {
-    match event {
-        kylver_shell_panel_v1::Event::DesktopVisibility {
-            output_name,
-            generation,
-            visible_mask_lo,
-            visible_mask_hi,
-            fully_occluded,
-        } => Some(WaylandEvent::DesktopVisibility {
-            panel_id: panel_id.to_owned(),
-            surface_id: Some(surface_id.clone()),
-            output_name,
-            generation,
-            visible_mask: u64::from(visible_mask_lo) | (u64::from(visible_mask_hi) << 32),
-            fully_occluded: fully_occluded != 0,
-        }),
-        kylver_shell_panel_v1::Event::DesktopFrameSample {
-            output_name,
-            generation,
-            now_ms,
-            dt_ms,
-        } => Some(WaylandEvent::DesktopFrameSample {
-            panel_id: panel_id.to_owned(),
-            surface_id: Some(surface_id.clone()),
-            output_name,
-            generation,
-            now_ms,
-            dt_ms,
-        }),
-        kylver_shell_panel_v1::Event::DesktopPresented {
-            scene_seq,
-            generation,
-            completed_tracks_mask_lo,
-            completed_tracks_mask_hi,
-        } => Some(WaylandEvent::DesktopPresented {
-            panel_id: panel_id.to_owned(),
-            surface_id: Some(surface_id.clone()),
-            scene_seq,
-            generation,
-            completed_tracks_mask: u64::from(completed_tracks_mask_lo)
-                | (u64::from(completed_tracks_mask_hi) << 32),
-        }),
-        kylver_shell_panel_v1::Event::DesktopRejected {
-            scene_seq,
-            generation,
-            record_index,
-            reason,
-        } => Some(WaylandEvent::DesktopRejected {
-            panel_id: panel_id.to_owned(),
-            surface_id: Some(surface_id.clone()),
-            scene_seq,
-            generation,
-            record_index,
-            reason,
-        }),
-        _ => None,
     }
 }
 

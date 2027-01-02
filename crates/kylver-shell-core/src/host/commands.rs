@@ -139,6 +139,7 @@ impl<T: HostTransport> HostRuntime<T> {
             action: route.action,
             args,
             now_ms,
+            peer_authenticated: true,
         })
     }
 

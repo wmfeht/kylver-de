@@ -52,8 +52,13 @@ pub struct PlacementLayoutSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragGestureKind {
-    Move { start_offset: [f32; 2] },
-    Resize { start_size: [f32; 2] },
+    Move {
+        start_offset: [f32; 2],
+    },
+    Resize {
+        start_size: [f32; 2],
+        min_size: [f32; 2],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +66,8 @@ pub struct ActiveGesture {
     pub widget_id: String,
     pub kind: DragGestureKind,
     pub start_pointer: [f32; 2],
+    pub pre_drag_config: DesktopWidgetsConfig,
+    pub undo_pushed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +161,14 @@ impl PlacementEditorState {
         self.redo_stack.clear();
     }
 
+    pub(crate) fn validate_selection(&mut self) {
+        if let Some(sel) = &self.selected_id
+            && !self.draft_config.widgets.iter().any(|w| &w.id == sel)
+        {
+            self.selected_id = None;
+        }
+    }
+
     pub(crate) fn draft_widget_mut(&mut self, id: &str) -> Option<&mut DesktopWidgetPlacement> {
         self.draft_config.widgets.iter_mut().find(|w| w.id == id)
     }
@@ -167,6 +182,7 @@ impl PlacementEditorState {
             .widgets
             .iter()
             .filter(|w| w.id != exclude_id && w.enabled)
+            .filter(|w| w.workspace == "all" || w.workspace == output.active_workspace)
             .filter(|w| {
                 let target = if w.output == "primary" {
                     primary
@@ -193,6 +209,7 @@ pub enum PlacementEditorAction {
     EnterEditor,
     Select(Option<String>),
     AddWidget(DesktopWidgetPlacement),
+    ReplaceWidget(DesktopWidgetPlacement),
     RemoveWidget {
         id: String,
     },

@@ -222,6 +222,7 @@ fn coordinator_quarantine_focus_swap_and_commands() {
             action: "list",
             args: &[],
             now_ms: 1_000,
+            peer_authenticated: true,
         })
         .expect("list");
     assert_eq!(list["enabled"], false);

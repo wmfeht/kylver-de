@@ -16,6 +16,8 @@ pub mod placement_types;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_reviews;
+#[cfg(test)]
 mod tests_runtime;
 
 pub use config::{
@@ -39,8 +41,7 @@ pub use coordinator_types::{
 };
 pub use discovery::{
     DesktopCatalog, DiscoveredDesktopPackage, DiscoveryError, collect_desktop_extension_ids,
-    compute_package_digest, discover_desktop_packages, is_desktop_manifest_dir,
-    raw_declares_desktop_kind,
+    discover_desktop_packages, is_desktop_manifest_dir, raw_declares_desktop_kind,
 };
 pub use export_import::{
     ExportImportError, ImportPreview, SanitizedWidgetExport, apply_import, preview_import,
