@@ -168,8 +168,8 @@ fn assert_unbound_power_requests(state: &WaylandShellState) {
 
 #[test]
 fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
-    for advertised_version in 1_u32..=22 {
-        let expected_bound = advertised_version.min(21);
+    for advertised_version in 1_u32..=23 {
+        let expected_bound = advertised_version.min(22);
         let expected_quit_session = advertised_version >= 2;
         let expected_night_light = advertised_version >= 3;
         let expected_v4 = advertised_version >= 4;
