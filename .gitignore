@@ -1,11 +1,8 @@
 # Rust build artifacts
 /target/
 /tests/tear/target/
-/tests/tear-ui/target/
-/tests/tear-compositor/target/
-/tests/tear-wayland-core/target/
-/tests/tear-wayland-input/target/
-/tests/tear-portal-capture/target/
+# Build caches left behind by the former per-suite workspaces.
+/tests/tear-*/target/
 .tear-failures/
 **/*.rs.bk
 *.pdb

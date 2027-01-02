@@ -177,4 +177,4 @@ flowchart BT
 - `systemd/` — `kylver.service`, `kylver-shell.service`, `kylver-broker.service`, `xdg-desktop-portal-kylver.service`, `kylver-session.target`
 - `packaging/` — Arch Linux `PKGBUILD`, container builder, and QEMU VM verification harness
 - `scripts/` — Developer scripts (`kylver-dev.sh`)
-- `tests/` — Tear model-based test hosts (`tear`, `tear-ui`, `tear-compositor`) run via `mise run test-tear-all`
+- `tests/` — Tear model-based test workspace (`tests/tear/`, with host crates `core`, `ui`, `compositor`, `wayland-core`, `wayland-input`, `portal-capture` and shared harnesses in `support`; see `tests/tear/README.md`) run via `mise run test-tear-all`

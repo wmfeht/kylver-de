@@ -1,0 +1,22 @@
+[package]
+name = "kylver-tear-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kylver-broker.workspace = true
+kylver-core.workspace = true
+kylver-luau.workspace = true
+kylver-protocol.workspace = true
+kylver-services.workspace = true
+kylver-tear-support.workspace = true
+kylver-tokens.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tear-host.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zbus.workspace = true
