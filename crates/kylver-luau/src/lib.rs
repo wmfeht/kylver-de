@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod decoration;
+pub mod desktop;
 pub mod error;
 pub mod ext_api;
 pub mod ext_manifest;
@@ -35,9 +36,15 @@ pub use ext_api::{
     PROCESS_REAP_GRACE_MS, register_shell_module,
 };
 pub use ext_manifest::{
-    EnumOption, ExtensionCapability, ExtensionKind, ExtensionManifest, MAX_SCHEMA_DEPTH,
-    ManifestSource, ModalChrome, ModalKeyPolicy, ModalPlacement, ModalSpec, SettingFieldKind,
-    SettingFieldSchema, resolve_and_validate_settings, validate_settings_schema,
+    ALLOWED_DESKTOP_CAPABILITIES, ALLOWED_SERVICE_SCOPES, ArgSchema, CompiledDesktopRule,
+    DESKTOP_API_VERSION, DesktopAspect, DesktopPermissionTable, DesktopPermissions,
+    DesktopRuleDescriptor, DesktopRuleKind, DesktopSpec, EnumOption, ExtensionCapability,
+    ExtensionKind, ExtensionManifest, IpcCallRule, IpcCallTrigger, IpcPermissions, IpcReceiveRule,
+    MAX_DESKTOP_OUTPUT_BYTES, MAX_DESKTOP_TIMEOUT_MS, MAX_SCHEMA_DEPTH, ManifestSource,
+    ModalChrome, ModalKeyPolicy, ModalPlacement, ModalSpec, ProcessPermissions, ProcessRunRule,
+    ProcessTrigger, ServicesPermissions, SettingFieldKind, SettingFieldSchema,
+    compile_desktop_permissions, compute_package_digest, resolve_and_validate_settings,
+    validate_settings_schema,
 };
 pub use ext_runtime::{
     BarRenderOutcome, DEFAULT_BAR_RENDER_WAIT, DEFAULT_INTERRUPT_BUDGET, DEFAULT_WALL_BUDGET,

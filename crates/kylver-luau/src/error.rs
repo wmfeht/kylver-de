@@ -29,6 +29,11 @@ pub enum LuauError {
         message: String,
     },
 
+    #[error(
+        "unsupported desktop widget API version {version} for extension '{extension_id}' (supported: 1)"
+    )]
+    UnsupportedDesktopApiVersion { extension_id: String, version: u32 },
+
     #[error("luau error in `{plugin_id}`: {source}")]
     Runtime {
         plugin_id: String,

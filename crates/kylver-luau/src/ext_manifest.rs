@@ -41,6 +41,8 @@ pub enum ExtensionKind {
     Hud,
     #[serde(alias = "Service")]
     Service,
+    #[serde(alias = "Desktop")]
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -119,6 +121,8 @@ pub enum ExtensionCapability {
     Portal,
     #[serde(rename = "lock", alias = "Lock")]
     Lock,
+    #[serde(rename = "system", alias = "System")]
+    System,
 }
 
 impl ExtensionCapability {
@@ -153,6 +157,7 @@ impl ExtensionCapability {
             Self::Polkit => "polkit",
             Self::Portal => "portal",
             Self::Lock => "lock",
+            Self::System => "system",
         }
     }
 }
@@ -318,6 +323,10 @@ pub struct ExtensionManifest {
     pub settings_schema: Vec<SettingFieldSchema>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<DesktopPermissions>,
 }
 
 impl ExtensionManifest {
@@ -326,6 +335,9 @@ impl ExtensionManifest {
             path: path.to_path_buf(),
             source,
         })?;
+        if manifest.has_kind(ExtensionKind::Desktop) {
+            desktop_validate::reject_unknown_desktop_top_level_keys(&manifest.id, source)?;
+        }
         manifest.validate()?;
         Ok(manifest)
     }
@@ -395,7 +407,20 @@ impl ExtensionManifest {
         if let Some(modal) = &self.modal {
             validate_modal_spec(&self.id, modal)?;
         }
+        self.validate_desktop_section()
+    }
 
+    fn validate_desktop_section(&self) -> Result<(), LuauError> {
+        if self.has_kind(ExtensionKind::Desktop) {
+            return desktop_validate::validate_desktop_manifest(self);
+        }
+        if self.desktop.is_some() || self.permissions.is_some() {
+            return Err(LuauError::ManifestValidation {
+                extension_id: self.id.clone(),
+                message: "[desktop] and [permissions] sections require kinds = [\"desktop\"]"
+                    .to_owned(),
+            });
+        }
         Ok(())
     }
 }
@@ -440,8 +465,21 @@ pub fn validate_settings_schema(
     })
 }
 
+mod desktop;
+mod desktop_digest;
+mod desktop_validate;
 mod schema;
 mod settings;
+pub use desktop::{
+    ALLOWED_DESKTOP_CAPABILITIES, ALLOWED_SERVICE_SCOPES, ArgSchema, CompiledDesktopRule,
+    DESKTOP_API_VERSION, DesktopAspect, DesktopPermissionTable, DesktopPermissions,
+    DesktopRuleDescriptor, DesktopRuleKind, DesktopSpec, IpcCallRule, IpcCallTrigger,
+    IpcPermissions, IpcReceiveRule, MAX_DESKTOP_OUTPUT_BYTES, MAX_DESKTOP_TIMEOUT_MS,
+    ProcessPermissions, ProcessRunRule, ProcessTrigger, ServicesPermissions,
+};
+pub use desktop_digest::compute_package_digest;
+pub(crate) use desktop_digest::{read_bounded, relative_utf8_path, verify_contained_symlink};
+pub use desktop_validate::compile_desktop_permissions;
 pub use settings::resolve_and_validate_settings;
 
 fn positive_dimension(value: f32) -> bool {
