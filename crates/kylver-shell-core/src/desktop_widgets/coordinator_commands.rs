@@ -213,12 +213,8 @@ fn set_grant_decision(
     args: &[String],
     decision: GrantDecision,
 ) -> Result<Value, String> {
-    let placement_id = args
-        .first()
-        .ok_or_else(|| "missing placement_id argument".to_owned())?;
-    let rule_id = args
-        .get(1)
-        .ok_or_else(|| "missing rule_id argument".to_owned())?;
+    let placement_id = settings_ops::require_non_empty_arg(args, 0, "placement_id")?;
+    let rule_id = settings_ops::require_non_empty_arg(args, 1, "rule_id")?;
     let (origin, package_digest, rule_fingerprint) = {
         let inst = state
             .instances
@@ -256,11 +252,13 @@ fn set_grant_decision(
 }
 
 fn revoke_command(state: &mut CoordinatorState, args: &[String]) -> Result<Value, String> {
-    let placement_id = args
-        .first()
-        .ok_or_else(|| "revoke requires placement_id argument".to_owned())?;
+    let placement_id = settings_ops::require_non_empty_arg(args, 0, "placement_id")?;
     let rev = match args.get(1) {
-        Some(rule_id) => {
+        Some(raw) => {
+            let rule_id = raw.trim();
+            if rule_id.is_empty() {
+                return Err("revoke rule_id must not be empty".to_owned());
+            }
             state.policy.revoke_rule(placement_id, rule_id);
             state.inbound.unregister_rule(placement_id, rule_id);
             state.grants.revoke_rule(placement_id, rule_id)

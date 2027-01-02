@@ -3,6 +3,7 @@
 use kylver_kit::KylverLook;
 use rune::{El, col, row, text};
 
+use super::btn_32;
 use crate::controls::{
     BadgeTone, action_button, badge_pill, card_surface, danger_action_button, mono_font,
     readable_body_ink, row_desc_font, row_title_font,
@@ -31,10 +32,17 @@ fn empty_note(look: &KylverLook, msg: &str) -> El {
     let c = &look.kit.c;
     let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
     row()
+        .key("settings-row-desktop-widgets-permissions")
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
-        .child(text(msg.to_owned()).font(row_desc_font(look)).color(ink))
+        .child(
+            text(msg.to_owned())
+                .font(row_desc_font(look))
+                .color(ink)
+                .wrap(),
+        )
 }
 
 fn rule_row(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
@@ -47,19 +55,21 @@ fn rule_row(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
         "denied" | "revoked" => BadgeTone::Danger,
         _ => BadgeTone::Warning,
     };
-    let info = col()
+    let mut info = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(look.space.xxs)
         .child(
             row()
+                .min_w(0.0)
                 .gap(look.space.sm)
                 .items_center()
                 .flex_wrap()
                 .child(
                     text(format!("{} \u{00B7} {}", rule.placement_id, rule.rule_id))
                         .font(row_title_font(look))
-                        .color(title_ink),
+                        .color(title_ink)
+                        .wrap(),
                 )
                 .child(badge_pill(look, rule.decision.clone(), tone)),
         )
@@ -69,8 +79,17 @@ fn rule_row(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
                 rule.origin, rule.grant_revision
             ))
             .font(row_desc_font(look))
-            .color(desc_ink),
+            .color(desc_ink)
+            .wrap(),
         );
+    if !rule.detail.is_empty() {
+        info = info.child(
+            text(rule.detail.clone())
+                .font(mono_font(look))
+                .color(desc_ink)
+                .wrap(),
+        );
+    }
 
     row()
         .key(format!(
@@ -78,6 +97,7 @@ fn rule_row(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
             rule.placement_id, rule.rule_id
         ))
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.md)
@@ -94,23 +114,25 @@ fn rule_actions(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
     let r_deny = rule.rule_id.clone();
     let p_revoke = rule.placement_id.clone();
     let r_revoke = rule.rule_id.clone();
+    let is_granted = rule.decision == "granted";
 
     row()
+        .min_w(0.0)
         .gap(look.space.sm)
         .items_center()
         .flex_wrap()
-        .child(action_button(
+        .child(btn_32(action_button(
             look,
             format!("desktop-perm-allow-{}-{}", rule.placement_id, rule.rule_id),
             "Allow",
             None,
-            rule.decision != "granted",
+            !is_granted,
             false,
             move |s, _| {
                 s.set_desktop_widget_permission(&p_allow, &r_allow, DesktopPermissionAction::Grant)
             },
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             format!("desktop-perm-deny-{}-{}", rule.placement_id, rule.rule_id),
             "Deny",
@@ -120,13 +142,13 @@ fn rule_actions(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
             move |s, _| {
                 s.set_desktop_widget_permission(&p_deny, &r_deny, DesktopPermissionAction::Deny)
             },
-        ))
-        .child(danger_action_button(
+        )))
+        .child(btn_32(danger_action_button(
             look,
             format!("desktop-perm-revoke-{}-{}", rule.placement_id, rule.rule_id),
             "Revoke",
             None,
-            rule.decision == "revoked" || rule.decision == "pending",
+            !is_granted,
             move |s, _| {
                 s.set_desktop_widget_permission(
                     &p_revoke,
@@ -134,7 +156,7 @@ fn rule_actions(look: &KylverLook, rule: &DesktopWidgetPermissionRule) -> El {
                     DesktopPermissionAction::Revoke,
                 )
             },
-        ))
+        )))
 }
 
 fn audit_section(look: &KylverLook, entries: &[DesktopWidgetAuditEntry]) -> El {
@@ -143,26 +165,31 @@ fn audit_section(look: &KylverLook, entries: &[DesktopWidgetAuditEntry]) -> El {
     let desc_ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
 
     let mut box_col = col()
+        .key("settings-row-desktop-widgets-audit")
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.xs)
         .child(
             text("Redacted audit log")
                 .font(row_title_font(look))
-                .color(title_ink),
+                .color(title_ink)
+                .wrap(),
         )
         .child(
             text("Records outcome, rule ID, timing (ms), and byte counts only. Arguments, outputs, and IPC payloads are omitted.")
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
 
     if entries.is_empty() {
         box_col = box_col.child(
             text("No permission executions recorded.")
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
         return box_col;
     }
@@ -172,7 +199,7 @@ fn audit_section(look: &KylverLook, entries: &[DesktopWidgetAuditEntry]) -> El {
             "{} \u{00B7} {} \u{00B7} {} \u{00B7} {} ms \u{00B7} {} B",
             entry.placement_id, entry.rule_id, entry.outcome, entry.timing_ms, entry.byte_count
         );
-        box_col = box_col.child(text(line).font(mono_font(look)).color(desc_ink));
+        box_col = box_col.child(text(line).font(mono_font(look)).color(desc_ink).wrap());
     }
     box_col
 }

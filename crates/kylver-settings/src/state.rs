@@ -47,7 +47,7 @@ mod bluetooth;
 mod color_picker;
 mod color_profile;
 mod desktop_widgets;
-pub use desktop_widgets::DesktopWidgetsUiState;
+pub use desktop_widgets::{DesktopWidgetsUiState, IMPORT_DRAFT_KEY};
 mod devices;
 mod diagnostics;
 mod displays;

@@ -3,6 +3,7 @@
 use kylver_kit::{IconName, KylverLook};
 use rune::{El, col, row, text};
 
+use super::btn_32;
 use crate::controls::{
     BadgeTone, action_button, badge_pill, card_surface, readable_body_ink, row_desc_font,
     row_title_font,
@@ -16,11 +17,18 @@ pub(super) fn catalog_rows(state: &SettingsState, look: &KylverLook) -> Vec<Opti
         let c = &look.kit.c;
         let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
         return vec![Some(
-            row().w_full().px(look.space.lg).py(look.space.md).child(
-                text("No desktop widget packages discovered yet.")
-                    .font(row_desc_font(look))
-                    .color(ink),
-            ),
+            row()
+                .key("settings-row-desktop-widgets-add")
+                .w_full()
+                .min_w(0.0)
+                .px(look.space.lg)
+                .py(look.space.md)
+                .child(
+                    text("No desktop widget packages discovered yet.")
+                        .font(row_desc_font(look))
+                        .color(ink)
+                        .wrap(),
+                ),
         )];
     }
     entries
@@ -38,6 +46,7 @@ fn catalog_entry_row(
     row()
         .key(format!("desktop-widget-catalog-{}", entry.id))
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.md)
@@ -67,13 +76,15 @@ fn catalog_entry_info(
         .gap(look.space.xxs)
         .child(
             row()
+                .min_w(0.0)
                 .gap(look.space.sm)
                 .items_center()
                 .flex_wrap()
                 .child(
                     text(entry.name.clone())
                         .font(row_title_font(look))
-                        .color(title_ink),
+                        .color(title_ink)
+                        .wrap(),
                 )
                 .child(badge_pill(
                     look,
@@ -81,27 +92,31 @@ fn catalog_entry_info(
                     BadgeTone::Muted,
                 )),
         )
-        .child(text(meta_line).font(row_desc_font(look)).color(desc_ink));
+        .child(
+            text(meta_line)
+                .font(row_desc_font(look))
+                .color(desc_ink)
+                .wrap(),
+        );
 
     if !entry.description.is_empty() {
         info = info.child(
             text(entry.description.clone())
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
     }
     if !entry.missing_permissions.is_empty() {
-        let perms = format!(
-            "Requires approval: {}",
-            entry.missing_permissions.join(", ")
-        );
+        let perms = format!("Needs approval: {}", entry.missing_permissions.join(", "));
         info = info.child(badge_pill(look, perms, BadgeTone::Warning));
     }
     if previewing {
         info = info.child(
             text("Preview uses deterministic offline fixtures and grants no permissions.")
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
     }
     info
@@ -115,10 +130,11 @@ fn catalog_entry_actions(
     let add_id = entry.id.clone();
     let preview_id = entry.id.clone();
     row()
+        .min_w(0.0)
         .gap(look.space.sm)
         .items_center()
         .flex_wrap()
-        .child(action_button(
+        .child(btn_32(action_button(
             look,
             format!("desktop-widget-preview-{}", entry.id),
             if previewing {
@@ -136,8 +152,8 @@ fn catalog_entry_actions(
                     s.desktop_widgets_ui.preview_plugin_id = Some(preview_id.clone());
                 }
             },
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             format!("desktop-widget-add-{}", entry.id),
             "Add",
@@ -145,5 +161,5 @@ fn catalog_entry_actions(
             true,
             false,
             move |s, _| s.add_desktop_widget(&add_id),
-        ))
+        )))
 }

@@ -3,6 +3,7 @@
 use kylver_kit::{IconName, KylverLook};
 use rune::{El, col, row, text};
 
+use super::btn_32;
 use crate::controls::{
     BadgeTone, action_button, badge_pill, card_surface, danger_action_button, readable_body_ink,
     row_desc_font, row_title_font,
@@ -43,20 +44,27 @@ fn placement_row(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El {
                 )
                 .child(badge_pill(look, status_label, tone)),
         )
-        .child(text(details).font(row_desc_font(look)).color(desc_ink));
+        .child(
+            text(details)
+                .font(row_desc_font(look))
+                .color(desc_ink)
+                .wrap(),
+        );
 
     if let Some(reason) = &p.parked_reason {
         info = info.child(
             text(format!("Parked: {reason}"))
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
     }
     if let Some(err) = &p.last_error {
         info = info.child(
             text(format!("Last error: {err}"))
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
     }
 
@@ -64,6 +72,7 @@ fn placement_row(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El {
     row()
         .key(format!("desktop-widget-row-{}", p.id))
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.md)
@@ -117,10 +126,14 @@ fn format_placement_details(p: &DesktopWidgetPlacementSummary) -> String {
 }
 
 fn placement_actions(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El {
-    let mut actions = row().gap(look.space.sm).items_center().flex_wrap();
+    let mut actions = row()
+        .min_w(0.0)
+        .gap(look.space.sm)
+        .items_center()
+        .flex_wrap();
     if p.parked {
         let id = p.id.clone();
-        actions = actions.child(action_button(
+        actions = actions.child(btn_32(action_button(
             look,
             format!("desktop-widget-move-output-{}", p.id),
             "Move to current output",
@@ -128,37 +141,17 @@ fn placement_actions(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El
             true,
             false,
             move |s, _| s.move_desktop_widget_to_current_output(&id),
-        ));
+        )));
     }
     if matches!(p.health_status.as_str(), "faulted" | "quarantined") {
-        let retry_id = p.id.clone();
-        let source_plugin = p.plugin.clone();
-        actions = actions
-            .child(action_button(
-                look,
-                format!("desktop-widget-retry-{}", p.id),
-                "Retry",
-                Some(IconName::Refresh),
-                true,
-                false,
-                move |s, _| s.retry_desktop_widget(&retry_id),
-            ))
-            .child(action_button(
-                look,
-                format!("desktop-widget-open-source-{}", p.id),
-                "Open source",
-                Some(IconName::Code),
-                false,
-                false,
-                move |s, _| s.open_desktop_widget_source(&source_plugin),
-            ));
+        actions = append_recovery_actions(actions, look, p);
     }
     let toggle_id = p.id.clone();
     let next_enabled = !p.enabled;
     let export_id = p.id.clone();
     let remove_id = p.id.clone();
     actions
-        .child(action_button(
+        .child(btn_32(action_button(
             look,
             format!("desktop-widget-toggle-{}", p.id),
             if p.enabled { "Disable" } else { "Enable" },
@@ -166,8 +159,8 @@ fn placement_actions(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El
             false,
             false,
             move |s, _| s.set_desktop_widget_enabled(&toggle_id, next_enabled),
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             format!("desktop-widget-export-{}", p.id),
             "Export",
@@ -175,13 +168,41 @@ fn placement_actions(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El
             false,
             false,
             move |s, _| s.export_desktop_widget(&export_id),
-        ))
-        .child(danger_action_button(
+        )))
+        .child(btn_32(danger_action_button(
             look,
             format!("desktop-widget-remove-{}", p.id),
             "Remove",
             Some(IconName::Trash),
             false,
             move |s, _| s.remove_desktop_widget(&remove_id),
-        ))
+        )))
+}
+
+fn append_recovery_actions(
+    actions: El,
+    look: &KylverLook,
+    p: &DesktopWidgetPlacementSummary,
+) -> El {
+    let retry_id = p.id.clone();
+    let source_plugin = p.plugin.clone();
+    actions
+        .child(btn_32(action_button(
+            look,
+            format!("desktop-widget-retry-{}", p.id),
+            "Retry",
+            Some(IconName::Refresh),
+            true,
+            false,
+            move |s, _| s.retry_desktop_widget(&retry_id),
+        )))
+        .child(btn_32(action_button(
+            look,
+            format!("desktop-widget-open-source-{}", p.id),
+            "Open source",
+            Some(IconName::Code),
+            false,
+            false,
+            move |s, _| s.open_desktop_widget_source(&source_plugin),
+        )))
 }

@@ -4,8 +4,9 @@ use kylver_kit::{IconName, KylverLook};
 use rune::{El, col, row, text};
 
 use crate::controls::{
-    RowSpec, action_button, badge_pill, card_surface, group_card, keyed_draft_text_field,
-    mono_font, option_row, readable_body_ink, row_desc_font, row_title_font, switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, card_surface, group_card,
+    keyed_draft_text_field, mono_font, option_row, readable_body_ink, row_desc_font,
+    row_title_font, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult, on_off};
@@ -61,12 +62,6 @@ const ALL_METAS: &[SearchMeta] = &[
     IMPORT_EXPORT_META,
 ];
 
-fn any_field_matches(query: &SearchQuery, fields: &[&str]) -> bool {
-    fields
-        .iter()
-        .any(|field| query.matches_any(|h| h == *field))
-}
-
 #[must_use]
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() || ALL_METAS.iter().any(|m| m.matches(query)) {
@@ -75,15 +70,15 @@ pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool 
     let snap = &state.desktop_widgets;
     snap.catalog
         .iter()
-        .any(|p| any_field_matches(query, &[&p.id, &p.name, &p.description]))
+        .any(|p| query.matches_fields(&[&p.id, &p.name, &p.description]))
         || snap
             .placements
             .iter()
-            .any(|p| any_field_matches(query, &[&p.id, &p.plugin, &p.output, &p.health_status]))
+            .any(|p| query.matches_fields(&[&p.id, &p.plugin, &p.output, &p.health_status]))
         || snap
             .permission_rules
             .iter()
-            .any(|r| any_field_matches(query, &[&r.placement_id, &r.rule_id, &r.decision]))
+            .any(|r| query.matches_fields(&[&r.placement_id, &r.rule_id, &r.decision, &r.detail]))
 }
 
 #[must_use]
@@ -133,13 +128,17 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
 }
 
 fn hit(meta: SearchMeta, value: String, focus_key: String) -> SearchResult {
+    let scroll_key = match meta.id {
+        "desktop-widgets-pause-animations" => format!("settings-row-{}", meta.id),
+        _ => format!("settings-row-{}", DESKTOP_WIDGETS_META.id),
+    };
     SearchResult::from_spec(HitSpec {
         id: meta.id.to_owned(),
         page: SettingsPage::Appearance,
         destination: "Appearance \u{00B7} Desktop widgets".into(),
         title: meta.label.to_owned(),
         current_value: value,
-        scroll_key: format!("settings-row-{}", meta.id),
+        scroll_key,
         focus_key,
     })
 }
@@ -149,11 +148,7 @@ fn placement_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResul
         .desktop_widgets
         .placements
         .iter()
-        .filter(|p| {
-            query.matches_any(|h| {
-                h == p.id || h == p.plugin || h == p.output || h == p.health_status
-            })
-        })
+        .filter(|p| query.matches_fields(&[&p.id, &p.plugin, &p.output, &p.health_status]))
         .map(|p| {
             let status = if p.parked {
                 "Parked"
@@ -173,6 +168,10 @@ fn placement_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResul
             })
         })
         .collect()
+}
+
+pub(super) fn btn_32(el: El) -> El {
+    el.min_h(32.0)
 }
 
 #[must_use]
@@ -197,21 +196,14 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
             look,
             "Desktop widget service unavailable",
             err,
-            crate::controls::BadgeTone::Warning,
+            BadgeTone::Warning,
         )));
     }
 
     if ui.permissions_open {
         rows.extend(permissions::subview_rows(state, look));
     } else {
-        if ui.catalog_open {
-            rows.extend(catalog::catalog_rows(state, look));
-        }
-        if snap.placements.is_empty() {
-            rows.push(Some(empty_state_row(look)));
-        } else {
-            rows.extend(placements::placement_rows(state, look));
-        }
+        rows.extend(widget_body_rows(state, look));
     }
 
     if ui.import_open || ui.export_output.is_some() {
@@ -221,12 +213,28 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     group_card(look, rows)
 }
 
+fn widget_body_rows(state: &SettingsState, look: &KylverLook) -> Vec<Option<El>> {
+    let mut rows = Vec::new();
+    let catalog_open = state.desktop_widgets_ui.catalog_open;
+    if catalog_open {
+        rows.extend(catalog::catalog_rows(state, look));
+    }
+    if state.desktop_widgets.placements.is_empty() {
+        if !catalog_open {
+            rows.push(Some(empty_state_row(state, look)));
+        }
+    } else {
+        rows.extend(placements::placement_rows(state, look));
+    }
+    rows
+}
+
 fn header_controls_row(state: &SettingsState, look: &KylverLook) -> El {
     let c = &look.kit.c;
     let title_ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_strong);
     let desc_ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
     col()
-        .key(format!("settings-row-{}", EDIT_WIDGETS_META.id))
+        .key(format!("settings-row-{}", DESKTOP_WIDGETS_META.id))
         .w_full()
         .min_w(0.0)
         .px(look.space.lg)
@@ -235,18 +243,21 @@ fn header_controls_row(state: &SettingsState, look: &KylverLook) -> El {
         .child(
             text(DESKTOP_WIDGETS_META.label)
                 .font(row_title_font(look))
-                .color(title_ink),
+                .color(title_ink)
+                .wrap(),
         )
         .child(
             text(DESKTOP_WIDGETS_META.description)
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         )
         .child(header_action_strip(state, look))
 }
 
 fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
     let ui = &state.desktop_widgets_ui;
+    let available = state.desktop_widgets.available;
     let add_label = if ui.catalog_open {
         "Hide catalog"
     } else {
@@ -264,28 +275,28 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
         .gap(look.space.sm)
         .items_center()
         .flex_wrap()
-        .child(action_button(
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-add-btn".to_owned(),
             add_label,
             Some(IconName::Launcher),
             highlight_add,
-            false,
+            !available,
             |s, _| {
                 s.desktop_widgets_ui.permissions_open = false;
                 s.desktop_widgets_ui.catalog_open = !s.desktop_widgets_ui.catalog_open;
             },
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-edit-btn".to_owned(),
             "Edit desktop widgets",
             Some(IconName::Pencil),
             false,
-            !state.desktop_widgets.available,
+            !available,
             |s, _| s.open_desktop_widget_editor(),
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-permissions-btn".to_owned(),
             perm_label,
@@ -295,21 +306,21 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
             |s, _| {
                 s.desktop_widgets_ui.permissions_open = !s.desktop_widgets_ui.permissions_open;
             },
-        ))
-        .child(action_button(
+        )))
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-import-btn".to_owned(),
             "Import",
             Some(IconName::Download),
             false,
-            false,
+            !available,
             |s, _| {
                 s.desktop_widgets_ui.import_open = !s.desktop_widgets_ui.import_open;
             },
-        ))
+        )))
 }
 
-fn empty_state_row(look: &KylverLook) -> El {
+fn empty_state_row(state: &SettingsState, look: &KylverLook) -> El {
     let spec = RowSpec::new(
         "desktop-widgets-empty",
         "No desktop widgets",
@@ -318,30 +329,26 @@ fn empty_state_row(look: &KylverLook) -> El {
     option_row(
         look,
         spec,
-        action_button(
+        btn_32(action_button(
             look,
             "desktop-widgets-empty-add-btn".to_owned(),
             "Add widget",
             Some(IconName::Launcher),
             true,
-            false,
+            !state.desktop_widgets.available,
             |s, _| {
                 s.desktop_widgets_ui.catalog_open = true;
             },
-        ),
+        )),
     )
 }
 
-fn status_notice_row(
-    look: &KylverLook,
-    title: &str,
-    detail: &str,
-    tone: crate::controls::BadgeTone,
-) -> El {
+fn status_notice_row(look: &KylverLook, title: &str, detail: &str, tone: BadgeTone) -> El {
     let c = &look.kit.c;
     let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
     row()
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.sm)
@@ -352,6 +359,7 @@ fn status_notice_row(
             text(detail.to_owned())
                 .font(row_desc_font(look))
                 .color(ink)
+                .wrap()
                 .grow(1.0),
         )
 }
@@ -363,29 +371,39 @@ fn import_export_row(state: &SettingsState, look: &KylverLook) -> El {
     let ui = &state.desktop_widgets_ui;
 
     let mut body = col()
+        .key(format!("settings-row-{}", IMPORT_EXPORT_META.id))
         .w_full()
+        .min_w(0.0)
         .px(look.space.lg)
         .py(look.space.md)
         .gap(look.space.sm)
         .child(
             text("Appearance settings export / import")
                 .font(row_title_font(look))
-                .color(title_ink),
+                .color(title_ink)
+                .wrap(),
         )
         .child(
             text("Output IDs, paths, live data, and permission grants are stripped automatically.")
                 .font(row_desc_font(look))
-                .color(desc_ink),
+                .color(desc_ink)
+                .wrap(),
         );
 
     if let Some(exported) = &ui.export_output {
         body = body.child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .padding(look.space.sm)
                 .radius(look.round(6.0))
                 .fill(c.bg_base)
-                .child(text(exported.clone()).font(mono_font(look)).color(desc_ink)),
+                .child(
+                    text(exported.clone())
+                        .font(mono_font(look))
+                        .color(desc_ink)
+                        .wrap(),
+                ),
         );
     }
 
@@ -393,51 +411,53 @@ fn import_export_row(state: &SettingsState, look: &KylverLook) -> El {
         body = body.child(import_controls_row(
             state,
             look,
-            ui.import_preview.is_some(),
+            state.import_preview_matches_draft(),
         ));
         if let Some(preview) = &ui.import_preview {
-            body = body.child(text(preview.clone()).font(mono_font(look)).color(desc_ink));
+            body = body.child(
+                text(preview.clone())
+                    .font(mono_font(look))
+                    .color(desc_ink)
+                    .wrap(),
+            );
         }
     }
 
     body
 }
 
-fn import_controls_row(state: &SettingsState, look: &KylverLook, has_preview: bool) -> El {
+fn import_controls_row(state: &SettingsState, look: &KylverLook, preview_valid: bool) -> El {
     let field = keyed_draft_text_field(
         state,
         look,
-        "desktop-widgets-import-json".to_owned(),
+        crate::state::IMPORT_DRAFT_KEY.to_owned(),
         "Sanitized export JSON".to_owned(),
         "Paste exported widget JSON".to_owned(),
         280.0,
     );
     row()
+        .w_full()
+        .min_w(0.0)
         .gap(look.space.sm)
         .items_center()
         .flex_wrap()
         .child(field)
-        .child(action_button(
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-import-preview-btn".to_owned(),
             "Preview import",
             Some(IconName::Eye),
             false,
-            false,
-            |s, _| {
-                if let Some(draft) = s.draft_edits.get("desktop-widgets-import-json") {
-                    s.desktop_widgets_ui.import_draft = draft.clone();
-                }
-                s.preview_import_desktop_widget();
-            },
-        ))
-        .child(action_button(
+            !state.desktop_widgets.available,
+            |s, _| s.preview_import_desktop_widget(),
+        )))
+        .child(btn_32(action_button(
             look,
             "desktop-widgets-import-confirm-btn".to_owned(),
             "Apply import",
             Some(IconName::Check),
-            has_preview,
-            !has_preview,
+            preview_valid,
+            !preview_valid || !state.desktop_widgets.available,
             |s, _| s.confirm_import_desktop_widget(),
-        ))
+        )))
 }

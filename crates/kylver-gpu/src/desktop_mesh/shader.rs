@@ -151,9 +151,9 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
 }
 
 fn dither_noise(px: vec2<f32>) -> f32 {
-    let ix = u32(max(px.x, 0.0));
-    let iy = u32(max(px.y, 0.0));
-    var h = (ix * 0x9E3779B9u) ^ (iy * 0x85EBCA6Bu);
+    let px_x = u32(max(px.x, 0.0));
+    let px_y = u32(max(px.y, 0.0));
+    var h = (px_x * 0x9E3779B9u) ^ (px_y * 0x85EBCA6Bu);
     h = h ^ (h >> 16u);
     h = h * 0x7FEB352Du;
     h = h ^ (h >> 15u);

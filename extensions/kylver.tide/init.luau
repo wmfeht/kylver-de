@@ -54,13 +54,19 @@ local function point(x: number, y: number, color: string)
 end
 
 local function truncate_label(label: string, max_chars: number): string
-	if #label <= max_chars then
+	local char_len = utf8.len(label)
+	if char_len == nil or char_len <= max_chars then
 		return label
 	end
 	if max_chars <= 1 then
-		return string.sub(label, 1, max_chars)
+		local end_byte = utf8.offset(label, max_chars + 1)
+		return if end_byte ~= nil then string.sub(label, 1, end_byte - 1) else label
 	end
-	return string.sub(label, 1, max_chars - 1) .. "…"
+	local cut_byte = utf8.offset(label, max_chars)
+	if cut_byte == nil then
+		return label
+	end
+	return string.sub(label, 1, cut_byte - 1) .. "…"
 end
 
 local function view(m: Model, ctx: Context)
@@ -90,7 +96,8 @@ local function view(m: Model, ctx: Context)
 		},
 	}
 
-	local compact = scale > 1.25 or #m.clock.date > 12
+	local date_chars = utf8.len(m.clock.date) or #m.clock.date
+	local compact = scale > 1.25 or date_chars > 12
 	local day_y = if compact then 96 else 106
 	local time_y = if compact then 154 else 158
 	local date_y = if compact then 218 else 212
@@ -98,7 +105,7 @@ local function view(m: Model, ctx: Context)
 	local day_size = 14 * math.min(scale, 1.25)
 	local date_size = (if compact then 14 else 16) * math.min(scale, 1.2)
 	local date_text = if compact then truncate_label(m.clock.date, 16) else m.clock.date
-	local day_text = if compact then string.sub(m.clock.weekday, 1, 3) else m.clock.weekday
+	local day_text = if compact then truncate_label(m.clock.weekday, 3) else m.clock.weekday
 
 	return {
 		kind = "scene",

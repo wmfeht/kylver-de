@@ -99,6 +99,8 @@ pub struct DesktopWidgetPermissionRule {
     pub grant_revision: u64,
     #[serde(default)]
     pub origin: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

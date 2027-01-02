@@ -43,11 +43,6 @@ pub(crate) fn assets(pkgdir: &Path) {
     assert_desktop_widgets_staged(pkgdir);
     assert!(
         pkgdir
-            .join("usr/share/kylver/types/kylver-shell.d.luau")
-            .is_file()
-    );
-    assert!(
-        pkgdir
             .join("usr/share/kylver/themes/default.toml")
             .is_file()
     );
@@ -361,11 +356,9 @@ pub(crate) fn install_preview(stdout: &str) {
 }
 
 fn assert_desktop_widgets_staged(pkgdir: &Path) {
-    assert!(
-        pkgdir
-            .join("usr/share/kylver/types/kylver-desktop.d.luau")
-            .is_file()
-    );
+    for defs in ["kylver-shell.d.luau", "kylver-desktop.d.luau"] {
+        assert!(pkgdir.join("usr/share/kylver/types").join(defs).is_file());
+    }
     for ext in [
         "kylver.tide",
         "kylver.desktop-monitor",

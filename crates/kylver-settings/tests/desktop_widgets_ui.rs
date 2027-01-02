@@ -95,6 +95,7 @@ fn populated_host() -> Arc<InMemorySettingsHost> {
             decision: "pending".to_owned(),
             grant_revision: 0,
             origin: "Bundled".to_owned(),
+            detail: "Read service snapshot `system.cpu`".to_owned(),
         }],
         audit_entries: vec![DesktopWidgetAuditEntry {
             placement_id: "monitor-1".to_owned(),
@@ -121,6 +122,7 @@ fn desktop_widgets_search_hits_cover_controls_and_placements() {
         ("edit desktop widgets", "desktop-widgets-edit"),
         ("desktop widget permissions", "desktop-widgets-permissions"),
         ("add desktop widget", "desktop-widgets-add"),
+        ("TIDE", "desktop-widget-tide-1"),
         ("tide-1", "desktop-widget-tide-1"),
     ] {
         let hits = collect_search_results(&state, &SearchQuery::parse(needle));
@@ -166,6 +168,26 @@ fn desktop_widgets_actions_route_exclusively_through_host() {
     assert!(recorded.iter().any(|(a, _)| a == "grant"));
     assert!(recorded.iter().any(|(a, _)| a == "deny"));
     assert!(recorded.iter().any(|(a, _)| a == "revoke"));
+
+    state.draft_edits.insert(
+        kylver_settings::state::IMPORT_DRAFT_KEY.to_owned(),
+        rune::TextEdit::new(r#"{"version":1,"id":"tide-2"}"#),
+    );
+    state.preview_import_desktop_widget();
+    assert!(state.import_preview_matches_draft());
+    state.draft_edits.insert(
+        kylver_settings::state::IMPORT_DRAFT_KEY.to_owned(),
+        rune::TextEdit::new(r#"{"version":1,"id":"tide-3"}"#),
+    );
+    assert!(!state.import_preview_matches_draft());
+    state.preview_import_desktop_widget();
+    state.confirm_import_desktop_widget();
+    assert!(
+        !state
+            .draft_edits
+            .contains_key(kylver_settings::state::IMPORT_DRAFT_KEY)
+    );
+    assert!(!state.desktop_widgets_ui.import_open);
 }
 
 #[test]

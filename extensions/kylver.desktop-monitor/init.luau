@@ -41,7 +41,13 @@ type CpuPayload = {
 
 type Msg =
 	| { tag: "Pause" }
-	| { tag: "CpuSample", value: CpuPayload?, sample_time_ms: number?, available: boolean? }
+	| {
+		tag: "CpuSample",
+		value: CpuPayload?,
+		sample_ms: number?,
+		sample_time_ms: number?,
+		available: boolean?,
+	}
 
 type Effect = { kind: string }
 
@@ -103,6 +109,10 @@ local function update(m: Model, msg: Msg, ctx: Context): (Model, { Effect })
 		}, {}
 	end
 
+	if m.paused then
+		return m, {}
+	end
+
 	local payload = msg.value
 	local is_available = false
 	if msg.available == false then
@@ -130,6 +140,7 @@ local function update(m: Model, msg: Msg, ctx: Context): (Model, { Effect })
 	local t_ms = if payload ~= nil and type(payload.sample_time_ms) == "number"
 		then payload.sample_time_ms
 		elseif payload ~= nil and type(payload.time_ms) == "number" then payload.time_ms
+		elseif type(msg.sample_ms) == "number" then msg.sample_ms
 		elseif type(msg.sample_time_ms) == "number" then msg.sample_time_ms
 		else (if m.last_ok_ms ~= nil then m.last_ok_ms + 1000 else 1000)
 

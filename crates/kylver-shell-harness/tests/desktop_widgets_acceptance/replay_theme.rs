@@ -129,10 +129,66 @@ fn replays_bundled_tide_clock_study_deterministically() {
     assert_eq!(op_7400.current, "1.0000");
 }
 
-#[test]
-fn bundled_monitor_handles_samples_pause_resume_gaps_and_unavailable() {
-    let (_, perms, bundle) = load_bundled_widget("kylver.desktop-monitor");
-    let trace = DesktopTrace {
+fn collect_child_keys(inst: &DesktopWidgetInstance) -> Vec<String> {
+    let DesktopNodeKind::Scene { children } = &inst.scene().root.kind else {
+        panic!("expected scene root");
+    };
+    children.iter().map(|n| n.key.clone()).collect()
+}
+
+fn cpu_sample(
+    at_ms: u64,
+    available: bool,
+    pct: Option<f64>,
+) -> kylver_shell_harness::desktop_trace::TraceEvent {
+    let mut map = BTreeMap::from([("available".to_owned(), DesktopValue::Bool(available))]);
+    if let Some(p) = pct {
+        map.insert("percent".to_owned(), DesktopValue::Number(p));
+        map.insert(
+            "sample_time_ms".to_owned(),
+            DesktopValue::Number(at_ms as f64),
+        );
+    }
+    TraceEvent::ServiceSample {
+        at_ms,
+        key: "cpu".to_owned(),
+        source: "system.cpu".to_owned(),
+        available,
+        value: DesktopValue::Record(map),
+    }
+}
+
+fn send_cpu_sample(
+    inst: &mut DesktopWidgetInstance,
+    at_ms: u64,
+    available: bool,
+    pct: Option<f64>,
+) {
+    let revision = inst.subscriptions().get("cpu").map_or(0, |s| s.revision);
+    let mut map = BTreeMap::from([("available".to_owned(), DesktopValue::Bool(available))]);
+    if let Some(p) = pct {
+        map.insert("percent".to_owned(), DesktopValue::Number(p));
+        map.insert(
+            "sample_time_ms".to_owned(),
+            DesktopValue::Number(at_ms as f64),
+        );
+    }
+    inst.dispatch_event(
+        QueuedEvent::ServiceSample {
+            key: "cpu".to_owned(),
+            revision,
+            source: "system.cpu".to_owned(),
+            value: DesktopValue::Record(map),
+            available,
+            sample_ms: at_ms,
+        },
+        at_ms,
+    )
+    .expect("sample");
+}
+
+fn monitor_pause_resume_trace() -> DesktopTrace {
+    DesktopTrace {
         version: TRACE_FORMAT_VERSION,
         plugin_id: "kylver.desktop-monitor".to_owned(),
         initial_unix_s: BASE_UNIX,
@@ -152,27 +208,8 @@ fn bundled_monitor_handles_samples_pause_resume_gaps_and_unavailable() {
         settings: BTreeMap::new(),
         initial_snapshots: BTreeMap::new(),
         events: vec![
-            TraceEvent::ServiceSample {
-                at_ms: 1_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: true,
-                value: DesktopValue::Record(BTreeMap::from([
-                    ("available".to_owned(), DesktopValue::Bool(true)),
-                    ("percent".to_owned(), DesktopValue::Number(44.0)),
-                    ("sample_time_ms".to_owned(), DesktopValue::Number(1_000.0)),
-                ])),
-            },
-            TraceEvent::ServiceSample {
-                at_ms: 2_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: false,
-                value: DesktopValue::Record(BTreeMap::from([(
-                    "available".to_owned(),
-                    DesktopValue::Bool(false),
-                )])),
-            },
+            cpu_sample(1_000, true, Some(44.0)),
+            cpu_sample(2_000, false, None),
             TraceEvent::Activate {
                 at_ms: 3_000,
                 node_key: "pause-toggle".to_owned(),
@@ -181,17 +218,59 @@ fn bundled_monitor_handles_samples_pause_resume_gaps_and_unavailable() {
         ],
         steps: Vec::new(),
         blocked_external_effects: Vec::new(),
+    }
+}
+
+#[test]
+fn bundled_monitor_handles_samples_pause_resume_gaps_and_unavailable() {
+    let (_, perms, bundle) = load_bundled_widget("kylver.desktop-monitor");
+    let ctx = base_context(
+        BASE_UNIX,
+        DesktopThemeSnapshot::from_snapshot(&kylver_tokens::ThemeStore::default().snapshot()),
+    );
+    let (mut inst, _) = DesktopWidgetInstance::mount_with_permissions(
+        "mon-1",
+        (bundle.clone(), Some(perms.clone())),
+        ctx,
+        0,
+    )
+    .expect("mount monitor");
+    assert_eq!(find_node_text(&inst, "value"), "\u{2014}");
+    assert!(find_node_text(&inst, "unavailable").contains("CPU readings unavailable"));
+
+    send_cpu_sample(&mut inst, 1_000, true, Some(44.0));
+    send_cpu_sample(&mut inst, 2_000, true, Some(52.0));
+    let pause = QueuedEvent::Activate {
+        node_key: "pause-toggle".to_owned(),
+        tag: "Pause".to_owned(),
     };
+    inst.dispatch_event(pause.clone(), 3_000).expect("pause");
+    send_cpu_sample(&mut inst, 4_000, true, Some(99.0));
+    assert_eq!(find_node_text(&inst, "value"), "52%");
+
+    inst.dispatch_event(pause, 5_000).expect("resume");
+    send_cpu_sample(&mut inst, 10_000, true, Some(30.0));
+    send_cpu_sample(&mut inst, 11_000, true, Some(35.0));
+    let keys = collect_child_keys(&inst);
+    assert!(keys.contains(&"series-1".to_owned()) && keys.contains(&"series-2".to_owned()));
+
     let report =
-        replay_desktop_trace_with_permissions(bundle, Some(perms), &trace).expect("replay");
-    let unavail = &report.steps[1];
+        replay_desktop_trace_with_permissions(bundle, Some(perms), &monitor_pause_resume_trace())
+            .expect("replay");
     assert_eq!(
-        unavail.model.as_record().expect("record").get("available"),
+        report.steps[1]
+            .model
+            .as_record()
+            .expect("record")
+            .get("available"),
         Some(&DesktopValue::Bool(false))
     );
-    let paused = &report.steps[2];
     assert_eq!(
-        paused.model.as_record().expect("record").get("paused"),
+        report.steps[2]
+            .model
+            .as_record()
+            .expect("record")
+            .get("paused"),
         Some(&DesktopValue::Bool(true))
     );
 }
