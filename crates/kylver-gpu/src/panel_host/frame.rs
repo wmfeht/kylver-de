@@ -113,6 +113,89 @@ impl PanelFrame<'_> {
         panel.has_rendered_instances = true;
         Ok(guard)
     }
+
+    fn prepare_desktop_renderer(
+        &mut self,
+        panel: &mut MemfdPanelSurface,
+        has_commit: bool,
+    ) -> Result<(), GpuError> {
+        let needs_prepare = has_commit
+            || (!panel.instances.is_empty() && (panel.needs_rerender || panel.renderer.is_none()));
+        if !needs_prepare {
+            return Ok(());
+        }
+        if !has_commit {
+            self.ensure_panel_renderer(panel)?;
+        }
+        let Some(renderer) = panel.renderer.as_mut() else {
+            return Ok(());
+        };
+        let device = self.ctx.device();
+        let queue = self.ctx.queue();
+        let viewport = (panel.width, panel.height);
+        let _ranges = renderer.prepare_lists(
+            device,
+            queue,
+            panel.atlas.atlas_mut(),
+            &[panel.instances.as_slice()],
+            viewport,
+        );
+        renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
+        Ok(())
+    }
+
+    pub(super) fn encode_desktop_interleaved(
+        &mut self,
+        panel: &mut MemfdPanelSurface,
+        req: super::DesktopPanelEncodeReq<'_>,
+        target: (
+            &mut crate::desktop_mesh::DesktopMeshHost,
+            &mut wgpu::CommandEncoder,
+        ),
+    ) -> Result<Option<rune::render::ExternalSubmitGuard>, GpuError> {
+        let (mesh_host, encoder) = target;
+        let has_commit = req.commit.is_some();
+        if let Some(commit) = req.commit {
+            self.ensure_panel_renderer(panel)?;
+            let ring = panel
+                .ring
+                .as_ref()
+                .ok_or(GpuError::RingNotAttached(panel.id))?;
+            std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
+            if let Err(err) = read_instances(ring, commit, &mut panel.instances) {
+                std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
+                return Err(err);
+            }
+            panel.sync_commit_atlases(commit)?;
+            panel.record_commit_damage(commit.frame_seq);
+            panel.last_frame_seq = Some(commit.frame_seq);
+            panel.last_glass = commit.glass;
+            panel.last_wants_next_frame = commit.wants_next_frame;
+        }
+        self.prepare_desktop_renderer(panel, has_commit)?;
+        let instance_count = u32::try_from(panel.instances.len()).unwrap_or(u32::MAX);
+        mesh_host.render_desktop_panel(
+            crate::desktop_mesh::DesktopPanelDrawTarget {
+                ctx: self.ctx,
+                encoder,
+                target_view: panel.target.render_view(),
+                viewport: (panel.width, panel.height),
+                renderer: panel.renderer.as_ref(),
+                instance_count,
+                clear_root: true,
+            },
+            req.plane,
+        );
+        panel.last_active_frame = self.frame_counter;
+        panel.render_count = panel.render_count.saturating_add(1);
+        panel.needs_rerender = false;
+        panel.has_rendered_instances = true;
+        let guard = panel
+            .renderer
+            .as_ref()
+            .map(|r| r.prepare_external_submit(encoder));
+        Ok(guard)
+    }
 }
 
 fn read_instances(

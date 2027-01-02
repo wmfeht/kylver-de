@@ -184,6 +184,7 @@ pub struct ShellPanelRecord {
     pub last_glass: PanelGlassSpec,
     pub wants_next_frame: bool,
     pub last_frame_seq: Option<u32>,
+    pub desktop: Option<super::desktop::DesktopPanelState>,
 }
 
 #[must_use]
@@ -370,6 +371,7 @@ pub const fn panel_role_name(role: PanelRole) -> &'static str {
         PanelRole::Modal => "modal",
         PanelRole::Hud => "hud",
         PanelRole::Notification => "notification",
+        PanelRole::Desktop => "desktop",
         _ => "panel",
     }
 }

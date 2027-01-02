@@ -696,6 +696,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             panel_host: backdrop_ctx.panel_host,
             deco_external_gens: backdrop_ctx.deco_external_gens,
             deco_content_revs: &backdrop_ctx.host.deco_content_revs,
+            panel_specs: backdrop_ctx.panel_specs,
         };
         let target = BackdropFingerprintTarget {
             phys_region: &phys_region,

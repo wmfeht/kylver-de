@@ -28,6 +28,8 @@ pub(super) struct PanelDrawSpec {
     pub(super) layer: PanelLayer,
     pub(super) rect: Rect,
     pub(super) blur_regions: Vec<BackdropBlurRegion>,
+    pub(super) desktop_sample_rev: u64,
+    pub(super) desktop_damage_rects: Vec<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -336,6 +338,22 @@ fn discard_pending_fresh_if_empty(panel: &mut ShellPanelRecord, res: &Result<usi
     }
 }
 
+fn flush_desktop_backing_and_atlas(
+    panel: &mut ShellPanelRecord,
+    panel_host: &mut MemfdPanelHost,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    let Some(ref mut desktop) = panel.desktop else {
+        return;
+    };
+    if desktop.clear_backing_pending && panel_host.clear_panel_backing(panel.id, encoder) {
+        desktop.clear_backing_pending = false;
+    }
+    if desktop.atlas_resync_pending && panel_host.invalidate_panel_atlases(panel.id) {
+        desktop.atlas_resync_pending = false;
+    }
+}
+
 fn sync_shell_panel_record(
     panel: &mut ShellPanelRecord,
     panel_host: &mut MemfdPanelHost,
@@ -344,6 +362,10 @@ fn sync_shell_panel_record(
 ) -> Result<(usize, bool), GpuError> {
     // A discarded encoder must never release the previous protected texture.
     panel.protection.finish(false);
+    flush_desktop_backing_and_atlas(panel, panel_host, encoder);
+    if panel.role == PanelRole::Desktop {
+        return Ok((0, false));
+    }
     if !panel.visible && panel.pending_commit.is_none() {
         if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
             attach_pending_ring(panel, panel_host);
@@ -441,8 +463,9 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        encoder: &mut wgpu::CommandEncoder,
+        pass: (&mut wgpu::CommandEncoder, Option<OutputId>),
     ) -> Result<usize, GpuError> {
+        let (encoder, desktop_output) = pass;
         let _ = state.rune_surfaces.prune_dead_surfaces();
         self.evict_removed_panels(state, panel_host);
 
@@ -481,7 +504,133 @@ impl StageBSceneHost {
             }
         }
 
+        if let Some(output_id) = desktop_output {
+            dirty_encoded +=
+                self.encode_desktop_mesh_panels(state, panel_host, (encoder, output_id))?;
+        }
         Ok(dirty_encoded)
+    }
+
+    fn encode_desktop_mesh_panels(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target: (&mut wgpu::CommandEncoder, OutputId),
+    ) -> Result<usize, GpuError> {
+        let (encoder, output_id) = target;
+        self.desktop_mesh.begin_frame();
+        let mut encoded_count = 0_usize;
+        let mut deferred = Vec::new();
+        let mut device_lost = false;
+        let multi_output = state.core.outputs().len() > 1;
+        let focused_output = state.core.focused_output();
+        let core_output = state.core.output(output_id).cloned();
+        for panel in state.shell.panels_mut() {
+            if panel.role != PanelRole::Desktop || !panel.visible {
+                continue;
+            }
+            if multi_output
+                && !panel_matches_output(panel, (output_id, core_output.as_ref(), focused_output))
+            {
+                continue;
+            }
+            match encode_single_desktop_panel(
+                panel,
+                (panel_host, &mut self.desktop_mesh),
+                encoder,
+                &mut deferred,
+            ) {
+                Ok(encoded) => encoded_count += usize::from(encoded),
+                Err(GpuError::DeviceLost) => {
+                    device_lost = true;
+                    break;
+                }
+                Err(err) => {
+                    warn!(panel = %panel.id, error = %err, "skipping desktop panel encode error");
+                }
+            }
+        }
+        queue_deferred_frame_dones(state, deferred, Vec::new());
+        if device_lost {
+            state.shell.flush_frame_dones();
+            return Err(GpuError::DeviceLost);
+        }
+        Ok(encoded_count)
+    }
+}
+
+fn desktop_panel_needs_render(panel: &ShellPanelRecord) -> bool {
+    let has_commit = panel.pending_commit.is_some();
+    panel
+        .desktop
+        .as_ref()
+        .is_some_and(|d| d.retained.is_some() && (d.needs_render || has_commit))
+}
+
+fn ack_optional_commit(
+    panel: &ShellPanelRecord,
+    superseded: &[FrameCommitMeta],
+    commit: Option<&FrameCommitMeta>,
+    deferred: Option<&mut Vec<(PanelId, u32, u32)>>,
+) {
+    if let Some(c) = commit {
+        ack_commit_batch(panel, superseded, c, deferred);
+    }
+}
+
+fn encode_single_desktop_panel(
+    panel: &mut ShellPanelRecord,
+    hosts: (&mut MemfdPanelHost, &mut kylver_gpu::DesktopMeshHost),
+    encoder: &mut wgpu::CommandEncoder,
+    deferred: &mut Vec<(PanelId, u32, u32)>,
+) -> Result<bool, GpuError> {
+    let (panel_host, mesh_host) = hosts;
+    if !desktop_panel_needs_render(panel) || !ensure_registered_or_resized(panel, panel_host)? {
+        return Ok(false);
+    }
+    attach_pending_ring(panel, panel_host);
+    let commit = panel.pending_commit.take();
+    let superseded = commit
+        .as_ref()
+        .map_or_else(Vec::new, |_| queue_superseded_commits(panel, panel_host));
+    let Some(plane) = panel.desktop.as_ref().and_then(|d| d.retained.as_ref()) else {
+        ack_optional_commit(panel, &superseded, commit.as_ref(), None);
+        return Ok(false);
+    };
+    let req = kylver_gpu::DesktopPanelEncodeReq {
+        panel_id: panel.id,
+        commit: commit.as_ref(),
+        plane,
+    };
+    match panel_host.encode_desktop_panel(req, mesh_host, encoder) {
+        Ok(ok) => {
+            if let Some(ref c) = commit {
+                panel.last_frame_seq = Some(c.frame_seq);
+            }
+            ack_optional_commit(panel, &superseded, commit.as_ref(), Some(deferred));
+            if ok && let Some(ref mut desktop) = panel.desktop {
+                desktop.needs_render = false;
+            }
+            Ok(ok)
+        }
+        Err(err) => {
+            ack_optional_commit(panel, &superseded, commit.as_ref(), None);
+            Err(err)
+        }
+    }
+}
+
+fn panel_matches_output(
+    panel: &ShellPanelRecord,
+    target: (OutputId, Option<&OutputCoreState>, OutputId),
+) -> bool {
+    let (output_id, core_output, focused_output) = target;
+    if let Some(eid) = panel.effective_output_id() {
+        return eid == output_id;
+    }
+    match panel.output_name.as_deref() {
+        Some(pname) => core_output.is_some_and(|out| out.name == pname),
+        None => focused_output == output_id,
     }
 }
 
@@ -494,13 +643,7 @@ pub(super) fn panel_belongs_to_output(
     if state.core.outputs().len() <= 1 {
         return true;
     }
-    if let Some(eid) = panel.effective_output_id() {
-        return eid == output_id;
-    }
-    match panel.output_name.as_deref() {
-        Some(pname) => core_output.is_some_and(|out| out.name == pname),
-        None => state.core.focused_output() == output_id,
-    }
+    panel_matches_output(panel, (output_id, core_output, state.core.focused_output()))
 }
 
 fn is_capture_ui_panel(panel: &ShellPanelRecord) -> bool {
@@ -508,6 +651,27 @@ fn is_capture_ui_panel(panel: &ShellPanelRecord) -> bool {
         panel.panel_key.as_str(),
         CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
     )
+}
+
+fn is_private_desktop_panel(panel: &ShellPanelRecord) -> bool {
+    panel.role == PanelRole::Desktop
+        && panel
+            .desktop
+            .as_ref()
+            .is_some_and(crate::shell_protocol::DesktopPanelState::has_private_widgets)
+}
+
+fn panel_hidden_by_fullscreen(panel: &ShellPanelRecord, has_fullscreen: bool) -> bool {
+    let covered_layer = panel.role == PanelRole::Desktop
+        || matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
+    has_fullscreen && covered_layer
+}
+
+fn panel_hidden_in_capture(panel: &ShellPanelRecord, exclude_capture_ui: bool) -> bool {
+    if !exclude_capture_ui {
+        return false;
+    }
+    is_private_desktop_panel(panel) || panel.protection.blocked() || is_capture_ui_panel(panel)
 }
 
 fn should_skip_panel(
@@ -520,11 +684,9 @@ fn should_skip_panel(
     {
         return true;
     }
-    let hidden_by_fullscreen =
-        filter.has_fullscreen && matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
     panel.freshness.is_awaiting()
-        || hidden_by_fullscreen
-        || (filter.exclude_capture_ui && (panel.protection.blocked() || is_capture_ui_panel(panel)))
+        || panel_hidden_by_fullscreen(panel, filter.has_fullscreen)
+        || panel_hidden_in_capture(panel, filter.exclude_capture_ui)
 }
 
 pub(super) fn collect_visible_panel_draws_for_output(
@@ -702,36 +864,48 @@ fn resolve_input_region_blur_rects(
         .collect()
 }
 
+fn resolve_custom_blur_rect(
+    panel: &ShellPanelRecord,
+    logical_output_size: (u32, u32),
+    custom: (i32, i32, u32, u32, u32),
+) -> Vec<BlurRectSpec> {
+    let (cx, cy, cw, ch, cr) = custom;
+    if cw == 0 || ch == 0 {
+        return Vec::new();
+    }
+    let local = (
+        cx,
+        cy,
+        i32::try_from(cw).unwrap_or(i32::MAX),
+        i32::try_from(ch).unwrap_or(i32::MAX),
+    );
+    clamp_panel_local_rect(panel, local)
+        .filter(|&rect| {
+            panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
+        })
+        .map(|rect| BlurRectSpec {
+            rect,
+            corner_radius_override: Some(cr as f32),
+        })
+        .into_iter()
+        .collect()
+}
+
 fn resolve_panel_blur_rects(
     panel: &ShellPanelRecord,
     logical_output_size: (u32, u32),
     custom_override: Option<(i32, i32, u32, u32, u32)>,
 ) -> Vec<BlurRectSpec> {
+    if panel.role == PanelRole::Desktop {
+        return Vec::new();
+    }
     let custom = custom_override.or_else(|| {
         panel
             .custom_blur_rect
             .map(|c| (c.x, c.y, c.width, c.height, c.corner_radius_px))
     });
-    if let Some((cx, cy, cw, ch, cr)) = custom {
-        if cw == 0 || ch == 0 {
-            return Vec::new();
-        }
-        let local = (
-            cx,
-            cy,
-            i32::try_from(cw).unwrap_or(i32::MAX),
-            i32::try_from(ch).unwrap_or(i32::MAX),
-        );
-        return clamp_panel_local_rect(panel, local)
-            .filter(|&rect| {
-                panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
-            })
-            .map(|rect| BlurRectSpec {
-                rect,
-                corner_radius_override: Some(cr as f32),
-            })
-            .into_iter()
-            .collect();
+    if let Some(custom) = custom {
+        return resolve_custom_blur_rect(panel, logical_output_size, custom);
     }
 
     match extract_committed_input_region(panel) {
@@ -767,7 +941,7 @@ fn panel_wants_shadow(
     is_full_width_bar: bool,
 ) -> bool {
     // The dock paints the selected window style's shadows into its own frame.
-    if panel.panel_key.starts_with("dock:") {
+    if panel.panel_key.starts_with("dock:") || panel.role == PanelRole::Desktop {
         return false;
     }
     let floating_layer = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay);
@@ -883,11 +1057,17 @@ fn build_panel_draw_spec_inner(
         .map(|spec| build_single_blur_region(panel, spec, ctx))
         .collect();
 
+    let (desktop_sample_rev, desktop_damage_rects) = panel
+        .desktop
+        .as_ref()
+        .map_or((0, Vec::new()), |d| (d.sample_revision(), d.damage_rects()));
     PanelDrawSpec {
         panel_id: panel.id,
         layer: panel.paint_layer(),
         rect,
         blur_regions,
+        desktop_sample_rev,
+        desktop_damage_rects,
     }
 }
 

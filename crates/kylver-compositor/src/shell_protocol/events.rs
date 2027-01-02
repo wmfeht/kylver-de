@@ -233,6 +233,11 @@ impl ShellProtocolState {
     }
 
     pub fn broadcast_lock_state_changed(&mut self, locked: bool, secure: bool) {
+        if locked {
+            self.clear_sensitive_desktop_buffers_for_lock();
+        } else {
+            self.notify_desktop_unlocked();
+        }
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         let locked_u32 = u32::from(locked);
         let secure_u32 = u32::from(secure);

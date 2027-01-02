@@ -504,7 +504,7 @@ impl StageBSceneHost {
     ) -> Result<StageBFrameReport, GpuError> {
         let (mut encoder, viewport, hdr_ctx, mut target) = frame;
         let dirty_panels_encoded =
-            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
+            self.sync_and_encode_shell_panels(state, panel_host, (&mut encoder, None))?;
 
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let ctx = panel_host_ref.context();

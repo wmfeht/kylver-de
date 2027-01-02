@@ -2,6 +2,7 @@
 
 mod alpha_modifier;
 mod background_effect;
+mod desktop_widgets;
 mod layer_shell;
 mod local_box;
 mod seat_security;
@@ -27,6 +28,7 @@ fn main() {
         Box::new(toplevel_tag::ToplevelTagTest),
         Box::new(session_management::SessionManagementTest),
         Box::new(workspace_toplevel_mgmt::WorkspaceToplevelMgmtTest),
+        Box::new(desktop_widgets::DesktopWidgetsTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-core host error: {err}");

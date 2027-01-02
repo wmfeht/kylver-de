@@ -329,7 +329,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 21);
+        assert_eq!(iface.version, 22);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -377,6 +377,7 @@ mod tests {
             (26, "request_xwayland_window_consent", 18),
             (27, "request_xwayland_window_updates_consent", 18),
             (28, "launch_desktop_app_tracked", 19),
+            (29, "desktop_capabilities", 22),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -385,11 +386,23 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_panel_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 8);
+        assert_eq!(iface.version, 9);
         assert_eq!(iface.requests[7].name, "set_blur_rect");
         assert_eq!(iface.requests[7].since, 7);
         assert_eq!(iface.requests[8].name, "set_protected");
         assert_eq!(iface.requests[8].since, 8);
+        assert_eq!(iface.requests[9].name, "commit_desktop_scene");
+        assert_eq!(iface.requests[9].since, 9);
+        assert_eq!(iface.requests[10].name, "set_desktop_frame_subscription");
+        assert_eq!(iface.requests[10].since, 9);
+        assert_eq!(iface.events[3].name, "desktop_visibility");
+        assert_eq!(iface.events[3].since, 9);
+        assert_eq!(iface.events[4].name, "desktop_frame_sample");
+        assert_eq!(iface.events[4].since, 9);
+        assert_eq!(iface.events[5].name, "desktop_presented");
+        assert_eq!(iface.events[5].since, 9);
+        assert_eq!(iface.events[6].name, "desktop_rejected");
+        assert_eq!(iface.events[6].since, 9);
     }
 
     #[cfg(feature = "client")]
@@ -458,6 +471,7 @@ mod tests {
         assert_eq!(PanelRole::Modal as u32, 3);
         assert_eq!(PanelRole::Hud as u32, 4);
         assert_eq!(PanelRole::Notification as u32, 5);
+        assert_eq!(PanelRole::Desktop as u32, 6);
 
         assert_eq!(PanelLayer::Background as u32, 0);
         assert_eq!(PanelLayer::Bottom as u32, 1);
@@ -661,6 +675,50 @@ mod tests {
                 let _ = (slot_idx, frame_seq);
             }
             PanelEvent::Closed => {}
+            PanelEvent::DesktopVisibility {
+                output_name,
+                generation,
+                visible_mask_lo,
+                visible_mask_hi,
+                fully_occluded,
+            } => {
+                let _ = (
+                    output_name,
+                    generation,
+                    visible_mask_lo,
+                    visible_mask_hi,
+                    fully_occluded,
+                );
+            }
+            PanelEvent::DesktopFrameSample {
+                output_name,
+                generation,
+                now_ms,
+                dt_ms,
+            } => {
+                let _ = (output_name, generation, now_ms, dt_ms);
+            }
+            PanelEvent::DesktopPresented {
+                scene_seq,
+                generation,
+                completed_tracks_mask_lo,
+                completed_tracks_mask_hi,
+            } => {
+                let _ = (
+                    scene_seq,
+                    generation,
+                    completed_tracks_mask_lo,
+                    completed_tracks_mask_hi,
+                );
+            }
+            PanelEvent::DesktopRejected {
+                scene_seq,
+                generation,
+                record_index,
+                reason,
+            } => {
+                let _ = (scene_seq, generation, record_index, reason);
+            }
         };
     }
 
@@ -966,7 +1024,10 @@ mod tests {
                     wants_next_frame,
                 );
             }
-            PanelRequest::SetProtected { .. } | PanelRequest::Destroy => {}
+            PanelRequest::SetProtected { .. }
+            | PanelRequest::CommitDesktopScene { .. }
+            | PanelRequest::SetDesktopFrameSubscription { .. }
+            | PanelRequest::Destroy => {}
             PanelRequest::SetBlurRect {
                 x,
                 y,

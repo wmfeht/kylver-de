@@ -41,14 +41,14 @@ pub(crate) fn shell_panel_contains_input_point(
     let surf_x = local_px - f64::from(panel.geometry.x);
     let surf_y = local_py - f64::from(panel.geometry.y);
     let surf_pt: Point<i32, Logical> = (surf_x.floor() as i32, surf_y.floor() as i32).into();
+    let is_desktop = panel.role == PanelRole::Desktop;
     with_states(&panel.surface, |states| {
-        states
-            .cached_state
-            .get::<SurfaceAttributes>()
-            .current()
-            .input_region
-            .as_ref()
-            .is_none_or(|region| region.contains(surf_pt))
+        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+        match attrs.current().input_region.as_ref() {
+            Some(r) => r.contains(surf_pt),
+            // Desktop widget planes are click-through unless given an explicit input region.
+            None => !is_desktop,
+        }
     })
 }
 
@@ -480,6 +480,10 @@ impl KylverState {
         Some((out_x, out_y))
     }
 
+    fn panel_skipped_by_role(&self, panel: &ShellPanelRecord) -> bool {
+        panel.role == PanelRole::Hud || (panel.role == PanelRole::Desktop && self.core.is_locked())
+    }
+
     pub(super) fn shell_panel_under_point_in_layers(
         &self,
         pos: Point<f64, Logical>,
@@ -487,7 +491,7 @@ impl KylverState {
         max_rank: u8,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         for panel in self.shell.visible_panels_front_to_back() {
-            if panel.role == PanelRole::Hud {
+            if self.panel_skipped_by_role(panel) {
                 continue;
             }
             let rank = panel_layer_rank(panel.layer);

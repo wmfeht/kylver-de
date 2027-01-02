@@ -545,6 +545,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         .state
         .update_drm_syncobj_device(rt.primary_gpu().drm_fd.clone());
     rt.state.shell.send_gpu_reset();
+    rt.state.shell.notify_desktop_gpu_reset();
     rt.state.rune_surfaces.send_gpu_reset();
     rt.mark_all_enabled_outputs_dirty();
     info!("Stage B DRM GPU_LOST recovery completed");

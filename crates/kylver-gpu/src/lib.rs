@@ -7,6 +7,7 @@ pub mod capture_readback;
 pub mod client_import;
 pub mod compositor;
 pub mod decoration_host;
+pub mod desktop_mesh;
 pub mod device;
 pub mod direct_scanout;
 pub mod dmabuf_bridge;
@@ -93,6 +94,16 @@ pub use decoration_host::{
     BorderOverlayEffects, DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId,
     OverviewTextSurface, WindowFullFrameDraw,
 };
+pub use desktop_mesh::{
+    DESKTOP_MESH_WGSL, DesktopMeshHost, DesktopMeshPipeline, DesktopPanelDrawTarget,
+    DesktopTrackSampleOutcome, GroupCompositePipeline, GroupDrawContext, GroupDrawParams,
+    GroupScissorRect, IsolatedGroupTarget, IsolatedGroupTargetPool,
+    MAX_ISOLATED_TARGET_BYTES_PER_OUTPUT, MeshCellCoeffs, MeshCellUniform, MeshClipSpec,
+    MeshDrawSpec, RetainedDesktopPlane, RetainedMeshEntry, build_cell_uniforms,
+    build_validated_mesh_grid, clip_coverage, composite_group_layers, compute_group_scissor,
+    encode_srgba8_widget_dither, eval_mesh_cell_fragment_linear, isolated_target_byte_size,
+    smoothstep_unit, solve_cell_uv_cpu, union_wire_rect,
+};
 pub use device::{
     AmdModifierInfo, CaptureFormatModifier, CompositorQueuePriority, DRM_FORMAT_MOD_VENDOR_AMD,
     DrmFormatModifier, DrmNodeId, TransferFormatFeatures, VulkanAdapterPolicy,
@@ -136,8 +147,8 @@ pub use format_table::{
 pub use gradient_ring::GradientRingDraw;
 pub use image_atlas_mirror::MirrorImageAtlas;
 pub use panel_host::{
-    DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
-    PanelTargetMode,
+    DEFAULT_MAX_IDLE_RENDERERS, DesktopPanelEncodeReq, MemfdPanelHost, MemfdPanelSurface,
+    PanelHostMemoryStats, PanelId, PanelTargetMode,
 };
 pub use plasma_border::{BorderFxKind, PlasmaBorderDraw};
 pub use scanout_target::{
