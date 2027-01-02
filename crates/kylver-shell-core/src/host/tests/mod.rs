@@ -547,6 +547,13 @@ fn new_test_host(
     )
 }
 
+fn default_test_bar_factory() -> crate::host::BarDriverFactory {
+    Box::new(|out, _disp| {
+        let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
+        Ok(build_mock_panel(spec, &out.connector_name))
+    })
+}
+
 fn new_test_host_with_hub(
     hub: ServiceHub,
     cutouts: DisplayCutouts,
@@ -568,10 +575,7 @@ fn new_test_host_with_hub(
         launch_reply_tx: None,
         launch_seq: 0,
         pin_result_seq: 0,
-        bar_factory: Some(Box::new(|out, _disp| {
-            let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
-            Ok(build_mock_panel(spec, &out.connector_name))
-        })),
+        bar_factory: Some(default_test_bar_factory()),
         luau_panel_factory: None,
         cutouts,
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
@@ -580,6 +584,7 @@ fn new_test_host_with_hub(
         active_modal: ActiveModalState::new(),
         ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: None,
+        desktop_widgets: None,
         on_reload: None,
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,

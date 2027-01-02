@@ -15,6 +15,11 @@ use super::{
     PORTAL_PICKER_MODAL_EXTENSION_ID, SYNC_SHELL_COMMAND_ACTION, SYNC_SHELL_COMMAND_TARGET,
 };
 
+fn is_desktop_widget_target(target: &str) -> bool {
+    target == "desktop-widgets"
+        || target.starts_with(crate::desktop_widgets::DESKTOP_INBOUND_TARGET_PREFIX)
+}
+
 pub(super) fn parse_command_args(args_json: &str) -> Vec<String> {
     let trimmed = args_json.trim();
     if trimmed.is_empty() {
@@ -66,20 +71,11 @@ pub(super) fn encode_shell_command_reply(
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_shell_command(&mut self, route: CommandRoute<'_>, args_json: &str) {
+        if self.try_dispatch_prelude_command(route, args_json) {
+            return;
+        }
         let CommandRoute { target, action, .. } = route;
-        if target == SYNC_SHELL_COMMAND_TARGET {
-            self.dispatch_sync_shell_command(route, args_json);
-            return;
-        }
-        if target == DIAGNOSTICS_SHELL_COMMAND_TARGET {
-            self.dispatch_diagnostics_shell_command(route);
-            return;
-        }
-
         let args = parse_command_args(args_json);
-        if target == "settings" && self.try_dispatch_deferred_settings(route, &args) {
-            return;
-        }
         let result: Result<serde_json::Value, String> = match target {
             "shell" => self.handle_builtin_shell_command(action, &args),
             "settings" => self.handle_settings_command(action, &args),
@@ -101,6 +97,49 @@ impl<T: HostTransport> HostRuntime<T> {
             _ => self.panel_command(route, &args),
         };
         self.finish_shell_command_reply(route, result);
+    }
+
+    fn try_dispatch_prelude_command(&mut self, route: CommandRoute<'_>, args_json: &str) -> bool {
+        if route.target == SYNC_SHELL_COMMAND_TARGET {
+            self.dispatch_sync_shell_command(route, args_json);
+            return true;
+        }
+        if route.target == DIAGNOSTICS_SHELL_COMMAND_TARGET {
+            self.dispatch_diagnostics_shell_command(route);
+            return true;
+        }
+        let args = parse_command_args(args_json);
+        if route.target == "settings" && self.try_dispatch_deferred_settings(route, &args) {
+            return true;
+        }
+        if is_desktop_widget_target(route.target) {
+            let result = self.handle_desktop_widget_command(route, &args);
+            self.finish_shell_command_reply(route, result);
+            return true;
+        }
+        false
+    }
+
+    fn handle_desktop_widget_command(
+        &mut self,
+        route: CommandRoute<'_>,
+        args: &[String],
+    ) -> CommandResult {
+        let Some(coord_arc) = &self.desktop_widgets else {
+            return Err("desktop widgets disabled".to_owned());
+        };
+        let mut coord = coord_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        coord.handle_control_command(crate::desktop_widgets::ControlCommand {
+            target: route.target,
+            action: route.action,
+            args,
+            now_ms,
+        })
     }
 
     fn dispatch_launcher_command(&mut self, action: &str, args: &[String]) -> CommandResult {

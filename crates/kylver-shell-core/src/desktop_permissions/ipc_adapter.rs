@@ -272,6 +272,14 @@ impl InboundIpcRegistry {
         }
     }
 
+    pub fn unregister_rule(&mut self, placement_id: &str, rule_id: &str) {
+        if let Ok(endpoint) = Self::derive_endpoint(placement_id)
+            && let Some(entry) = self.endpoints.get_mut(&endpoint)
+        {
+            entry.actions.retain(|_, reg| reg.rule.id != rule_id);
+        }
+    }
+
     pub fn submit(&mut self, req: &InboundCallRequest) -> InboundAck {
         match self.validate_and_record(req) {
             Ok(()) => InboundAck::Accepted,

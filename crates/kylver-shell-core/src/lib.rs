@@ -3,6 +3,7 @@
 pub mod a11y;
 pub mod cutout;
 pub mod desktop_permissions;
+pub mod desktop_widgets;
 pub mod hardware_dispatch;
 pub mod host;
 pub mod idle_daemon;
@@ -23,6 +24,24 @@ pub use desktop_permissions::{
     OutboundIpcAdapter, PlacementInteractionState, PolicyConfig, PolicyEnforcer, PolicyError,
     ReplyProjection, ServiceProjection, ServiceSources, TimerDeliveryToken, TimerTokenParams,
     default_grants_store_path, project_outbound_reply, project_service, resolve_grants_store_path,
+};
+pub use desktop_widgets::{
+    ConfigAnchor, ControlCommand, CoordinatorPaths, DESKTOP_INBOUND_TARGET_PREFIX,
+    DESKTOP_PLANE_PANEL_PREFIX, DESKTOP_WIDGETS_CONFIG_FILE, DESKTOP_WIDGETS_CONFIG_VERSION,
+    DesktopCatalog, DesktopPlaneMode, DesktopWidgetConfigError, DesktopWidgetCoordinator,
+    DesktopWidgetPlacement, DesktopWidgetsConfig, DiscoveredDesktopPackage, ExportImportError,
+    ExternalChangeStatus, ExternalConflictPrompt, ImportPreview, LogicalOutput,
+    NO_DESKTOP_WIDGETS_ENV_VAR, ParkReason, ParkedPlacement, PlacementEditorAction,
+    PlacementEditorEffect, PlacementEditorState, PlacementLayoutSummary, ResolvedPlacement,
+    ResourceFootprint, SanitizedWidgetExport, SwapCandidate, SwapOutcome, WidgetHealthRecord,
+    WidgetHealthStatus, WidgetInputContext, apply_import, candidate_rect_on_output,
+    check_external_change, collect_desktop_extension_ids, compute_plane_input_region,
+    compute_widget_hit_rects, default_config_path, detect_conflicting_ids,
+    discover_desktop_packages, filter_settings_for_luau, is_desktop_manifest_dir,
+    is_desktop_widgets_disabled, is_desktop_widgets_disabled_from_env, load_config,
+    merge_settings_preserving_unknown, parse_and_validate_config, preview_import,
+    raw_declares_desktop_kind, reduce_placement_editor, resolve_config_path, resolve_layout,
+    sanitize_for_export, save_config_atomic, to_protocol_input_region, validate_config,
 };
 pub use hardware_dispatch::{
     DEFAULT_MAX_VOLUME, OVER_AMPLIFIED_MAX_VOLUME, dispatch_hardware_command,

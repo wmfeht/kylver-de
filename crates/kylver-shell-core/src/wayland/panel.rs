@@ -2,13 +2,43 @@
 
 use std::os::fd::BorrowedFd;
 
-use kylver_protocol::shm_ring::FrameCommitMeta;
+use kylver_protocol::shm_ring::{DesktopCommitMeta, FrameCommitMeta};
 use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
 
 use super::{WaylandPanelHandle, WaylandShellState};
 
 impl WaylandPanelHandle {
+    pub fn commit_desktop_frame(&self, meta: &DesktopCommitMeta) -> bool {
+        if self.destroyed || self.version() < 9 {
+            return false;
+        }
+        self.panel.commit_desktop_scene(
+            meta.slot_idx,
+            meta.frame_seq,
+            meta.scene_seq,
+            meta.generation,
+            meta.resource_epoch,
+            meta.payload_offset,
+            meta.payload_bytes,
+            meta.instance_count,
+            meta.atlas_dirty_y_start,
+            meta.atlas_dirty_y_end,
+            meta.atlas_width,
+            meta.atlas_height,
+        );
+        true
+    }
+
+    pub fn set_desktop_frame_subscription(&self, enabled: bool, max_hz: u32) -> bool {
+        if self.destroyed || self.version() < 9 {
+            return false;
+        }
+        self.panel
+            .set_desktop_frame_subscription(u32::from(enabled), max_hz);
+        true
+    }
+
     pub(crate) fn set_protected(&self, protected: bool) -> bool {
         if self.destroyed || !self.supports_protection || self.version() < 8 {
             return false;

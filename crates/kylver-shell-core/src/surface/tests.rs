@@ -22,6 +22,7 @@ fn surface_enums_map_to_protocol_wire_values() {
         (PanelRole::Modal, 3),
         (PanelRole::Hud, 4),
         (PanelRole::Notification, 5),
+        (PanelRole::Desktop, 6),
     ] {
         assert_eq!(role.to_protocol() as u32, value, "{role:?}");
     }

@@ -74,6 +74,7 @@ pub enum PanelRole {
     Modal,
     Hud,
     Notification,
+    Desktop,
 }
 
 impl PanelRole {
@@ -86,6 +87,7 @@ impl PanelRole {
             Self::Modal => ProtocolPanelRole::Modal,
             Self::Hud => ProtocolPanelRole::Hud,
             Self::Notification => ProtocolPanelRole::Notification,
+            Self::Desktop => ProtocolPanelRole::Desktop,
         }
     }
 
@@ -98,6 +100,7 @@ impl PanelRole {
             Self::Modal => "modal",
             Self::Hud => "hud",
             Self::Notification => "notification",
+            Self::Desktop => "desktop",
         }
     }
 }

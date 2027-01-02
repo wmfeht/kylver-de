@@ -254,6 +254,11 @@ impl GrantStore {
         rule_id: &str,
         binding: &GrantBinding,
     ) -> bool {
+        if binding.package_digest.trim().is_empty()
+            || binding.normalized_rule_fingerprint.trim().is_empty()
+        {
+            return false;
+        }
         let key = (placement_id.to_owned(), rule_id.to_owned());
         let Some(rec) = self.entries.get(&key) else {
             return false;
