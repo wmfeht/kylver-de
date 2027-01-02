@@ -67,10 +67,10 @@ use std::collections::{HashMap, HashSet};
 use kylver_core::{OutputId, WindowId, WindowPose};
 use kylver_gpu::{
     AsyncCaptureReadback, BackdropBlurPipeline, ClientBufferId, DecorationRenderHost,
-    DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
-    DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass, MemfdPanelHost,
-    OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmTextureCache,
-    SinglePixelTextureCache, VulkanCaptureContext, VulkanHostContext,
+    DecorationSurfaceId, DesktopMeshHost, DirectScanoutDecision, DirectScanoutFallbackReason,
+    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass,
+    MemfdPanelHost, OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey,
+    ShmTextureCache, SinglePixelTextureCache, VulkanCaptureContext, VulkanHostContext,
 };
 use kylver_ssd::{SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec};
 use kylver_tokens::SemanticTokens;
@@ -133,6 +133,7 @@ pub struct StageBSceneHost {
     pub compositor: SceneCompositor,
     pub backdrop_blur: BackdropBlurPipeline,
     pub decoration_host: DecorationRenderHost,
+    pub desktop_mesh: DesktopMeshHost,
     capture_ctx: Option<VulkanCaptureContext>,
     capture_ctx_init_attempted: bool,
     wallpapers: OutputWallpapers,
@@ -210,6 +211,7 @@ impl StageBSceneHost {
             compositor: SceneCompositor::new(ctx)?,
             backdrop_blur: BackdropBlurPipeline::new(),
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
+            desktop_mesh: DesktopMeshHost::new(ctx)?,
             capture_ctx: None,
             capture_ctx_init_attempted: false,
             wallpapers: OutputWallpapers::default(),
@@ -638,9 +640,10 @@ impl StageBSceneHost {
         self.wallpapers.invalidate_gpu_slots();
         self.wallpaper_blurs.clear();
         self.clear_decorations();
-        // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
-        // the old `VulkanHostContext` / `VkDevice`.
+        // Drop all GPU backing textures owned by `decoration_host` and `desktop_mesh` BEFORE
+        // `panel_host` tears down the old `VulkanHostContext` / `VkDevice`.
         self.decoration_host.clear();
+        self.desktop_mesh.clear();
         self.intermediate_target = None;
         self.capture_target = None;
         self.capture_bgra_target = None;
@@ -655,6 +658,7 @@ impl StageBSceneHost {
         self.compositor.reset_for_gpu_lost(panel_host.context())?;
         self.decoration_host
             .handle_gpu_reset(panel_host.context())?;
+        self.desktop_mesh.reset_for_gpu_lost(panel_host.context())?;
         self.deco_ctx_generation = panel_host.context_generation();
         Ok(())
     }

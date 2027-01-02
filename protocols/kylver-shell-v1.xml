@@ -33,7 +33,7 @@
       <entry name="modal" value="3" summary="centered modal dialog or picker"/>
       <entry name="hud" value="4" summary="non-interactive on-screen display or HUD"/>
       <entry name="notification" value="5" summary="notification toast overlay"/>
-      <entry name="desktop" value="6" since="22" summary="desktop widget plane on bottom layer"/>
+      <entry name="desktop" value="6" since="22" summary="desktop widget plane on bottom layer; null input region is click-through"/>
     </enum>
 
     <enum name="panel_layer">

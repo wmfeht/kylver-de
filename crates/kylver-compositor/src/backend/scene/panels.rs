@@ -338,6 +338,18 @@ fn discard_pending_fresh_if_empty(panel: &mut ShellPanelRecord, res: &Result<usi
     }
 }
 
+fn flush_desktop_atlas_resync(panel: &mut ShellPanelRecord, panel_host: &mut MemfdPanelHost) {
+    let Some(ref mut desktop) = panel.desktop else {
+        return;
+    };
+    if !desktop.atlas_resync_pending {
+        return;
+    }
+    if panel_host.invalidate_panel_atlases(panel.id) {
+        desktop.atlas_resync_pending = false;
+    }
+}
+
 fn sync_shell_panel_record(
     panel: &mut ShellPanelRecord,
     panel_host: &mut MemfdPanelHost,
@@ -346,6 +358,7 @@ fn sync_shell_panel_record(
 ) -> Result<(usize, bool), GpuError> {
     // A discarded encoder must never release the previous protected texture.
     panel.protection.finish(false);
+    flush_desktop_atlas_resync(panel, panel_host);
     if !panel.visible && panel.pending_commit.is_none() {
         if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
             attach_pending_ring(panel, panel_host);
@@ -483,7 +496,38 @@ impl StageBSceneHost {
             }
         }
 
+        self.encode_desktop_mesh_panels(state, panel_host, encoder);
         Ok(dirty_encoded)
+    }
+
+    fn encode_desktop_mesh_panels(
+        &mut self,
+        state: &KylverState,
+        panel_host: &MemfdPanelHost,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        self.desktop_mesh.begin_frame();
+        let ctx = panel_host.context();
+        for panel in state.shell.panels() {
+            if panel.role != PanelRole::Desktop || !panel.visible {
+                continue;
+            }
+            let Some(plane) = panel.desktop.as_ref().and_then(|d| d.retained.as_ref()) else {
+                continue;
+            };
+            let Some((view, viewport)) = panel_host.panel_render_view(panel.id) else {
+                continue;
+            };
+            self.desktop_mesh.render_desktop_panel(
+                kylver_gpu::DesktopPanelDrawTarget {
+                    ctx,
+                    encoder,
+                    target_view: view,
+                    viewport,
+                },
+                plane,
+            );
+        }
     }
 }
 
@@ -520,6 +564,19 @@ fn is_private_desktop_panel(panel: &ShellPanelRecord) -> bool {
             .is_some_and(crate::shell_protocol::DesktopPanelState::has_private_widgets)
 }
 
+fn panel_hidden_by_fullscreen(panel: &ShellPanelRecord, has_fullscreen: bool) -> bool {
+    let covered_layer = panel.role == PanelRole::Desktop
+        || matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top);
+    has_fullscreen && covered_layer
+}
+
+fn panel_hidden_in_capture(panel: &ShellPanelRecord, exclude_capture_ui: bool) -> bool {
+    if !exclude_capture_ui {
+        return false;
+    }
+    is_private_desktop_panel(panel) || panel.protection.blocked() || is_capture_ui_panel(panel)
+}
+
 fn should_skip_panel(
     panel: &ShellPanelRecord,
     state: &KylverState,
@@ -530,14 +587,9 @@ fn should_skip_panel(
     {
         return true;
     }
-    let hidden_by_fullscreen = filter.has_fullscreen
-        && (panel.role == PanelRole::Desktop
-            || matches!(panel.layer, PanelLayer::Bar | PanelLayer::Top));
-    let hidden_in_capture = filter.exclude_capture_ui
-        && (is_private_desktop_panel(panel)
-            || panel.protection.blocked()
-            || is_capture_ui_panel(panel));
-    panel.freshness.is_awaiting() || hidden_by_fullscreen || hidden_in_capture
+    panel.freshness.is_awaiting()
+        || panel_hidden_by_fullscreen(panel, filter.has_fullscreen)
+        || panel_hidden_in_capture(panel, filter.exclude_capture_ui)
 }
 
 pub(super) fn collect_visible_panel_draws_for_output(

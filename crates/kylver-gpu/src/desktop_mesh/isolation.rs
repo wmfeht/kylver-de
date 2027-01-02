@@ -75,6 +75,7 @@ pub struct IsolatedGroupTarget {
     pub width: u32,
     pub height: u32,
     pub byte_size: usize,
+    pub in_use: bool,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -134,6 +135,24 @@ impl IsolatedGroupTargetPool {
             .is_some_and(|total| total <= self.budget_bytes)
     }
 
+    pub fn begin_frame(&mut self) {
+        for target in &mut self.targets {
+            target.in_use = false;
+        }
+    }
+
+    fn find_reusable_slot(&self, width: u32, height: u32) -> Option<usize> {
+        self.targets
+            .iter()
+            .position(|t| !t.in_use && t.width >= width && t.height >= height)
+    }
+
+    pub fn release_slot(&mut self, idx: usize) {
+        if let Some(target) = self.targets.get_mut(idx) {
+            target.in_use = false;
+        }
+    }
+
     pub fn acquire_slot(
         &mut self,
         device: &wgpu::Device,
@@ -144,11 +163,8 @@ impl IsolatedGroupTargetPool {
         if bytes == 0 || bytes > self.budget_bytes {
             return None;
         }
-        if let Some(idx) = self
-            .targets
-            .iter()
-            .position(|t| t.width >= width && t.height >= height)
-        {
+        if let Some(idx) = self.find_reusable_slot(width, height) {
+            self.targets[idx].in_use = true;
             return Some(idx);
         }
         let next_total = self.allocated_bytes.checked_add(bytes)?;
@@ -177,6 +193,7 @@ impl IsolatedGroupTargetPool {
             width,
             height,
             byte_size: bytes,
+            in_use: true,
             texture,
             view,
         });

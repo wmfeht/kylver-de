@@ -102,6 +102,9 @@ impl DesktopPanelState {
         }
         self.frame_subscription = None;
         self.last_damage_rects.clear();
+        self.last_presented_scene_seq = None;
+        self.last_emitted_completed_mask = 0;
+        self.last_visibility_key = None;
         self.suppressed_by_lock = true;
     }
 
@@ -114,6 +117,15 @@ impl DesktopPanelState {
                 self.retained = Some(plane);
                 Ok(rects)
             }
+        }
+    }
+
+    fn rebuild_after_gpu_reset(&mut self, panel_id: PanelId) {
+        self.atlas_resync_pending = true;
+        if let Some(ref mut plane) = self.retained
+            && let Err((_, reason)) = plane.notify_gpu_reset()
+        {
+            warn!(panel = %panel_id, reason = %reason, "failed to rebuild retained desktop mesh on GPU reset");
         }
     }
 
@@ -326,6 +338,15 @@ pub(super) fn commit_scene(
         );
         return;
     }
+    if locked {
+        reject_and_release(
+            panel,
+            resource,
+            &meta,
+            (0, "desktop scene rejected while session is locked"),
+        );
+        return;
+    }
     let rev = match decode_and_validate_payload(panel, &meta) {
         Ok(rev) => rev,
         Err((idx, reason)) => {
@@ -367,8 +388,7 @@ pub(super) fn set_frame_subscription(
         desktop.frame_subscription = None;
         return;
     }
-    let capped = max_hz.clamp(1, MAX_DESKTOP_FRAME_SAMPLE_HZ);
-    let effective_hz = capped.min(DEFAULT_DESKTOP_FRAME_SAMPLE_CAP_HZ.max(capped));
+    let effective_hz = max_hz.clamp(1, DEFAULT_DESKTOP_FRAME_SAMPLE_CAP_HZ);
     desktop.frame_subscription = Some(DesktopFrameSubscription {
         enabled: true,
         max_hz: effective_hz,
@@ -386,7 +406,7 @@ fn record_sample_damage(
     outcome: &DesktopTrackSampleOutcome,
     summary: &mut DesktopSampleSummary,
 ) {
-    summary.needs_redraw |= outcome.has_active_tracks;
+    summary.needs_redraw |= outcome.has_active_tracks || !outcome.damage_rects.is_empty();
     if outcome.damage_rects.is_empty() {
         return;
     }
@@ -554,6 +574,16 @@ impl ShellProtocolState {
                 && let Some(ref mut desktop) = panel.desktop
             {
                 desktop.suppressed_by_lock = false;
+            }
+        }
+    }
+
+    pub fn notify_desktop_gpu_reset(&mut self) {
+        for panel in self.panels.values_mut() {
+            if panel.role == PanelRole::Desktop
+                && let Some(ref mut desktop) = panel.desktop
+            {
+                desktop.rebuild_after_gpu_reset(panel.id);
             }
         }
     }

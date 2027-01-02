@@ -85,6 +85,77 @@ pub(super) struct PreparedFrameScene {
     pub(super) active_fades: HashMap<WindowId, ActiveCrossfadeDraw>,
 }
 
+fn update_desktop_planes_for_output(
+    state: &mut KylverState,
+    viewport: &OutputSceneViewport,
+    options: StageBRenderOptions,
+) {
+    let out_name = viewport
+        .core_output_snap
+        .as_ref()
+        .map(|o| o.name.clone())
+        .or_else(|| {
+            state
+                .outputs
+                .get(viewport.scene_output_id)
+                .map(|o| o.info.name.clone())
+        });
+    let Some(ref out_name) = out_name else {
+        return;
+    };
+    let has_fullscreen = state
+        .core
+        .has_fullscreen_on_output(viewport.scene_output_id);
+    let suppressed = has_fullscreen || options.exclude_capture_ui || state.core.is_locked();
+    let now_ms = state.start_time.elapsed().as_millis() as u64;
+    let reports = collect_desktop_visibility_reports(state, out_name, suppressed);
+    for report in reports {
+        state
+            .shell
+            .emit_desktop_visibility(crate::shell_protocol::DesktopVisibilityReport {
+                panel_id: report.0,
+                output_name: out_name,
+                generation: report.1,
+                visible_mask: report.2,
+                fully_occluded: suppressed,
+            });
+    }
+    let sample =
+        state
+            .shell
+            .sample_desktop_tracks_for_output(crate::shell_protocol::DesktopSampleRequest {
+                output_name: out_name,
+                now_ms,
+                suppressed,
+                reduced_motion: false,
+            });
+    if sample.needs_redraw {
+        state.needs_redraw = true;
+    }
+}
+
+fn collect_desktop_visibility_reports(
+    state: &KylverState,
+    out_name: &str,
+    suppressed: bool,
+) -> Vec<(kylver_gpu::PanelId, u64, u64)> {
+    use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelRole;
+    state
+        .shell
+        .panels()
+        .filter(|p| p.role == PanelRole::Desktop && p.output_name.as_deref() == Some(out_name))
+        .filter_map(|p| {
+            let plane = p.desktop.as_ref()?.retained.as_ref()?;
+            let visible_mask = if suppressed {
+                0
+            } else {
+                plane.visible_widget_mask()
+            };
+            Some((p.id, plane.header().generation, visible_mask))
+        })
+        .collect()
+}
+
 pub(super) fn resolve_frame_software_cursor_icon(
     state: &KylverState,
     ssd_icon: SsdCursorIcon,
@@ -553,12 +624,19 @@ impl StageBSceneHost {
         );
         self.begin_frame_scene_prep(state, &hdr_ctx, spec.target_encoding);
 
+        let max_tex_dim = panel_host
+            .context()
+            .device()
+            .limits()
+            .max_texture_dimension_2d
+            .max(1);
+        let viewport = OutputSceneViewport::resolve(state, spec, max_tex_dim);
+        update_desktop_planes_for_output(state, &viewport, options);
+
         let dirty_panels_encoded =
             self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let ctx = panel_host_ref.context();
-        let max_tex_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
-        let viewport = OutputSceneViewport::resolve(state, spec, max_tex_dim);
 
         let (assets, encoder) = self.sync_frame_assets(
             ctx,

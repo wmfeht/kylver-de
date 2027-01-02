@@ -47,35 +47,7 @@ pub(super) fn request(
         SetKeyboardInteractivity { mode } => keyboard(state, panel_id, mode),
         SetProtected { protected } => set_protected(state, panel_id, protected != 0),
         SetVisible { visible } => set_visible(state, panel_id, visible != 0),
-        CommitFrame {
-            slot_idx,
-            frame_seq,
-            instance_count,
-            atlas_dirty_y_start,
-            atlas_dirty_y_end,
-            atlas_width,
-            atlas_height,
-            glass_blur_px,
-            glass_opacity_u8,
-            wants_next_frame,
-        } => {
-            let meta = FrameCommitMeta {
-                slot_idx,
-                frame_seq,
-                instance_count,
-                atlas_dirty_y_start,
-                atlas_dirty_y_end,
-                atlas_width,
-                atlas_height,
-                glass: PanelGlassSpec {
-                    blur_px: glass_blur_px,
-                    opacity_u8: u8::try_from(glass_opacity_u8).unwrap_or(u8::MAX),
-                },
-                wants_next_frame: wants_next_frame != 0,
-            };
-
-            frames::commit(state, panel_id, resource, meta);
-        }
+        CommitFrame { .. } => handle_commit_frame(state, resource, request, panel_id),
         SetBlurRect {
             x,
             y,
@@ -101,6 +73,44 @@ pub(super) fn request(
         }
         _ => {}
     }
+}
+
+fn handle_commit_frame(
+    state: &mut KylverState,
+    resource: &KylverShellPanelV1,
+    request: kylver_shell_panel_v1::Request,
+    panel_id: PanelId,
+) {
+    let kylver_shell_panel_v1::Request::CommitFrame {
+        slot_idx,
+        frame_seq,
+        instance_count,
+        atlas_dirty_y_start,
+        atlas_dirty_y_end,
+        atlas_width,
+        atlas_height,
+        glass_blur_px,
+        glass_opacity_u8,
+        wants_next_frame,
+    } = request
+    else {
+        return;
+    };
+    let meta = FrameCommitMeta {
+        slot_idx,
+        frame_seq,
+        instance_count,
+        atlas_dirty_y_start,
+        atlas_dirty_y_end,
+        atlas_width,
+        atlas_height,
+        glass: PanelGlassSpec {
+            blur_px: glass_blur_px,
+            opacity_u8: u8::try_from(glass_opacity_u8).unwrap_or(u8::MAX),
+        },
+        wants_next_frame: wants_next_frame != 0,
+    };
+    frames::commit(state, panel_id, resource, meta);
 }
 
 fn handle_desktop_request(

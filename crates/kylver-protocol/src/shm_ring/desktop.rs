@@ -145,8 +145,14 @@ mod tests {
     #[test]
     fn desktop_ring_v3_round_trips_with_and_without_image_region() {
         for image_bytes in [0_u32, 4096_u32] {
-            let layout = RingLayout::with_desktop_region(32, 64, 64, image_bytes, 16_384)
-                .expect("v3 ring layout");
+            let layout = RingLayout::from_region_spec(crate::shm_ring::RingRegionSpec {
+                max_instances: 32,
+                atlas_width: 64,
+                atlas_max_height: 64,
+                image_region_bytes: image_bytes,
+                desktop_region_bytes: 16_384,
+            })
+            .expect("v3 ring layout");
             let hdr = layout.to_header();
             assert_eq!(hdr.version, RING_VERSION_DESKTOP);
             assert_eq!(hdr.image_region_bytes, image_bytes);
@@ -201,7 +207,14 @@ mod tests {
         let v2 = RingLayout::with_image_region(8, 16, 16, 1024).expect("v2");
         assert_eq!(v2.to_header().version, RING_VERSION_IMAGES);
 
-        let v3 = RingLayout::with_desktop_region(8, 16, 16, 0, 1024).expect("v3");
+        let v3 = RingLayout::from_region_spec(crate::shm_ring::RingRegionSpec {
+            max_instances: 8,
+            atlas_width: 16,
+            atlas_max_height: 16,
+            image_region_bytes: 0,
+            desktop_region_bytes: 1024,
+        })
+        .expect("v3");
         let mut zero_desktop = v3.to_header().to_bytes();
         zero_desktop[52..56].copy_from_slice(&0_u32.to_le_bytes());
         assert!(matches!(

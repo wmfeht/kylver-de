@@ -9,7 +9,7 @@ use kylver_protocol::{
         DesktopWidgetRecord, MeshPointWire, TrackEasingWire, TrackKindWire, TrackPropertyKind,
         WIDGET_FLAG_PRIVATE, WIDGET_FLAG_VISIBLE, WireRect, encode_scene_revision,
     },
-    shm_ring::{RingLayout, ShmRingWriter},
+    shm_ring::{RingLayout, RingRegionSpec, ShmRingWriter},
     wayland::client::{
         kylver_shell_manager_v1::{
             Edge as ClientEdge, KeyboardInteractivity as ClientKb, PanelLayer as ClientLayer,
@@ -301,11 +301,18 @@ fn mount_desktop_panel_and_commits(
     panel.set_exclusive_zone(ClientEdge::Top, 48);
     panel.set_keyboard_interactivity(ClientKb::Exclusive);
     panel.set_visible(1);
-    panel.set_desktop_frame_subscription(1, 30);
+    panel.set_desktop_frame_subscription(1, 60);
     client.surface = Some(surface);
     client.panel = Some(panel.clone());
 
-    let layout = RingLayout::with_desktop_region(16, 64, 64, 0, 16_384).expect("v3 layout");
+    let layout = RingLayout::from_region_spec(RingRegionSpec {
+        max_instances: 16,
+        atlas_width: 64,
+        atlas_max_height: 64,
+        image_region_bytes: 0,
+        desktop_region_bytes: 16_384,
+    })
+    .expect("v3 layout");
     let writer = ShmRingWriter::create("dw989-test-ring", layout).expect("ring");
     let fd = writer.try_clone_fd().expect("clone fd");
     panel.attach_ring(fd.as_fd(), writer.byte_size_u32());
@@ -345,6 +352,13 @@ fn assert_desktop_role_invariants(
     ));
     assert!(rec.desktop.as_ref().expect("desktop").has_private_widgets());
     assert!(!state.shell.any_wants_next_frame());
+    assert_eq!(
+        rec.desktop
+            .as_ref()
+            .and_then(|d| d.frame_subscription)
+            .map(|s| s.max_hz),
+        Some(crate::shell_protocol::DEFAULT_DESKTOP_FRAME_SAMPLE_CAP_HZ)
+    );
     assert_eq!(client.frame_dones.len(), 2);
     assert_eq!(client.rejected.len(), 1);
     assert_eq!(client.rejected[0].0, 99);
@@ -398,7 +412,18 @@ fn run_visibility_and_pacing_checks(
                 suppressed: false,
                 reduced_motion: false,
             });
-    assert!(!finished.needs_redraw);
+    assert!(finished.needs_redraw);
+
+    let settled =
+        state
+            .shell
+            .sample_desktop_tracks_for_output(crate::shell_protocol::DesktopSampleRequest {
+                output_name: out_name,
+                now_ms: 1300,
+                suppressed: false,
+                reduced_motion: false,
+            });
+    assert!(!settled.needs_redraw);
 }
 
 #[test]
@@ -439,7 +464,7 @@ fn desktop_panel_commit_validation_pacing_visibility_and_lock_clearing() {
     );
     assert_eq!(client.visibility.len(), 1);
     assert!(client.presented.iter().any(|p| p.2 == 1));
-    assert_eq!(client.frame_samples.len(), 2);
+    assert_eq!(client.frame_samples.len(), 3);
 
     state.shell.broadcast_lock_state_changed(true, true);
     let rec_after_lock = state
@@ -447,11 +472,84 @@ fn desktop_panel_commit_validation_pacing_visibility_and_lock_clearing() {
         .panels()
         .find(|p| p.panel_key == "desktop-widgets")
         .expect("desktop panel");
-    assert!(
-        !rec_after_lock
-            .desktop
-            .as_ref()
-            .expect("desktop")
-            .has_private_widgets()
+    let after_desktop = rec_after_lock.desktop.as_ref().expect("desktop");
+    assert!(!after_desktop.has_private_widgets());
+    assert!(after_desktop.last_presented_scene_seq.is_none());
+    assert_eq!(after_desktop.last_emitted_completed_mask, 0);
+    assert!(after_desktop.last_visibility_key.is_none());
+
+    // Post-unlock visibility report with the same mask must emit again.
+    let vis_before = client.visibility.len();
+    state.shell.broadcast_lock_state_changed(false, false);
+    state
+        .shell
+        .emit_desktop_visibility(crate::shell_protocol::DesktopVisibilityReport {
+            panel_id,
+            output_name: &out_name,
+            generation: 5,
+            visible_mask: 0b1,
+            fully_occluded: false,
+        });
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
     );
+    assert_eq!(client.visibility.len(), vis_before + 1);
+}
+
+#[test]
+fn desktop_commit_during_lock_is_rejected_without_retaining_scene() {
+    let (mut display, mut state, conn, mut queue, mut client) = setup_desktop_session(22);
+    state.dispatch(kylver_core::Action::LockSession);
+    assert!(state.core.is_locked());
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("compositor");
+    let mgr = client.manager.clone().expect("manager");
+    let surface = comp.create_surface(&qh, ());
+    let panel = mgr.create_panel(
+        &surface,
+        None,
+        ClientRole::Desktop,
+        ClientLayer::Bottom,
+        "locked-desktop".to_owned(),
+        &qh,
+        (),
+    );
+    let layout = RingLayout::from_region_spec(RingRegionSpec {
+        max_instances: 8,
+        atlas_width: 32,
+        atlas_max_height: 32,
+        image_region_bytes: 0,
+        desktop_region_bytes: 8192,
+    })
+    .expect("v3 layout");
+    let writer = ShmRingWriter::create("dw989-lock-ring", layout).expect("ring");
+    let fd = writer.try_clone_fd().expect("clone fd");
+    panel.attach_ring(fd.as_fd(), writer.byte_size_u32());
+    let payload = encode_scene_revision(&sample_desktop_scene(1, 1, true)).expect("encode");
+    writer
+        .write_slot_desktop_payload(0, 0, &payload)
+        .expect("write");
+    state.needs_redraw = false;
+    panel.commit_desktop_scene(0, 1, 1, 1, 1, 0, payload.len() as u32, 0, 0, 0, 32, 32);
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    let rec = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == "locked-desktop")
+        .expect("panel");
+    assert!(
+        rec.desktop
+            .as_ref()
+            .and_then(|d| d.retained.as_ref())
+            .is_none()
+    );
+    assert_eq!(client.rejected.len(), 1);
+    assert!(client.presented.is_empty());
+    assert_eq!(client.frame_dones.len(), 1);
 }

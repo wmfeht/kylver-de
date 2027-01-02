@@ -211,14 +211,15 @@ impl RetainedDesktopPlane {
             let sample = eval_wire_track(track, now_ms, reduced_motion);
             let value_changed = update_cached_value(&mut self.last_track_values, idx, sample.value);
             outcome.sampled_values.push(sample.value);
-            mark_completed_bit(&mut outcome.completed_tracks_mask, idx, sample.completed);
+            let newly_completed =
+                mark_completed_bit(&mut outcome.completed_tracks_mask, idx, sample.completed);
             apply_visible_track_sample(
                 &self.widgets,
                 TrackVisibilityCtx {
                     widget_slot: track.widget_slot,
                     visible_mask,
                     sample,
-                    value_changed,
+                    dirty: sample.active || value_changed || newly_completed,
                 },
                 &mut outcome,
             );
@@ -350,10 +351,14 @@ fn update_cached_value(cache: &mut [f32], idx: usize, next: f32) -> bool {
     changed
 }
 
-fn mark_completed_bit(mask: &mut u64, idx: usize, completed: bool) {
-    if completed && idx < 64 {
-        *mask |= 1_u64 << idx;
+fn mark_completed_bit(mask: &mut u64, idx: usize, completed: bool) -> bool {
+    if !completed || idx >= 64 {
+        return false;
     }
+    let bit = 1_u64 << idx;
+    let newly_set = (*mask & bit) == 0;
+    *mask |= bit;
+    newly_set
 }
 
 fn slot_is_visible(visible_mask: u64, widget_slot: u16) -> bool {
@@ -364,7 +369,7 @@ struct TrackVisibilityCtx {
     widget_slot: u16,
     visible_mask: u64,
     sample: TrackSample,
-    value_changed: bool,
+    dirty: bool,
 }
 
 fn apply_visible_track_sample(
@@ -376,8 +381,7 @@ fn apply_visible_track_sample(
         return;
     }
     outcome.has_active_tracks |= ctx.sample.active;
-    let dirty = ctx.sample.active || ctx.value_changed || ctx.sample.completed;
-    if !dirty || outcome.damaged_widgets.contains(&ctx.widget_slot) {
+    if !ctx.dirty || outcome.damaged_widgets.contains(&ctx.widget_slot) {
         return;
     }
     if let Some(w) = widgets.iter().find(|w| w.placement_slot == ctx.widget_slot) {

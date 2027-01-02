@@ -13,6 +13,25 @@ use super::*;
 use crate::device::VulkanHostContext;
 use crate::wgpu;
 
+#[derive(Clone, Copy)]
+struct GridSpec {
+    rows: usize,
+    cols: usize,
+    warp: f32,
+}
+
+#[derive(Clone, Copy)]
+struct RasterSize {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MeshShape {
+    rows: u8,
+    cols: u8,
+}
+
 fn pt(pos: [f32; 2], rgb: [f32; 3]) -> MeshPointWire {
     MeshPointWire {
         x: pos[0],
@@ -24,20 +43,20 @@ fn pt(pos: [f32; 2], rgb: [f32; 3]) -> MeshPointWire {
     }
 }
 
-fn build_regular_grid(rows: usize, cols: usize, warp: f32) -> MeshGrid {
-    let mut points = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        let v = r as f32 / (rows - 1) as f32;
-        for c in 0..cols {
-            let u = c as f32 / (cols - 1) as f32;
-            let interior = r > 0 && r + 1 < rows && c > 0 && c + 1 < cols;
+fn build_regular_grid(spec: GridSpec) -> MeshGrid {
+    let mut points = Vec::with_capacity(spec.rows * spec.cols);
+    for r in 0..spec.rows {
+        let v = r as f32 / (spec.rows - 1) as f32;
+        for c in 0..spec.cols {
+            let u = c as f32 / (spec.cols - 1) as f32;
+            let interior = r > 0 && r + 1 < spec.rows && c > 0 && c + 1 < spec.cols;
             let x = if interior {
-                (u + warp * (v - 0.5)).clamp(0.05, 0.95)
+                (u + spec.warp * (v - 0.5)).clamp(0.05, 0.95)
             } else {
                 u
             };
             let y = if interior {
-                (v - warp * (u - 0.5)).clamp(0.05, 0.95)
+                (v - spec.warp * (u - 0.5)).clamp(0.05, 0.95)
             } else {
                 v
             };
@@ -50,14 +69,14 @@ fn build_regular_grid(rows: usize, cols: usize, warp: f32) -> MeshGrid {
             points.push(MeshPoint::new(x, y, color));
         }
     }
-    MeshGrid::new(rows, cols, points).expect("valid mesh grid")
+    MeshGrid::new(spec.rows, spec.cols, points).expect("valid mesh grid")
 }
 
-fn sample_grid_cpu_mirror(grid: &MeshGrid, x: f32, y: f32) -> PremulRgba {
+fn sample_grid_cpu_mirror(grid: &MeshGrid, uv: [f32; 2]) -> PremulRgba {
     for r in 0..(grid.rows() - 1) {
         for c in 0..(grid.cols() - 1) {
             let coeffs = MeshCellCoeffs::from_cell(grid.cell(r, c));
-            if let Some(col) = eval_mesh_cell_fragment_linear(&coeffs, [x, y], 1.0, 1.0) {
+            if let Some(col) = eval_mesh_cell_fragment_linear(&coeffs, uv, 1.0, 1.0) {
                 return col;
             }
         }
@@ -65,39 +84,39 @@ fn sample_grid_cpu_mirror(grid: &MeshGrid, x: f32, y: f32) -> PremulRgba {
     PremulRgba::TRANSPARENT
 }
 
-fn rasterize_cpu_shader_mirror(grid: &MeshGrid, width: u32, height: u32) -> Vec<u8> {
-    let mut out = vec![0_u8; (width * height * 4) as usize];
-    for py in 0..height {
-        let y = (py as f32 + 0.5) / height as f32;
-        for px in 0..width {
-            let x = (px as f32 + 0.5) / width as f32;
-            let chosen = sample_grid_cpu_mirror(grid, x, y);
+fn rasterize_cpu_shader_mirror(grid: &MeshGrid, size: RasterSize) -> Vec<u8> {
+    let mut out = vec![0_u8; (size.width * size.height * 4) as usize];
+    for py in 0..size.height {
+        let y = (py as f32 + 0.5) / size.height as f32;
+        for px in 0..size.width {
+            let x = (px as f32 + 0.5) / size.width as f32;
+            let chosen = sample_grid_cpu_mirror(grid, [x, y]);
             let rgba = encode_srgba8_widget_dither(chosen, PixelCoord::new(px, py), false);
-            let idx = ((py * width + px) * 4) as usize;
+            let idx = ((py * size.width + px) * 4) as usize;
             out[idx..idx + 4].copy_from_slice(&rgba);
         }
     }
     out
 }
 
-fn assert_within_tolerance(actual: &[u8], oracle: &[u8], max_delta: u8, label: &str) {
+fn assert_within_tolerance(actual: &[u8], oracle: &[u8], label: &str) {
     assert_eq!(actual.len(), oracle.len(), "{label}: buffer size mismatch");
     for (i, (&a, &b)) in actual.iter().zip(oracle.iter()).enumerate() {
         let diff = a.abs_diff(b);
         assert!(
-            diff <= max_delta,
-            "{label}: channel byte {i} differed by {diff} (actual={a}, oracle={b}, max={max_delta})"
+            diff <= 2,
+            "{label}: channel byte {i} differed by {diff} (actual={a}, oracle={b}, max=2)"
         );
     }
 }
 
-fn sample_mesh_record(rows: u8, cols: u8, points: Vec<MeshPointWire>) -> DesktopMeshRecord {
+fn sample_mesh_record(shape: MeshShape, points: Vec<MeshPointWire>) -> DesktopMeshRecord {
     let rect = WireRect::new(0.0, 0.0, 100.0, 100.0);
     DesktopMeshRecord {
         widget_slot: 0,
         mesh_index: 0,
-        rows,
-        cols,
+        rows: shape.rows,
+        cols: shape.cols,
         bounds: rect,
         clip_rect: rect,
         clip_radius: 0.0,
@@ -129,8 +148,7 @@ fn sample_revision(rect: WireRect) -> DesktopSceneRevision {
             clip_depth: 0,
         }],
         meshes: vec![sample_mesh_record(
-            2,
-            2,
+            MeshShape { rows: 2, cols: 2 },
             vec![
                 pt([0.0, 0.0], [0.1, 0.2, 0.3]),
                 pt([1.0, 0.0], [0.9, 0.2, 0.3]),
@@ -175,13 +193,34 @@ fn premultiply_rgba8(straight: &[u8]) -> Vec<u8> {
 
 #[test]
 fn shader_math_matches_cpu_oracle_for_2x2_3x3_and_8x8_meshes() {
-    for (rows, cols, warp) in [(2, 2, 0.0), (3, 3, 0.18), (8, 8, 0.12)] {
-        let grid = build_regular_grid(rows, cols, warp);
+    let specs = [
+        GridSpec {
+            rows: 2,
+            cols: 2,
+            warp: 0.0,
+        },
+        GridSpec {
+            rows: 3,
+            cols: 3,
+            warp: 0.18,
+        },
+        GridSpec {
+            rows: 8,
+            cols: 8,
+            warp: 0.12,
+        },
+    ];
+    let size = RasterSize {
+        width: 48,
+        height: 48,
+    };
+    for spec in specs {
+        let grid = build_regular_grid(spec);
         let oracle = grid
-            .rasterize_rgba8(RasterOptions::new(48, 48))
+            .rasterize_rgba8(RasterOptions::new(size.width, size.height))
             .expect("oracle");
-        let mirror = rasterize_cpu_shader_mirror(&grid, 48, 48);
-        assert_within_tolerance(&mirror, &oracle, 2, &format!("{rows}x{cols}"));
+        let mirror = rasterize_cpu_shader_mirror(&grid, size);
+        assert_within_tolerance(&mirror, &oracle, &format!("{}x{}", spec.rows, spec.cols));
     }
 }
 
@@ -214,8 +253,7 @@ fn overlapping_group_opacity_50_percent_and_8_8_percent_point_alpha() {
 #[test]
 fn rejects_nan_and_folded_mesh_records() {
     let nan = sample_mesh_record(
-        2,
-        2,
+        MeshShape { rows: 2, cols: 2 },
         vec![
             pt([f32::NAN, 0.0], [0.0, 0.0, 0.0]),
             pt([1.0, 0.0], [1.0, 0.0, 0.0]),
@@ -226,8 +264,7 @@ fn rejects_nan_and_folded_mesh_records() {
     assert!(build_validated_mesh_grid(&nan).is_err());
 
     let folded = sample_mesh_record(
-        3,
-        3,
+        MeshShape { rows: 3, cols: 3 },
         vec![
             pt([0.0, 0.0], [0.0, 0.0, 0.0]),
             pt([0.5, 0.0], [0.5, 0.0, 0.0]),
@@ -244,7 +281,7 @@ fn rejects_nan_and_folded_mesh_records() {
 }
 
 #[test]
-fn isolated_target_pool_enforces_16mib_budget() {
+fn isolated_target_pool_enforces_budget_and_prevents_aliasing() {
     let pool = IsolatedGroupTargetPool::new();
     assert_eq!(pool.budget_bytes(), MAX_ISOLATED_TARGET_BYTES_PER_OUTPUT);
     assert!(pool.can_allocate(1024, 1024));
@@ -259,6 +296,25 @@ fn isolated_target_pool_enforces_16mib_budget() {
         compute_group_scissor(WireRect::new(-10.0, 5.2, 50.3, 40.4), (100, 100)),
         expected
     );
+
+    let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+        return;
+    };
+    let mut gpu_pool = IsolatedGroupTargetPool::new();
+    gpu_pool.begin_frame();
+    let a = gpu_pool.acquire_slot(ctx.device(), 64, 64).expect("slot a");
+    let b = gpu_pool.acquire_slot(ctx.device(), 64, 64).expect("slot b");
+    assert_ne!(a, b);
+    gpu_pool.release_slot(a);
+    let reused = gpu_pool
+        .acquire_slot(ctx.device(), 64, 64)
+        .expect("reuse slot a");
+    assert_eq!(reused, a);
+    gpu_pool.begin_frame();
+    let fresh = gpu_pool
+        .acquire_slot(ctx.device(), 64, 64)
+        .expect("fresh frame slot");
+    assert_eq!(fresh, a);
 }
 
 #[test]
@@ -278,6 +334,11 @@ fn retained_plane_tracks_damage_privacy_and_gpu_reset() {
     let done = plane.sample_tracks(1200, 1, false);
     assert!(!done.has_active_tracks);
     assert_eq!(done.completed_tracks_mask, 1);
+    assert_eq!(done.damage_rects, vec![rect]);
+
+    let idle = plane.sample_tracks(1300, 1, false);
+    assert!(!idle.has_active_tracks);
+    assert!(idle.damage_rects.is_empty());
 
     let mut rev2 = rev;
     rev2.header.scene_seq = 2;
@@ -297,7 +358,7 @@ fn retained_plane_tracks_damage_privacy_and_gpu_reset() {
 
 fn render_mesh_target(
     ctx: &VulkanHostContext,
-    size: (u32, u32),
+    size: RasterSize,
     uniforms: &[MeshCellUniform],
 ) -> wgpu::Texture {
     let device = ctx.device();
@@ -305,8 +366,8 @@ fn render_mesh_target(
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("dw989-mesh-test-target"),
         size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
+            width: size.width,
+            height: size.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -346,16 +407,20 @@ fn render_mesh_target(
 }
 
 #[test]
-fn offscreen_gpu_pipeline_matches_cpu_oracle_when_adapter_available() {
+fn pipeline_upload_reallocation_preserves_prior_frame_ranges() {
     let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
         return;
     };
-    let (w, h) = (32_u32, 32_u32);
-    let grid = build_regular_grid(3, 3, 0.14);
-    let rect = WireRect::new(0.0, 0.0, w as f32, h as f32);
-    let uniforms = build_cell_uniforms(
+    let mut pipeline = DesktopMeshPipeline::new(ctx.device()).expect("pipeline");
+    let grid = build_regular_grid(GridSpec {
+        rows: 2,
+        cols: 2,
+        warp: 0.0,
+    });
+    let rect = WireRect::new(0.0, 0.0, 16.0, 16.0);
+    let one = build_cell_uniforms(
         MeshDrawSpec {
-            viewport: (w, h),
+            viewport: (16, 16),
             bounds: rect,
             clip_rect: rect,
             clip_radius: 0.0,
@@ -364,10 +429,48 @@ fn offscreen_gpu_pipeline_matches_cpu_oracle_when_adapter_available() {
         },
         &grid,
     );
-    let target = render_mesh_target(&ctx, (w, h), &uniforms);
-    let pixels = crate::readback_texture_rgba(&ctx, &target, w, h).expect("readback mesh pixels");
+    pipeline.begin_frame();
+    let initial_cap = pipeline.capacity();
+    let first = pipeline.upload_cells(&ctx, &one);
+    let batch: Vec<MeshCellUniform> = std::iter::repeat_n(one[0], initial_cap).collect();
+    let second = pipeline.upload_cells(&ctx, &batch);
+    assert_eq!(first, 0..1);
+    assert_eq!(second, 1..(initial_cap + 1));
+    assert!(pipeline.capacity() > initial_cap);
+    assert_eq!(pipeline.staged_count(), initial_cap + 1);
+}
+
+#[test]
+fn offscreen_gpu_pipeline_matches_cpu_oracle_when_adapter_available() {
+    let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+        return;
+    };
+    let size = RasterSize {
+        width: 32,
+        height: 32,
+    };
+    let grid = build_regular_grid(GridSpec {
+        rows: 3,
+        cols: 3,
+        warp: 0.14,
+    });
+    let rect = WireRect::new(0.0, 0.0, size.width as f32, size.height as f32);
+    let uniforms = build_cell_uniforms(
+        MeshDrawSpec {
+            viewport: (size.width, size.height),
+            bounds: rect,
+            clip_rect: rect,
+            clip_radius: 0.0,
+            opacity: 1.0,
+            dither: false,
+        },
+        &grid,
+    );
+    let target = render_mesh_target(&ctx, size, &uniforms);
+    let pixels = crate::readback_texture_rgba(&ctx, &target, size.width, size.height)
+        .expect("readback mesh pixels");
     let oracle = grid
-        .rasterize_rgba8(RasterOptions::new(w, h))
+        .rasterize_rgba8(RasterOptions::new(size.width, size.height))
         .expect("oracle");
-    assert_within_tolerance(&pixels, &premultiply_rgba8(&oracle), 2, "gpu-3x3");
+    assert_within_tolerance(&pixels, &premultiply_rgba8(&oracle), "gpu-3x3");
 }

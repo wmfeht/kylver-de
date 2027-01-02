@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod host;
 mod isolation;
 mod math;
 mod pipeline;
@@ -8,6 +9,8 @@ mod shader;
 
 #[cfg(test)]
 mod tests;
+
+pub use host::{DesktopMeshHost, DesktopPanelDrawTarget};
 
 pub use isolation::{
     GroupCompositePipeline, GroupDrawContext, GroupDrawParams, GroupScissorRect,

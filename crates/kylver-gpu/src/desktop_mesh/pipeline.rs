@@ -16,6 +16,7 @@ pub struct DesktopMeshPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    staged_cells: Vec<MeshCellUniform>,
     stride: u64,
     capacity: usize,
     slot_cursor: usize,
@@ -92,6 +93,7 @@ impl DesktopMeshPipeline {
             bind_group_layout,
             uniform_buffer,
             bind_group,
+            staged_cells: Vec::with_capacity(INITIAL_CELL_SLOTS),
             stride,
             capacity: INITIAL_CELL_SLOTS,
             slot_cursor: 0,
@@ -99,6 +101,7 @@ impl DesktopMeshPipeline {
     }
 
     pub fn begin_frame(&mut self) {
+        self.staged_cells.clear();
         self.slot_cursor = 0;
     }
 
@@ -143,6 +146,23 @@ impl DesktopMeshPipeline {
         true
     }
 
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[must_use]
+    pub fn staged_count(&self) -> usize {
+        self.staged_cells.len()
+    }
+
+    fn write_cell_range(&self, queue: &wgpu::Queue, start_slot: usize, cells: &[MeshCellUniform]) {
+        for (i, cell) in cells.iter().enumerate() {
+            let offset = ((start_slot + i) as u64).saturating_mul(self.stride);
+            queue.write_buffer(&self.uniform_buffer, offset, bytemuck::bytes_of(cell));
+        }
+    }
+
     pub fn upload_cells(
         &mut self,
         ctx: &VulkanHostContext,
@@ -151,20 +171,19 @@ impl DesktopMeshPipeline {
         if cells.is_empty() {
             return self.slot_cursor..self.slot_cursor;
         }
-        let needed = self.slot_cursor.saturating_add(cells.len());
-        let base_slot = if self.ensure_capacity(ctx.device(), needed) {
-            0
-        } else {
-            self.slot_cursor
-        };
+        let base_slot = self.slot_cursor;
+        let needed = base_slot.saturating_add(cells.len());
+        let reallocated = self.ensure_capacity(ctx.device(), needed);
+        self.staged_cells.extend_from_slice(cells);
         let queue = ctx.queue();
-        for (i, cell) in cells.iter().enumerate() {
-            let offset = ((base_slot + i) as u64).saturating_mul(self.stride);
-            queue.write_buffer(&self.uniform_buffer, offset, bytemuck::bytes_of(cell));
+        // Re-upload prior frame entries on reallocation so earlier slot ranges stay valid.
+        if reallocated {
+            self.write_cell_range(queue, 0, &self.staged_cells);
+        } else {
+            self.write_cell_range(queue, base_slot, cells);
         }
-        let end = base_slot.saturating_add(cells.len());
-        self.slot_cursor = end;
-        base_slot..end
+        self.slot_cursor = needed;
+        base_slot..needed
     }
 
     pub fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, slots: std::ops::Range<usize>) {

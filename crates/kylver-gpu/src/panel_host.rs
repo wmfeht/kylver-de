@@ -369,6 +369,23 @@ impl MemfdPanelHost {
         Ok(())
     }
 
+    pub fn invalidate_panel_atlases(&mut self, id: PanelId) -> bool {
+        let Some(panel) = self.panels.get_mut(&id) else {
+            return false;
+        };
+        panel.atlas.invalidate();
+        panel.image_atlas.invalidate();
+        panel.pending_full_damage = true;
+        panel.needs_rerender = true;
+        true
+    }
+
+    #[must_use]
+    pub fn panel_render_view(&self, id: PanelId) -> Option<(&wgpu::TextureView, (u32, u32))> {
+        let panel = self.panels.get(&id)?;
+        Some((panel.target.render_view(), (panel.width, panel.height)))
+    }
+
     pub fn resize(&mut self, id: PanelId, width: u32, height: u32) -> Result<(), GpuError> {
         if self.ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);

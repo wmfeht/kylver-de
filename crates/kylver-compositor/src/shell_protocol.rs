@@ -44,9 +44,9 @@ use crate::state::KylverState;
 use outputs::PanelOutput;
 
 pub use desktop::{
-    DESKTOP_MANAGER_VERSION, DESKTOP_PANEL_VERSION, DesktopFrameSubscription, DesktopPanelState,
-    DesktopSampleRequest, DesktopSampleSummary, DesktopVisibilityReport,
-    default_desktop_capabilities,
+    DEFAULT_DESKTOP_FRAME_SAMPLE_CAP_HZ, DESKTOP_MANAGER_VERSION, DESKTOP_PANEL_VERSION,
+    DesktopFrameSubscription, DesktopPanelState, DesktopSampleRequest, DesktopSampleSummary,
+    DesktopVisibilityReport, default_desktop_capabilities,
 };
 #[cfg(test)]
 pub(crate) use panels::CommitFreshness;
