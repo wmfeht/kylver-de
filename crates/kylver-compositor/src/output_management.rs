@@ -333,7 +333,6 @@ mod validation;
 #[cfg(test)]
 use application::apply_planned_outputs;
 use application::handle_config_commit;
-pub(crate) use application::restoration_order_rank;
 // Standard `zwlr_output_management_v1` (v4) Wayland Global & Dispatch
 
 impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {

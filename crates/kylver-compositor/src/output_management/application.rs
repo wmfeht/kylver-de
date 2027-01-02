@@ -9,7 +9,7 @@ use crate::monitors::{SavedMonitorConfig, TearingPolicy};
 use std::collections::BTreeSet;
 use tracing::{debug, warn};
 
-pub(crate) fn restoration_order_rank(summary: &OutputSummary) -> u8 {
+fn restoration_order_rank(summary: &OutputSummary) -> u8 {
     if summary.enabled && summary.mirror_of.is_none() {
         0
     } else if summary.enabled {
@@ -36,7 +36,7 @@ pub(super) fn apply_planned_outputs(
         .collect();
 
     state.output_management.suppress_sync = true;
-    let result = apply_batch(state, planned, rollback);
+    let result = state.with_display_batch(|state| apply_batch(state, planned, rollback));
     state.output_management.suppress_sync = false;
     result
 }
@@ -130,6 +130,7 @@ fn commit_plan(
     planned: &mut [PlannedHeadUpdate],
 ) {
     let Ok(rollback) = apply_planned_outputs(state, planned) else {
+        state.observe_display_topology();
         resource.failed();
         return;
     };
@@ -139,6 +140,7 @@ fn commit_plan(
             persist_update(state, item);
         }
     }
+    state.observe_display_topology();
     resource.succeeded();
     sync_outputs(state);
 }

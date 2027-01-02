@@ -112,13 +112,57 @@ struct SlotChangeOutcome {
     disabled_vrr_capable: Option<bool>,
     hdr_active: Option<bool>,
     hdr_polarity_changed: bool,
+    mode_rejected: bool,
 }
 
-pub(super) fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DrmApplyFailure {
+    pub(super) output: OutputId,
+    pub(super) message: String,
+    pub(super) hdr_only: bool,
+    pub(super) disable_output: bool,
+}
+
+fn slot_change_failure(
+    output: OutputId,
+    change: &PendingOutputChange,
+    outcome: &SlotChangeOutcome,
+) -> Option<DrmApplyFailure> {
+    let hdr_missed = change.enabled && change.hdr && outcome.hdr_active == Some(false);
+    let message = if outcome.mode_rejected {
+        format!("Failed to switch display mode on {}", change.name)
+    } else if hdr_missed {
+        "HDR failed to initialize; reverted to SDR".to_owned()
+    } else {
+        return None;
+    };
+    Some(DrmApplyFailure {
+        output,
+        message,
+        hdr_only: !outcome.mode_rejected,
+        disable_output: false,
+    })
+}
+
+pub(super) fn apply_drm_output_change(
+    rt: &mut DrmRuntime,
+    change: &PendingOutputChange,
+) -> Result<(), DrmApplyFailure> {
     let dispatch_slots = collect_dispatch_slots(rt);
     let plan = plan_drm_output_change_dispatch(&dispatch_slots, change);
+    let promoted = match plan {
+        DrmOutputChangeDispatchPlan::PromoteOverflow { output_id } => Some(output_id),
+        _ => None,
+    };
     let Some(update) = resolve_slot_update(rt, change, plan) else {
-        return;
+        return promoted.map_or(Ok(()), |output| {
+            Err(DrmApplyFailure {
+                output,
+                message: format!("No free display controller to enable {}", change.name),
+                hdr_only: false,
+                disable_output: true,
+            })
+        });
     };
 
     let outcome = if update.disable_crtc {
@@ -127,7 +171,9 @@ pub(super) fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutpu
         apply_slot_enable_or_update(rt, change, &update)
     };
 
+    let failure = slot_change_failure(update.target_id, change, &outcome);
     finalize_output_change(rt, change, &update, outcome);
+    failure.map_or(Ok(()), Err)
 }
 
 fn collect_dispatch_slots(rt: &DrmRuntime) -> Vec<DrmOutputDispatchSlot> {
@@ -210,12 +256,6 @@ fn promote_overflow_for_change(
             connector = %change.name,
             "no free CRTC available to enable overflow DRM connector; keeping disabled"
         );
-        if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone())
-            && summary.enabled
-        {
-            summary.enabled = false;
-            let _ = rt.state.reconfigure_output(output_id, summary);
-        }
         return None;
     }
     let mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
@@ -391,8 +431,10 @@ fn apply_slot_enable_or_update(
         (&vulkan_modifiers, supports_dmabuf_export),
         (slot.gpu_node == primary_node, change.hdr, force_hdr_capable),
     );
-    outcome.mode_switched =
-        switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
+    match switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr)) {
+        Ok(switched) => outcome.mode_switched = switched,
+        Err(()) => outcome.mode_rejected = true,
+    }
     let effective_hdr = update_slot_hdr_polarity(
         slot,
         &mut rt.scene,
@@ -532,7 +574,7 @@ fn switch_slot_mode_for_change(
     target_id: OutputId,
     change: &PendingOutputChange,
     hdr_transition: (bool, bool),
-) -> bool {
+) -> Result<bool, ()> {
     let (prev_hdr, next_hdr) = hdr_transition;
     let query = ModeMatchQuery {
         width: change.width,
@@ -578,7 +620,7 @@ fn switch_slot_mode_for_change(
                 }
             }
             slot.current_mode = target_mode;
-            mode_differs
+            Ok(mode_differs)
         }
         (true, false) => {
             if let Some(surface) = slot.drm_surface.as_ref() {
@@ -588,12 +630,12 @@ fn switch_slot_mode_for_change(
             slot.sync_sdr_pending_mode = Some(target_mode);
             slot.hdr_needs_modeset_commit = true;
             slot.current_mode = target_mode;
-            mode_differs
+            Ok(mode_differs)
         }
         (true, true) => {
             if !mode_differs && !pending_differs {
                 slot.deferred_hdr_mode_sync = None;
-                return false;
+                return Ok(false);
             }
             slot.hdr_needs_modeset_commit = true;
             if let Some(surface) = slot.drm_surface.as_ref() {
@@ -605,19 +647,19 @@ fn switch_slot_mode_for_change(
                 }
             }
             slot.current_mode = target_mode;
-            true
+            Ok(true)
         }
         (false, false) => {
             if !mode_differs {
-                return false;
+                return Ok(false);
             }
             let Some(surface) = slot.drm_surface.as_ref() else {
-                return false;
+                return Ok(false);
             };
             match surface.use_mode(target_mode) {
                 Ok(()) => {
                     slot.current_mode = target_mode;
-                    true
+                    Ok(true)
                 }
                 Err(err) => {
                     warn!(
@@ -626,7 +668,7 @@ fn switch_slot_mode_for_change(
                         error = %err,
                         "failed to switch DRM display mode; keeping current mode"
                     );
-                    false
+                    Err(())
                 }
             }
         }
@@ -803,7 +845,7 @@ fn reconcile_actual_mode_in_registry(
     reconciled.width = actual_w;
     reconciled.height = actual_h;
     reconciled.refresh_mhz = actual_refresh;
-    if let Err(err) = rt.state.reconfigure_output(target_id, reconciled) {
+    if let Err(err) = rt.state.normalize_display_mode(target_id, reconciled) {
         warn!(
             output_id = ?target_id,
             connector = %connector_name,

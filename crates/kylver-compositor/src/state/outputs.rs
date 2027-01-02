@@ -115,6 +115,7 @@ impl KylverState {
         info: OutputSummary,
         identity: Option<kylver_tokens::MonitorIdentity>,
     ) -> OutputId {
+        self.rollback_display_for_hotplug(Vec::new());
         let had_independent = self.outputs.iter().any(ManagedOutput::is_independent);
         let id = self.outputs.register_output(&self.display_handle, info);
         if let Some(managed) = self.outputs.get(id) {
@@ -145,6 +146,9 @@ impl KylverState {
     }
 
     pub fn remove_output(&mut self, id: OutputId) -> Option<ManagedOutput> {
+        if self.outputs.get(id).is_some() {
+            self.rollback_display_for_hotplug(vec![id]);
+        }
         if let Some(managed) = self.outputs.get(id) {
             let wl_output = managed.wl_output.clone();
             self.leave_all_surfaces_on_output(id, &wl_output);
@@ -155,8 +159,6 @@ impl KylverState {
         self.color_management.mark_output_inert(id);
         self.color_management.clear_output_primaries(id);
         let _ = self.hdr_store.remove_calibration_output(id);
-        self.last_force_hdr_capable.remove(&id);
-        self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
         self.perf.remove_output(id);
         self.image_capture.handle_output_removed(&removed.info.name);
@@ -247,7 +249,6 @@ impl KylverState {
     ) {
         if !reconf.enabled {
             self.session_lock.handle_output_removed(id);
-            self.prune_pending_confirmation_for(id, &reconf.summary.name);
         }
         if !reconf.is_independent {
             let _ = self.gamma_control.handle_output_disabled(id);
@@ -386,6 +387,7 @@ impl KylverState {
         self.recompute_idle_inhibition(Instant::now());
         self.reposition_pointer_after_reconfigure(id, reconf.is_independent);
         self.sync_post_reconfigure_subsystems(id, was_enabled, &reconf);
+        self.observe_staged_display_topology();
 
         Ok(self
             .ordered_output_summaries()
@@ -470,7 +472,7 @@ impl KylverState {
                 .set_output_measured_primaries(output_id, result.measured_primaries);
         }
         self.notify_color_management_output_changed(output_id);
-        self.hdr_state_dirty_for_popover = true;
+        self.invalidate_hdr_popover();
         self.needs_redraw = true;
         result
     }

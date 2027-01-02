@@ -386,7 +386,7 @@ fn reflow_does_not_persist_unconfirmed_hdr_on_neighbour() {
     mon.state
         .set_output_hdr_enabled("HDMI-A-1", true)
         .expect("arm hdr");
-    // Rescaling eDP-1 reflows HDMI-A-1 and persists its new x=2048, keeping hdr=false on disk.
+    // Rescaling eDP-1 reflows HDMI-A-1 inside the staged transaction; disk keeps committed state.
     mon.apply(Update {
         scale: Some(150),
         ..Update::default()
@@ -395,6 +395,12 @@ fn reflow_does_not_persist_unconfirmed_hdr_on_neighbour() {
     assert_eq!(output_origin(&mon.state, "HDMI-A-1"), (2048, 0));
     let saved = MonitorConfigStore::load_from_path(&mon.path);
     let hdmi = saved.get("HDMI-A-1").expect("persisted neighbour");
-    assert_eq!(hdmi.x, Some(2048));
+    assert_eq!(hdmi.x, Some(2560));
     assert!(!hdmi.hdr, "unconfirmed HDR must not be persisted by reflow");
+
+    let _ = mon.state.confirm_output_hdr("HDMI-A-1").expect("confirm");
+    let saved = MonitorConfigStore::load_from_path(&mon.path);
+    let hdmi = saved.get("HDMI-A-1").expect("persisted neighbour");
+    assert_eq!(hdmi.x, Some(2048));
+    assert!(hdmi.hdr);
 }

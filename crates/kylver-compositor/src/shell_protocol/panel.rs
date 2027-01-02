@@ -288,8 +288,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         }
     }
     if visible && is_hdr_popover {
-        state.hdr_popover_close_emitted = false;
-        state.hdr_state_dirty_for_popover = true;
+        state.on_hdr_popover_shown();
     }
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();

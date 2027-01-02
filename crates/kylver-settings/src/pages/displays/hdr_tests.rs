@@ -376,6 +376,43 @@ fn sync_compositor_hdr_revert_sanitizes_baseline_never_shortens_local_and_never_
 }
 
 #[test]
+fn shared_countdown_waits_for_paused_compositor_and_reports_hotplug_rollback() {
+    let (host, mut state) = new_host_and_state();
+    let baseline = host.load_displays().outputs;
+    state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
+    state.update_display_draft("eDP-1", |o| o.transform = 1);
+    state.apply_display_draft();
+    host.clear_recorded_monitor_commands();
+    let t0 = state
+        .display_revert_pending
+        .as_ref()
+        .expect("pending")
+        .last_tick;
+    assert!(state.tick_display_revert_countdown(t0 + Duration::from_secs(60)));
+    assert!(host.recorded_monitor_commands().is_empty());
+    assert!(state.display_revert_pending.is_some());
+
+    host.mutate_displays(|d| {
+        d.outputs = baseline;
+        d.outputs.push(OutputSummary {
+            name: "HDMI-A-9".to_owned(),
+            width: 1920,
+            height: 1080,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+    });
+    assert!(state.poll_displays());
+    assert!(state.display_revert_pending.is_none());
+    assert!(
+        state
+            .status_banner
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with("Displays changed"))
+    );
+}
+
+#[test]
 fn apply_display_draft_recomputes_pre_hdr_and_surfaces_partial_failure() {
     let (host, mut state) = new_host_and_state();
 
