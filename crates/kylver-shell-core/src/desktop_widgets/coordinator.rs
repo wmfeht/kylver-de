@@ -67,9 +67,7 @@ impl DesktopWidgetCoordinator {
             None => (DesktopWidgetsConfig::default(), String::new()),
         };
         let mut coord = Self::new(false, config, digest, paths);
-        if coord.state.editor.live_config.enabled
-            && !coord.state.editor.live_config.widgets.is_empty()
-        {
+        if coord.state.editor.live_config.enabled {
             coord.refresh_catalog();
         }
         coord

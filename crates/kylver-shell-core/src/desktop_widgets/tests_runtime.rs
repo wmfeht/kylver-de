@@ -225,7 +225,7 @@ fn coordinator_quarantine_focus_swap_and_commands() {
             peer_authenticated: true,
         })
         .expect("list");
-    assert_eq!(list["enabled"], false);
+    assert_eq!(list["enabled"], true);
     let src = "return { init = function() return {}, {} end, subscriptions = function() return {} end, update = function(m) return m, {} end, view = function() return { kind = \"scene\", key = \"root\", box = { 0, 0, 100, 100 }, children = {} } end }";
     let bundle = DesktopModuleBundle::compile_from_source("local.test", src).expect("compile");
     assert_eq!(

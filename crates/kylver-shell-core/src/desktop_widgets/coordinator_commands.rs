@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod settings_ops;
+
 use kylver_luau::desktop::{DesktopValue, QueuedEvent};
 use serde_json::{Value, json};
 
@@ -18,7 +20,6 @@ use super::export_import::{
     SanitizedWidgetExport, apply_import, preview_import, sanitize_for_export,
 };
 use super::placement_reducer::reduce_placement_editor;
-use super::placement_resolve::resolve_layout;
 use super::placement_types::{
     ExternalConflictPrompt, PlacementEditorAction, PlacementEditorEffect,
 };
@@ -31,13 +32,19 @@ pub(crate) fn handle_control_command(
         return handle_inbound_ipc(state, placement_id, cmd);
     }
     match cmd.action {
-        "list" => Ok(list_payload(state)),
-        "catalog" => Ok(catalog_payload(state)),
-        "grants" => Ok(grants_payload(state)),
+        "list" => Ok(settings_ops::list_payload(state)),
+        "catalog" => Ok(settings_ops::catalog_payload(state)),
+        "grants" => Ok(settings_ops::grants_payload(state)),
         "health" => Ok(health_payload(state)),
         "open-editor" => open_editor(state),
         "focus" => focus_command(state, cmd.args),
         "submit-draft" => submit_draft_command(state, cmd.args),
+        "set-pause-animations" => settings_ops::set_pause_animations(state, cmd.args),
+        "set-enabled" => settings_ops::set_enabled_command(state, cmd.args),
+        "remove" => settings_ops::remove_command(state, cmd.args),
+        "move-to-output" => settings_ops::move_to_output_command(state, cmd.args),
+        "retry" => settings_ops::retry_command(state, cmd.args),
+        "add" => settings_ops::add_widget_command(state, cmd.args),
         "grant" => set_grant_decision(state, cmd.args, GrantDecision::Granted),
         "deny" => set_grant_decision(state, cmd.args, GrantDecision::Denied),
         "revoke" => revoke_command(state, cmd.args),
@@ -45,84 +52,6 @@ pub(crate) fn handle_control_command(
         "import" => import_command(state, cmd.args),
         other => Err(format!("unknown desktop widget command `{other}`")),
     }
-}
-
-fn list_payload(state: &CoordinatorState) -> Value {
-    let layout = resolve_layout(
-        state.editor.current_config(),
-        &state.editor.outputs,
-        state.editor.per_output_cap,
-        state.editor.session_cap,
-    );
-    let widgets: Vec<Value> = state
-        .editor
-        .current_config()
-        .widgets
-        .iter()
-        .map(|w| {
-            json!({
-                "id": w.id,
-                "plugin": w.plugin,
-                "output": w.output,
-                "workspace": w.workspace,
-                "z": w.z,
-                "opacity": w.opacity,
-                "interactive": w.interactive,
-                "enabled": w.enabled,
-                "private": w.private,
-            })
-        })
-        .collect();
-    let parked: Vec<Value> = layout
-        .parked
-        .iter()
-        .map(|p| json!({ "id": p.id, "reason": format!("{:?}", p.reason) }))
-        .collect();
-    json!({
-        "enabled": state.editor.current_config().enabled && !state.disabled_by_flag,
-        "plane_mode": state.plane_mode.as_str(),
-        "editing": state.editor.editing,
-        "widgets": widgets,
-        "parked": parked,
-    })
-}
-
-fn catalog_payload(state: &CoordinatorState) -> Value {
-    let items: Vec<Value> = state
-        .catalog
-        .packages
-        .values()
-        .map(|pkg| {
-            json!({
-                "id": pkg.id,
-                "name": pkg.manifest.name,
-                "version": pkg.manifest.version,
-                "description": pkg.manifest.description,
-                "source": format!("{:?}", pkg.source),
-                "overrides_bundled": pkg.overrides_bundled,
-                "package_digest": pkg.package_digest,
-            })
-        })
-        .collect();
-    json!({ "packages": items })
-}
-
-fn grants_payload(state: &CoordinatorState) -> Value {
-    let entries: Vec<Value> = state
-        .audit
-        .entries()
-        .iter()
-        .map(|e| {
-            json!({
-                "placement_id": e.placement_id,
-                "rule_id": e.rule_id,
-                "outcome": format!("{:?}", e.outcome),
-                "timing_ms": e.timing_ms,
-                "byte_count": e.byte_count,
-            })
-        })
-        .collect();
-    json!({ "count": state.grants.len(), "audit": entries })
 }
 
 fn health_payload(state: &CoordinatorState) -> Value {
@@ -149,12 +78,20 @@ fn open_editor(state: &mut CoordinatorState) -> Result<Value, String> {
 }
 
 fn focus_command(state: &mut CoordinatorState, args: &[String]) -> Result<Value, String> {
-    let output = args
-        .first()
-        .map(String::as_str)
-        .or_else(|| state.editor.primary_output_identity())
-        .ok_or_else(|| "no active output available for desktop widget focus".to_owned())?
-        .to_owned();
+    let output = match args.first() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("output must not be empty".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        None => state
+            .editor
+            .primary_output_identity()
+            .ok_or_else(|| "no active output available for desktop widget focus".to_owned())?
+            .to_owned(),
+    };
     let focused = enter_focus(state, &output, None);
     Ok(json!({ "output": output, "focused_widget_id": focused }))
 }
@@ -284,12 +221,8 @@ fn set_grant_decision(
     args: &[String],
     decision: GrantDecision,
 ) -> Result<Value, String> {
-    let placement_id = args
-        .first()
-        .ok_or_else(|| "missing placement_id argument".to_owned())?;
-    let rule_id = args
-        .get(1)
-        .ok_or_else(|| "missing rule_id argument".to_owned())?;
+    let placement_id = settings_ops::require_non_empty_arg(args, 0, "placement_id")?;
+    let rule_id = settings_ops::require_non_empty_arg(args, 1, "rule_id")?;
     let (origin, package_digest, rule_fingerprint) = {
         let inst = state
             .instances
@@ -327,11 +260,13 @@ fn set_grant_decision(
 }
 
 fn revoke_command(state: &mut CoordinatorState, args: &[String]) -> Result<Value, String> {
-    let placement_id = args
-        .first()
-        .ok_or_else(|| "revoke requires placement_id argument".to_owned())?;
+    let placement_id = settings_ops::require_non_empty_arg(args, 0, "placement_id")?;
     let rev = match args.get(1) {
-        Some(rule_id) => {
+        Some(raw) => {
+            let rule_id = raw.trim();
+            if rule_id.is_empty() {
+                return Err("revoke rule_id must not be empty".to_owned());
+            }
             state.policy.revoke_rule(placement_id, rule_id);
             state.inbound.unregister_rule(placement_id, rule_id);
             state.grants.revoke_rule(placement_id, rule_id)

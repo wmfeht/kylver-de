@@ -17,6 +17,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
 use crate::state::{SettingsPage, SettingsState};
 
+mod desktop_widgets;
 mod effects;
 mod theme;
 mod theme_modals;
@@ -26,7 +27,7 @@ pub use theme_modals::{clone_theme_modal, reset_stock_modal};
 
 pub(crate) use theme::{active_wallpaper_fit, active_wallpaper_path};
 
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker pickers carousel diffuse backdrop shadow halo live preview navigate decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker pickers carousel diffuse backdrop shadow halo live preview navigate decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides desktop widgets permissions allow deny revoke audit pause export import";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
     "interface-font",
@@ -122,6 +123,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     let mut hits = theme::search_hits(state, query);
     hits.extend(scrollbars_search_hits(state, query));
     hits.extend(effects::search_hits(state, query));
+    hits.extend(desktop_widgets::search_hits(state, query));
     hits
 }
 
@@ -159,6 +161,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || APPEARANCE_METAS.iter().any(|meta| meta.matches(query))
         || effects::matches_query(query)
         || transparency_rules::matches_query(query)
+        || desktop_widgets::matches_query(state, query)
 }
 
 pub fn apply_roundness(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
@@ -294,38 +297,53 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "WINDOW DECORATION PACK",
         theme::bar_shadow_glow_section(state, look, &query),
     );
+    section(
+        "DESKTOP WIDGETS",
+        desktop_widgets::section(state, look, &query),
+    );
 
+    if let Some(footer) = reset_overrides_footer(state, look, &query) {
+        out.push(footer);
+    }
+
+    out
+}
+
+fn reset_overrides_footer(
+    state: &SettingsState,
+    look: &KylverLook,
+    query: &SearchQuery,
+) -> Option<El> {
     let active_is_modified = state
         .theme_catalog
         .iter()
         .find(|e| e.slug == state.theme_snapshot.active_preset)
         .is_some_and(|e| e.ownership == kylver_services::ThemeOwnership::Modified);
-    if active_is_modified && RESET_OVERRIDES_META.matches(&query) {
-        let active_slug = state.theme_snapshot.active_preset.clone();
-        out.push(
-            row()
-                .w_full()
-                .pt(look.space.md)
-                .justify_end()
-                .child(action_button(
-                    look,
-                    "appearance-reset-theme-overrides".to_owned(),
-                    "Reset to stock...",
-                    Some(IconName::Refresh),
-                    false,
-                    false,
-                    move |s, tx| {
-                        s.open_reset_stock_modal_from(
-                            &active_slug,
-                            "appearance-reset-theme-overrides",
-                            tx,
-                        );
-                    },
-                )),
-        );
+    if !active_is_modified || !RESET_OVERRIDES_META.matches(query) {
+        return None;
     }
-
-    out
+    let active_slug = state.theme_snapshot.active_preset.clone();
+    Some(
+        row()
+            .w_full()
+            .pt(look.space.md)
+            .justify_end()
+            .child(action_button(
+                look,
+                "appearance-reset-theme-overrides".to_owned(),
+                "Reset to stock...",
+                Some(IconName::Refresh),
+                false,
+                false,
+                move |s, tx| {
+                    s.open_reset_stock_modal_from(
+                        &active_slug,
+                        "appearance-reset-theme-overrides",
+                        tx,
+                    );
+                },
+            )),
+    )
 }
 
 fn text_section(

@@ -2,6 +2,7 @@
 
 mod audio;
 mod config_health;
+mod desktop_widgets;
 mod display;
 mod extensions;
 mod input;
@@ -13,6 +14,10 @@ mod trait_def;
 pub(crate) use audio::AUDIO_VOLUME_HOLDOFF;
 pub use audio::AudioTarget;
 pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
+pub use desktop_widgets::{
+    DesktopPermissionAction, DesktopWidgetAuditEntry, DesktopWidgetCatalogEntry,
+    DesktopWidgetPermissionRule, DesktopWidgetPlacementSummary, DesktopWidgetsSnapshot,
+};
 
 pub use display::DisplayIdentifyRequest;
 #[cfg(test)]

@@ -103,6 +103,9 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
     let input_toml_path = kylver_share.join("input.toml");
     check_staged_file(&input_toml_path, MODE_DATA_FILE, &mut errors);
 
+    let desktop_defs_path = kylver_share.join("types/kylver-desktop.d.luau");
+    check_staged_file(&desktop_defs_path, MODE_DATA_FILE, &mut errors);
+
     let marker_path = kylver_share.join("install-source.toml");
     let marker_required = std::env::var("KYLVER_INSTALL_PROVIDER")
         .ok()

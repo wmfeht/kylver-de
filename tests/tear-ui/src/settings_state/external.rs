@@ -76,6 +76,23 @@ impl SettingsApp {
             KeybindsChangedFilterActiveHotkeys { with_active } => {
                 self.keybinds_changed_filter_includes_active_hotkeys(with_active);
             }
+            DwSeedFixture => self.dw_seed_fixture(),
+            DwToggleCatalog => self.dw_toggle_catalog(),
+            DwTogglePermissions => self.dw_toggle_permissions(),
+            DwSetPauseAnimations(paused) => self.dw_set_pause_animations(paused),
+            DwAddWidget(plugin_id) => self.dw_add_widget(&plugin_id),
+            DwSetEnabled { id, enabled } => self.dw_set_enabled(&id, enabled),
+            DwRemoveWidget(id) => self.dw_remove_widget(&id),
+            DwMoveToOutput(id) => self.dw_move_to_output(&id),
+            DwRetryWidget(id) => self.dw_retry_widget(&id),
+            DwSetPermission {
+                placement_id,
+                rule_id,
+                action,
+            } => self.dw_set_permission(&placement_id, &rule_id, action),
+            DwImportDivergenceAndClear => self.dw_import_divergence_and_clear(),
+            DwInvalidPluginIds => self.dw_invalid_plugin_ids(),
+            DwSearchRoutes => self.dw_search_routes(),
             other => self.apply_display_external(other),
         }
     }

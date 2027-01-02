@@ -327,6 +327,10 @@ impl GrantStore {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    pub fn records(&self) -> impl Iterator<Item = &GrantRecord> {
+        self.entries.values()
+    }
 }
 
 fn read_grants_file(path: &Path) -> Result<Option<String>, GrantStoreError> {

@@ -29,6 +29,7 @@ pub(super) mod bluetooth;
 mod brightness_worker;
 pub(super) mod config_guard;
 pub(super) mod decorations;
+pub(super) mod desktop_widgets;
 pub(super) mod displays;
 pub(super) mod extensions;
 pub(super) mod focus;

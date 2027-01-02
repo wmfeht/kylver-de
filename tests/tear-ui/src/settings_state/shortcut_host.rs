@@ -644,4 +644,49 @@ impl KylverSettingsHost for ShortcutTestHost {
     fn open_release_url(&self, url: &str) -> Result<(), String> {
         self.inner.open_release_url(url)
     }
+    fn desktop_widgets_snapshot(&self) -> kylver_settings::host::DesktopWidgetsSnapshot {
+        self.inner.desktop_widgets_snapshot()
+    }
+    fn desktop_widgets_open_editor(&self) -> Result<(), String> {
+        self.inner.desktop_widgets_open_editor()
+    }
+    fn desktop_widgets_set_pause_animations(&self, paused: bool) -> Result<(), String> {
+        self.inner.desktop_widgets_set_pause_animations(paused)
+    }
+    fn desktop_widgets_add(&self, plugin_id: &str) -> Result<(), String> {
+        self.inner.desktop_widgets_add(plugin_id)
+    }
+    fn desktop_widgets_set_enabled(&self, placement_id: &str, enabled: bool) -> Result<(), String> {
+        self.inner
+            .desktop_widgets_set_enabled(placement_id, enabled)
+    }
+    fn desktop_widgets_remove(&self, placement_id: &str) -> Result<(), String> {
+        self.inner.desktop_widgets_remove(placement_id)
+    }
+    fn desktop_widgets_move_to_output(
+        &self,
+        placement_id: &str,
+        output: Option<&str>,
+    ) -> Result<(), String> {
+        self.inner
+            .desktop_widgets_move_to_output(placement_id, output)
+    }
+    fn desktop_widgets_retry(&self, placement_id: &str) -> Result<(), String> {
+        self.inner.desktop_widgets_retry(placement_id)
+    }
+    fn desktop_widgets_set_permission(
+        &self,
+        placement_id: &str,
+        rule_id: &str,
+        action: kylver_settings::host::DesktopPermissionAction,
+    ) -> Result<(), String> {
+        self.inner
+            .desktop_widgets_set_permission(placement_id, rule_id, action)
+    }
+    fn desktop_widgets_export(&self, placement_id: &str) -> Result<String, String> {
+        self.inner.desktop_widgets_export(placement_id)
+    }
+    fn desktop_widgets_import(&self, payload_json: &str, confirm: bool) -> Result<String, String> {
+        self.inner.desktop_widgets_import(payload_json, confirm)
+    }
 }

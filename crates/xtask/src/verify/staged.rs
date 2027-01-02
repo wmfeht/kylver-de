@@ -203,11 +203,40 @@ fn check_plugin_dir(kind: PluginKind, ext_dir: &Path, errors: &mut Vec<String>) 
     }
     let manifest = ext_dir.join("manifest.toml");
     match kind {
-        PluginKind::Extension => {
-            check_staged_plugin_file(&manifest, "extension manifest", errors);
-        }
+        PluginKind::Extension => check_extension_dir(ext_dir, &manifest, errors),
         PluginKind::Sync => check_entry_and_templates(ext_dir, &manifest, kind, errors),
         PluginKind::SearchProvider => check_entry_and_templates(ext_dir, &manifest, kind, errors),
+    }
+}
+
+fn is_desktop_manifest(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("kinds") && trimmed.contains("\"desktop\"")
+    })
+}
+
+fn check_desktop_entry(ext_dir: &Path, manifest: &Path, content: &str, errors: &mut Vec<String>) {
+    let assets = parse_plugin_manifest_assets(
+        PluginKind::Extension.label(),
+        &manifest.display().to_string(),
+        content,
+        PluginKind::Extension.default_entry(),
+        errors,
+    );
+    if let Some(entry_rel) = assets.entry {
+        check_staged_plugin_file(&ext_dir.join(entry_rel), "desktop widget entry", errors);
+    }
+}
+
+fn check_extension_dir(ext_dir: &Path, manifest: &Path, errors: &mut Vec<String>) {
+    if !check_staged_plugin_file(manifest, "extension manifest", errors) {
+        return;
+    }
+    if let Ok(content) = fs::read_to_string(manifest)
+        && is_desktop_manifest(&content)
+    {
+        check_desktop_entry(ext_dir, manifest, &content, errors);
     }
 }
 

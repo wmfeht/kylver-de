@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+
+id = "kylver.tide"
+name = "Tide"
+version = "1.0.0"
+description = "Frameless local clock with a slowly shifting mesh dial"
+entry = "init.luau"
+kinds = ["desktop"]
+capabilities = ["ui", "clock", "timer", "config"]
+
+[desktop]
+api = 1
+preferred_size = [320, 320]
+min_size = [200, 200]
+aspect = "preserve"
+
+[defaults]
+intensity = 1.0
+
+[[settings_schema]]
+key = "intensity"
+label = "Dial opacity"
+type = "float"
+min = 0.0
+max = 1.0
+step = 0.05

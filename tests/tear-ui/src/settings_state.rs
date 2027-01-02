@@ -2,6 +2,7 @@
 
 mod checks;
 mod choices;
+mod desktop_widgets;
 mod external;
 mod probes;
 mod shortcut_host;
@@ -197,6 +198,26 @@ pub enum SettingsAction {
     KeybindsChangedFilterActiveHotkeys {
         with_active: bool,
     },
+    DwSeedFixture,
+    DwToggleCatalog,
+    DwTogglePermissions,
+    DwSetPauseAnimations(bool),
+    DwAddWidget(String),
+    DwSetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    DwRemoveWidget(String),
+    DwMoveToOutput(String),
+    DwRetryWidget(String),
+    DwSetPermission {
+        placement_id: String,
+        rule_id: String,
+        action: u8,
+    },
+    DwImportDivergenceAndClear,
+    DwInvalidPluginIds,
+    DwSearchRoutes,
 }
 
 pub struct SettingsApp {

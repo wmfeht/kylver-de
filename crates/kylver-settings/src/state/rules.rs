@@ -8,6 +8,12 @@ use kylver_tokens::{
 
 use super::SettingsState;
 
+#[derive(Debug, Clone, Default)]
+pub struct TransparencyUiState {
+    pub add_open: bool,
+    pub draft: TransparencyRuleDraft,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransparencyRuleDraft {
     pub app_id: String,
@@ -81,7 +87,7 @@ impl SettingsState {
     }
 
     pub fn add_transparency_rule_from_draft(&mut self) {
-        let app_id = self.transparency_draft.app_id.trim().to_owned();
+        let app_id = self.transparency_ui.draft.app_id.trim().to_owned();
         if app_id.is_empty() {
             self.save_error =
                 Some("Enter an application app_id to add a transparency rule.".to_owned());
@@ -96,15 +102,15 @@ impl SettingsState {
                 return;
             }
         };
-        let opacity = (f32::from(self.transparency_draft.opacity_percent.clamp(0, 100)) / 100.0)
+        let opacity = (f32::from(self.transparency_ui.draft.opacity_percent.clamp(0, 100)) / 100.0)
             .clamp(0.0, 1.0);
-        let unfocused = (f32::from(self.transparency_draft.unfocused_percent.clamp(0, 200))
+        let unfocused = (f32::from(self.transparency_ui.draft.unfocused_percent.clamp(0, 200))
             / 100.0)
             .clamp(0.0, 2.0);
-        let label = if self.transparency_draft.label.trim().is_empty() {
+        let label = if self.transparency_ui.draft.label.trim().is_empty() {
             app_id.clone()
         } else {
-            self.transparency_draft.label.trim().to_owned()
+            self.transparency_ui.draft.label.trim().to_owned()
         };
         let spec = TransparencyRuleUpsert {
             id: clean_id,
@@ -116,11 +122,11 @@ impl SettingsState {
                 ..WindowRuleMatch::default()
             }),
             transparency: TransparencyRuleSection {
-                mode: self.transparency_draft.mode,
+                mode: self.transparency_ui.draft.mode,
                 opacity: Some(opacity),
                 unfocused_multiplier: Some(unfocused),
-                blur: Some(self.transparency_draft.blur),
-                fullscreen_exempt: self.transparency_draft.fullscreen_exempt,
+                blur: Some(self.transparency_ui.draft.blur),
+                fullscreen_exempt: self.transparency_ui.draft.fullscreen_exempt,
             },
         };
         self.apply_transparency_upsert(spec, true);
@@ -180,8 +186,8 @@ impl SettingsState {
                 self.save_error = None;
                 self.window_rules = self.host.load_window_rules();
                 if reset_draft {
-                    self.transparency_draft = TransparencyRuleDraft::default();
-                    self.transparency_add_open = false;
+                    self.transparency_ui.draft = TransparencyRuleDraft::default();
+                    self.transparency_ui.add_open = false;
                 }
             }
             Err(err) => self.save_error = Some(err),
