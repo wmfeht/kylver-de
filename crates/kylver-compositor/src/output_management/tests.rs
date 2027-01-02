@@ -969,3 +969,61 @@ fn zwlr_output_management_apply_preserves_confirmed_hdr_and_live_pending_hdr() {
         "SavedMonitorConfig.hdr must stay confirmed value (false) mid-countdown"
     );
 }
+
+#[test]
+fn external_edit_mid_countdown_persists_only_committed_fields() {
+    use super::{PlannedHeadUpdate, apply_and_persist};
+    use crate::monitors::PendingOutputChange;
+    use kylver_protocol::ipc::MonitorLayoutEntry;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (_display, mut comp) = compositor("kylver-om-staged-test", Size::new(1920, 1080));
+    comp.monitor_store = MonitorConfigStore::load_from_path(tmp.path().join("monitors.toml"));
+    let (dp1, dp2, _) = rollback_topology(&mut comp);
+    comp.outputs.get_mut(dp1).expect("DP-1").info.hdr_capable = true;
+    let _ = comp
+        .apply_monitor_layout(&[
+            MonitorLayoutEntry {
+                name: "DP-1".to_owned(),
+                hdr: Some(true),
+                ..MonitorLayoutEntry::default()
+            },
+            MonitorLayoutEntry {
+                name: "DP-2".to_owned(),
+                enabled: Some(true),
+                scale_120: Some(240),
+                ..MonitorLayoutEntry::default()
+            },
+        ])
+        .expect("stage");
+
+    let update = |comp: &KylverState, output_id, change: fn(&mut OutputSummary)| {
+        let mut next = comp.outputs.get(output_id).expect("output").info.clone();
+        change(&mut next);
+        PlannedHeadUpdate {
+            output_id,
+            pending_change: PendingOutputChange {
+                name: next.name.clone(),
+                width: next.width,
+                height: next.height,
+                refresh_mhz: next.refresh_mhz,
+                scale_120: next.scale_120,
+                transform: next.transform,
+                x: next.x,
+                y: next.y,
+                enabled: next.enabled,
+                mirror_of: next.mirror_of.clone(),
+                vrr: next.vrr,
+                tearing: next.tearing,
+                hdr: next.hdr_enabled,
+            },
+            next_summary: next,
+        }
+    };
+    let mut plan = [update(&comp, dp2, |o| o.transform = 1)];
+    apply_and_persist(&mut comp, &mut plan).expect("external edit");
+    assert!(comp.display_transaction().is_awaiting(dp1));
+    let saved = comp.monitor_store.get("DP-2").expect("saved").clone();
+    assert_eq!(saved.transform, Some(1));
+    assert_eq!((saved.enabled, saved.scale_120), (Some(false), Some(120)));
+}

@@ -3,6 +3,7 @@
 mod action;
 pub mod astronomy;
 pub mod decoration;
+pub mod display_transaction;
 mod effect;
 mod geometry;
 pub mod gpu_policy;

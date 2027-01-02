@@ -330,10 +330,9 @@ use advertisement::{ManagerClient, effective_modes, snapshot_registry};
 mod application;
 mod configuration;
 mod validation;
-#[cfg(test)]
-use application::apply_planned_outputs;
 use application::handle_config_commit;
-pub(crate) use application::restoration_order_rank;
+#[cfg(test)]
+use application::{apply_and_persist, apply_planned_outputs};
 // Standard `zwlr_output_management_v1` (v4) Wayland Global & Dispatch
 
 impl GlobalDispatch<ZwlrOutputManagerV1, ()> for KylverState {

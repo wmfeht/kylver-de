@@ -243,7 +243,7 @@ fn apply_output_hdr_patch_json(state: &mut KylverState, output_name: &str, patch
     }
     let next_peak = output_effective_peak(state, oid);
     state.notify_color_management_output_changed(oid);
-    state.hdr_state_dirty_for_popover = true;
+    state.invalidate_hdr_popover();
     state.needs_redraw = true;
     if prev_force != updated.force_hdr_capable || prev_peak != next_peak {
         state.push_shell_state_snapshot();

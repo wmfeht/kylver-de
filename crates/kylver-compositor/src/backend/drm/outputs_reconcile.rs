@@ -562,6 +562,7 @@ fn reconcile_drm_outputs_inner(rt: &mut DrmRuntime, gpu_node: DrmNode, force_pro
         .iter()
         .map(|disc| (disc.connector, disc))
         .collect();
+    super::display_batch::rollback_before_hotplug(rt, gpu_node, &connected_by_handle);
     let allocated_map =
         compute_reconcile_crtc_allocations(rt, gpu_node, &discovered, &connected_by_handle);
 
@@ -752,15 +753,6 @@ fn update_overflow_connector_summary(
     if dropped_hdr_to_sdr {
         summary.hdr_enabled = false;
         summary.hdr_active = false;
-        if rt
-            .state
-            .pending_display_confirmations
-            .remove(&output_id)
-            .is_some()
-        {
-            rt.state
-                .queue_hdr_revert_event(summary.name.clone(), 0, String::new());
-        }
     }
     let _ = rt.state.reconfigure_output(output_id, summary);
     dropped_hdr_to_sdr
@@ -1240,16 +1232,6 @@ fn update_registry_after_slot_refresh(
         disc.edid_hdr_caps.chromaticity,
         outcome.dropped_hdr_to_sdr,
     );
-    if outcome.dropped_hdr_to_sdr
-        && rt
-            .state
-            .pending_display_confirmations
-            .remove(&output_id)
-            .is_some()
-    {
-        rt.state
-            .queue_hdr_revert_event(disc.name.clone(), 0, String::new());
-    }
     if outcome.notify_cm_changed {
         rt.state.notify_color_management_output_changed(output_id);
     }

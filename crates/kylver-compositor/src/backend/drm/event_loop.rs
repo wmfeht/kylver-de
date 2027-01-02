@@ -26,7 +26,6 @@ use super::{
     },
     gamma::sync_drm_gamma_and_night_light,
     input::{flush_pending_drm_keyboard_leds, sync_drm_device_registry},
-    output_changes::{apply_drm_output_change, order_pending_output_changes},
     render::{
         flush_drm_wgpu_maintenance_if_needed, prepare_drm_render_tick, render_drm_output_frame,
     },
@@ -752,20 +751,6 @@ fn reapply_pending_device_config(rt: &mut DrmRuntime) {
     sync_drm_device_registry(rt);
 }
 
-fn drain_pending_output_changes(rt: &mut DrmRuntime) {
-    let mut pending_output_changes = Vec::new();
-    while let Some(change) = rt.state.take_pending_output_change() {
-        pending_output_changes.push(change);
-    }
-    if pending_output_changes.is_empty() {
-        return;
-    }
-    order_pending_output_changes(&mut pending_output_changes);
-    for change in &pending_output_changes {
-        apply_drm_output_change(rt, change);
-    }
-}
-
 fn expire_vt_switch_hdr_recovery_if_due(rt: &mut DrmRuntime, now: Instant) {
     let Some(deadline) = rt.vt_switch_hdr_recovery_deadline else {
         return;
@@ -803,7 +788,7 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
         flush_pending_drm_keyboard_leds(rt);
         let _ = reconcile_power_state(rt, Instant::now());
         sync_drm_gamma_and_night_light(rt);
-        drain_pending_output_changes(rt);
+        super::display_batch::drain_display_changes(rt);
     }
     if !rt.pending_release_syncs.is_empty() {
         let _ = rt.pending_release_syncs.poll_completed();

@@ -433,11 +433,18 @@ impl SettingsState {
         changed |= sync_pending_countdown(pending, max_hdr_secs);
         changed |= recompute_local_non_hdr_flag(pending, &self.displays.outputs);
 
-        if pending.compositor_hdr_outputs.is_empty() && !pending.has_local_non_hdr_changes {
+        let settled = pending.compositor_hdr_outputs.is_empty();
+        let finished = settled && !pending.has_local_non_hdr_changes;
+        if finished {
             self.display_revert_pending = None;
-            return true;
         }
-        changed
+        if settled && hotplug_rolled_back(&prev_compositor, prev_live, &self.displays.outputs) {
+            self.set_status_banner_for_page(
+                "Displays changed; unconfirmed display settings were reverted".to_owned(),
+                super::SettingsPage::Displays,
+            );
+        }
+        changed || finished
     }
 
     fn record_entering_hdr_outputs(
@@ -823,13 +830,27 @@ impl SettingsState {
         pending.last_tick += Duration::from_secs(elapsed_secs);
         pending.remaining_secs = pending.remaining_secs.saturating_sub(step);
         if pending.remaining_secs == 0 {
-            if pending.has_local_non_hdr_changes {
+            if !pending.has_local_non_hdr_changes {
+                let _ = self.poll_displays();
+            } else if pending.compositor_hdr_outputs.is_empty() {
                 self.revert_display_changes();
             } else {
-                let _ = self.poll_displays();
+                self.expire_shared_display_countdown();
             }
         }
         true
+    }
+
+    // The compositor pauses its countdown off-VT, so wait for it instead of reverting early.
+    fn expire_shared_display_countdown(&mut self) {
+        let _ = self.poll_displays();
+        if self
+            .display_revert_pending
+            .as_ref()
+            .is_some_and(|pending| pending.compositor_hdr_outputs.is_empty())
+        {
+            self.revert_display_changes();
+        }
     }
 
     fn record_display_update<T>(
@@ -963,6 +984,26 @@ fn prune_settled_hdr_outputs(
         }
     }
     changed
+}
+
+fn hotplug_rolled_back(
+    settled: &BTreeSet<String>,
+    prev_live: &[OutputSummary],
+    live: &[OutputSummary],
+) -> bool {
+    let identities = |outputs: &[OutputSummary]| -> BTreeSet<[String; 4]> {
+        outputs
+            .iter()
+            .map(|o| [&o.name, &o.make, &o.model, &o.serial].map(String::clone))
+            .collect()
+    };
+    // A failed IPC poll also yields an empty list.
+    !settled.is_empty()
+        && !live.is_empty()
+        && identities(prev_live) != identities(live)
+        && !live
+            .iter()
+            .any(|o| settled.contains(&o.name) && o.hdr_enabled)
 }
 
 fn sync_pending_countdown(pending: &mut DisplayRevertPending, max_hdr_secs: Option<u8>) -> bool {

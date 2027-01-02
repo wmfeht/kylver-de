@@ -721,13 +721,7 @@ impl KylverState {
             self.needs_redraw = true;
         }
         self.hdr_store.remove_window_state(removed_id);
-        if let Some((Some(target_win), out_id)) = self.active_hdr_popover_target
-            && target_win == removed_id
-        {
-            self.clear_hdr_ab_compare_and_notify();
-            self.active_hdr_popover_target = Some((None, out_id));
-            self.hdr_state_dirty_for_popover = true;
-        }
+        self.detach_hdr_popover_window(removed_id);
     }
 
     fn handle_post_dispatch_window_lifecycle(&mut self, ctx: &DispatchContext) {

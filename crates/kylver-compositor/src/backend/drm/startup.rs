@@ -816,6 +816,9 @@ fn build_and_prime_drm_runtime(
         late_latch_timer: LateLatchTimer::new(),
         crtc_to_output: inputs.initial_outputs.crtc_to_output,
         overflow_connectors: inputs.initial_outputs.overflow_connectors,
+        connector_identities: super::display_batch::ConnectorIdentities::seeded(
+            &inputs.hw.discovered,
+        ),
         pinned_slots: crate::image_capture::OutputSlotPinRegistry::new(),
         deferred_pin_releaser: super::runtime::DeferredGpuPinReleaser::new(),
         dst_wait_tokens: HashMap::new(),

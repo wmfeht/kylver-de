@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll};
 use tracing::{debug, error, info, warn};
@@ -8,8 +14,10 @@ use tracing::{debug, error, info, warn};
 use crate::signals::{ReceivedSignal, ShutdownSignalWatcher};
 
 mod child;
+mod outage;
 mod snapshot;
 
+use outage::{OutageStatus, OutageWindow, RetryScope, SessionClock, Systemctl};
 pub use snapshot::SessionEnvSnapshot;
 
 pub const KYLVER_DESKTOP_NAME: &str = "kylver";
@@ -274,6 +282,8 @@ pub struct SessionPublishReport {
 pub struct SessionEnvSync<R = SystemCommandRunner> {
     runner: R,
     timeout: Duration,
+    clock: SessionClock,
+    retry: RetryScope,
 }
 
 impl Default for SessionEnvSync<SystemCommandRunner> {
@@ -288,6 +298,8 @@ impl SessionEnvSync<SystemCommandRunner> {
         Self {
             runner: SystemCommandRunner,
             timeout: SESSION_COMMAND_TIMEOUT,
+            clock: SessionClock::system(),
+            retry: RetryScope::Probe,
         }
     }
 }
@@ -298,7 +310,24 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         Self {
             runner,
             timeout: SESSION_COMMAND_TIMEOUT,
+            clock: SessionClock::system(),
+            retry: RetryScope::Probe,
         }
+    }
+
+    fn with_retry(mut self, clock: SessionClock, retry: RetryScope) -> Self {
+        self.clock = clock;
+        self.retry = retry;
+        self
+    }
+
+    fn run_systemctl(&self, args: &[&str]) -> std::io::Result<CommandOutput> {
+        Systemctl {
+            runner: &self.runner,
+            clock: &self.clock,
+            scope: self.retry,
+        }
+        .run(args, self.timeout)
     }
 
     #[must_use]
@@ -334,12 +363,7 @@ impl<R: CommandRunner> SessionEnvSync<R> {
 
         let systemd_args = set_environment_args(&assignments);
 
-        match self.runner.run_with_timeout(
-            "systemctl",
-            &systemd_args,
-            &BTreeMap::new(),
-            self.timeout,
-        ) {
+        match self.run_systemctl(&systemd_args) {
             Ok(out) if out.success() => true,
             Ok(out) if out.timed_out => {
                 warn!(
@@ -448,10 +472,7 @@ impl<R: CommandRunner> SessionEnvSync<R> {
         args.push("unset-environment");
         args.extend_from_slice(SESSION_ENV_KEYS);
 
-        match self
-            .runner
-            .run_with_timeout("systemctl", &args, &BTreeMap::new(), self.timeout)
-        {
+        match self.run_systemctl(&args) {
             Ok(out) if out.success() => true,
             Ok(out) if out.timed_out => {
                 warn!(
@@ -477,22 +498,18 @@ impl<R: CommandRunner> SessionEnvSync<R> {
 
     #[must_use]
     pub fn is_systemd_autostart_active(&self) -> bool {
-        match self.runner.run_with_timeout(
-            "systemctl",
-            &[
-                "--user",
-                "show",
-                "-p",
-                "ActiveState",
-                "--value",
-                XDG_DESKTOP_AUTOSTART_TARGET,
-            ],
-            &BTreeMap::new(),
-            self.timeout,
-        ) {
-            Ok(out) if out.success() => {
-                matches!(out.stdout.trim(), "active" | "activating" | "reloading")
-            }
+        match self.run_systemctl(&[
+            "--user",
+            "show",
+            "-p",
+            "ActiveState",
+            "--value",
+            XDG_DESKTOP_AUTOSTART_TARGET,
+        ]) {
+            Ok(out) if out.success() => matches!(
+                out.stdout.trim(),
+                "active" | "activating" | "reloading" | "refreshing"
+            ),
             _ => false,
         }
     }
@@ -553,6 +570,7 @@ impl Default for SessionBootstrapConfig {
 pub struct SessionSupervisorBootstrap<R = SystemCommandRunner> {
     config: SessionBootstrapConfig,
     runner: R,
+    clock: SessionClock,
 }
 
 impl SessionSupervisorBootstrap<SystemCommandRunner> {
@@ -561,6 +579,7 @@ impl SessionSupervisorBootstrap<SystemCommandRunner> {
         Self {
             config,
             runner: SystemCommandRunner,
+            clock: SessionClock::system(),
         }
     }
 }
@@ -568,15 +587,30 @@ impl SessionSupervisorBootstrap<SystemCommandRunner> {
 impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
     #[must_use]
     pub const fn with_runner(config: SessionBootstrapConfig, runner: R) -> Self {
-        Self { config, runner }
+        Self {
+            config,
+            runner,
+            clock: SessionClock::system(),
+        }
+    }
+
+    const fn systemctl(&self, scope: RetryScope) -> Systemctl<'_, R> {
+        Systemctl {
+            runner: &self.runner,
+            clock: &self.clock,
+            scope,
+        }
+    }
+
+    fn run_systemctl(&self, args: &[&str]) -> std::io::Result<CommandOutput> {
+        self.systemctl(RetryScope::Established)
+            .run(args, self.config.command_timeout)
     }
 
     #[must_use]
     pub fn is_systemd_session_available(&self) -> bool {
-        match self.runner.run_with_timeout(
-            "systemctl",
+        match self.systemctl(RetryScope::Probe).run(
             &["--user", "cat", KYLVER_COMPOSITOR_SERVICE],
-            &BTreeMap::new(),
             self.config.command_timeout,
         ) {
             Ok(out) => out.success(),
@@ -648,12 +682,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         let mut args = Vec::with_capacity(3 + units.len());
         args.extend_from_slice(&["--user", "start", "--no-block"]);
         args.extend_from_slice(units);
-        match self.runner.run_with_timeout(
-            "systemctl",
-            &args,
-            &BTreeMap::new(),
-            self.config.command_timeout,
-        ) {
+        match self.run_systemctl(&args) {
             Ok(out) if out.success() => true,
             Ok(out) => {
                 warn!(
@@ -707,12 +736,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
     fn import_bootstrap_environment(&self, inherited_env: &BTreeMap<String, String>) {
         let assignments = Self::bootstrap_assignments(inherited_env);
         let args = set_environment_args(&assignments);
-        match self.runner.run_with_timeout(
-            "systemctl",
-            &args,
-            &BTreeMap::new(),
-            self.config.command_timeout,
-        ) {
+        match self.run_systemctl(&args) {
             Ok(out) if out.success() => {}
             Ok(out) => {
                 warn!(
@@ -730,33 +754,23 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             }
         }
         if !has_truthy_no_shell_env(inherited_env) {
-            let _ = self.runner.run_with_timeout(
-                "systemctl",
-                &[
-                    "--user",
-                    "unset-environment",
-                    kylver_tokens::NO_SHELL_ENV_VAR,
-                ],
-                &BTreeMap::new(),
-                self.config.command_timeout,
-            );
+            let _ = self.run_systemctl(&[
+                "--user",
+                "unset-environment",
+                kylver_tokens::NO_SHELL_ENV_VAR,
+            ]);
         }
     }
 
     fn reset_failed_units(&self) {
-        let _ = self.runner.run_with_timeout(
-            "systemctl",
-            &[
-                "--user",
-                "reset-failed",
-                KYLVER_COMPOSITOR_SERVICE,
-                KYLVER_SHELL_SERVICE,
-                KYLVER_BROKER_SERVICE,
-                KYLVER_PORTAL_SERVICE,
-            ],
-            &BTreeMap::new(),
-            self.config.command_timeout,
-        );
+        let _ = self.run_systemctl(&[
+            "--user",
+            "reset-failed",
+            KYLVER_COMPOSITOR_SERVICE,
+            KYLVER_SHELL_SERVICE,
+            KYLVER_BROKER_SERVICE,
+            KYLVER_PORTAL_SERVICE,
+        ]);
     }
 
     fn wait_for_service_exit(&self, signals: Option<&ShutdownSignalWatcher>) -> ServiceExitOutcome {
@@ -769,11 +783,14 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             }
 
             let state = self.query_compositor_active_state();
-            if let Some(outcome) = watch.step(state) {
+            if let Some(outcome) = watch.step(state, self.clock.now()) {
                 return outcome;
             }
 
-            if let Some(sig) = wait_for_signal_or_interval(signals, self.config.poll_interval) {
+            let signal = self.clock.wait_or(self.config.poll_interval, |interval| {
+                wait_for_signal_or_interval(signals, interval)
+            });
+            if let Some(sig) = signal {
                 info!(signal = %sig, "received shutdown signal during managed session; stopping target");
                 return ServiceExitOutcome::Completed;
             }
@@ -802,7 +819,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         }
 
         match out.stdout.trim() {
-            "active" | "activating" | "reloading" => ServiceLifecycleState::Active,
+            "active" | "activating" | "reloading" | "refreshing" => ServiceLifecycleState::Active,
             "deactivating" => ServiceLifecycleState::Deactivating,
             "failed" => ServiceLifecycleState::Failed,
             "inactive" => ServiceLifecycleState::Inactive,
@@ -816,12 +833,16 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         stop_args.push("stop");
         stop_args.extend_from_slice(SESSION_TEARDOWN_TARGETS);
 
-        match self.runner.run_with_timeout(
-            "systemctl",
-            &stop_args,
-            &BTreeMap::new(),
-            self.config.teardown_timeout,
-        ) {
+        let stopped = self
+            .systemctl(RetryScope::Established)
+            .run(&stop_args, self.config.teardown_timeout);
+        let unset_retry = if outage::is_transient_failure(&stopped, RetryScope::Established) {
+            RetryScope::Never
+        } else {
+            RetryScope::Established
+        };
+
+        match stopped {
             Ok(out) if out.success() => {}
             Ok(out) if out.timed_out => {
                 warn!(
@@ -841,8 +862,9 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             }
         }
 
-        let sync =
-            SessionEnvSync::with_runner(&self.runner).with_timeout(self.config.command_timeout);
+        let sync = SessionEnvSync::with_runner(&self.runner)
+            .with_timeout(self.config.command_timeout)
+            .with_retry(self.clock.clone(), unset_retry);
         let _ = sync.unset_session_env();
     }
 }
@@ -888,10 +910,16 @@ struct ServiceWatchState {
     seen_started: bool,
     deactivating_polls: u32,
     inactive_polls: u32,
+    outage: OutageWindow,
 }
 
 impl ServiceWatchState {
-    fn step(&mut self, state: ServiceLifecycleState) -> Option<ServiceExitOutcome> {
+    fn step(&mut self, state: ServiceLifecycleState, now: Instant) -> Option<ServiceExitOutcome> {
+        if state != ServiceLifecycleState::Unknown && self.outage.clear() {
+            info!(
+                "regained contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}"
+            );
+        }
         match state {
             ServiceLifecycleState::Active => {
                 self.seen_started = true;
@@ -925,7 +953,21 @@ impl ServiceWatchState {
                     None
                 }
             }
-            ServiceLifecycleState::Unknown => {
+            ServiceLifecycleState::Unknown => self.step_unknown(now),
+        }
+    }
+
+    fn step_unknown(&mut self, now: Instant) -> Option<ServiceExitOutcome> {
+        match self.outage.record_failure(now, outage::WATCH_GRACE_WINDOW) {
+            OutageStatus::Started => {
+                info!(
+                    grace_secs = outage::WATCH_GRACE_WINDOW.as_secs(),
+                    "systemd --user unreachable while monitoring {KYLVER_COMPOSITOR_SERVICE}; waiting for it to return"
+                );
+                None
+            }
+            OutageStatus::Ongoing => None,
+            OutageStatus::Expired => {
                 warn!(
                     "lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}"
                 );
