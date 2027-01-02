@@ -5,6 +5,7 @@ pub mod capture_hud;
 pub mod capture_overlay;
 pub mod clipboard_modal;
 pub mod decoration_bridge;
+pub mod desktop_widgets;
 pub mod dock;
 pub mod emoji_picker;
 pub mod hdr_popover;
@@ -143,6 +144,15 @@ pub use clipboard_modal::{
     is_clipboard_modal_id,
 };
 pub use decoration_bridge::resolve_shell_decoration_chrome;
+pub use desktop_widgets::{
+    AccessibleWidgetAction, AuditSummaryRow, CachedMeshTile, CpuMeshTileCache,
+    DesktopChromePalette, DesktopEditorOverlayModel, EDITOR_ACTION_HEIGHT_PX,
+    EDITOR_HANDLE_SIZE_PX, LowerSceneInput, LoweredDesktopScene, LoweredHitRecord, LoweredTextItem,
+    LoweringPath, MIN_HIT_TARGET_PX, MIN_TEXT_CONTRAST_RATIO, PermissionApprovalModalState,
+    PermissionRulePrompt, PlacementInspectorModel, PluginSettingField, WidgetChooserItem,
+    ensure_contrast, lower_desktop_scene, mesh_paint_to_wire, opaque, parse_hex_rgba_or,
+    render_desktop_editor_overlay, rgba_to_rune_color,
+};
 pub use emoji_picker::{
     EMOJI_PICKER_COMMANDS, EMOJI_PICKER_MODAL_ID, EmojiEntry, EmojiPickerAction, EmojiPickerEffect,
     EmojiPickerOverlay, EmojiPickerState, emoji_bar_widget, is_emoji_picker_id,

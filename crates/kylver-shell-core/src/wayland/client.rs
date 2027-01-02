@@ -128,6 +128,7 @@ impl WaylandShellState {
             compositor: None,
             manager: None,
             manager_version: 0,
+            desktop_capabilities: None,
             offline_observations: false,
             seat: None,
             pointer: None,

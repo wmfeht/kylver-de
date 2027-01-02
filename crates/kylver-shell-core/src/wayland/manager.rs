@@ -661,6 +661,21 @@ fn translate_hdr_or_keybinds_event(event: Event) -> Option<WaylandEvent> {
             event_payload(memfd, byte_size, "keybinds_snapshot_fd")
                 .and_then(|json| keybinds_snapshot_event(&json, "keybinds_snapshot_fd"))
         }
+        Event::DesktopCapabilities {
+            feature_bits,
+            max_widgets,
+            max_meshes,
+            max_tracks,
+            max_payload_bytes,
+        } => Some(WaylandEvent::DesktopCapabilities(
+            kylver_protocol::desktop_widgets::DesktopCapabilities {
+                feature_bits,
+                max_widgets,
+                max_meshes,
+                max_tracks,
+                max_payload_bytes,
+            },
+        )),
         _ => None,
     }
 }

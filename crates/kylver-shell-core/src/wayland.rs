@@ -226,6 +226,7 @@ pub struct WaylandShellState {
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<KylverShellManagerV1>,
     manager_version: u32,
+    desktop_capabilities: Option<kylver_protocol::desktop_widgets::DesktopCapabilities>,
     pub(crate) offline_observations: bool,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -601,6 +602,9 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
             }
             event => {
                 if let Some(event) = manager::manager_event(manager, event) {
+                    if let WaylandEvent::DesktopCapabilities(caps) = event {
+                        state.desktop_capabilities = Some(caps);
+                    }
                     state.events.push_back(event);
                 }
             }
@@ -667,7 +671,12 @@ impl Dispatch<KylverShellPanelV1, (String, ObjectId)> for WaylandShellState {
                     surface_id: Some(surface_id.clone()),
                 });
             }
-            _ => {}
+            other => {
+                if let Some(ev) = panel::translate_desktop_panel_event(panel_id, surface_id, other)
+                {
+                    state.events.push_back(ev);
+                }
+            }
         }
     }
 }

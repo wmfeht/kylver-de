@@ -44,6 +44,11 @@ impl<T: HostTransport> HostRuntime<T> {
             panel @ (PanelConfigure { .. } | PanelFrameDone { .. } | PanelClosed { .. }) => {
                 self.panel_event(panel)
             }
+            desktop @ (DesktopCapabilities(_)
+            | DesktopVisibility { .. }
+            | DesktopFrameSample { .. }
+            | DesktopPresented { .. }
+            | DesktopRejected { .. }) => self.desktop_protocol_event(desktop),
             input @ (PointerMove { .. }
             | PointerLeave { .. }
             | PointerButton { .. }
@@ -504,6 +509,39 @@ impl<T: HostTransport> HostRuntime<T> {
         self.remove_closed_panel(&panel_id);
         if panel_id == LUAU_PANEL_SURFACE_ID {
             self.refresh_bar_popout_owners();
+        }
+    }
+
+    fn desktop_protocol_event(&mut self, event: WaylandEvent) {
+        let Some(coord_arc) = self.desktop_widgets.as_ref() else {
+            return;
+        };
+        match event {
+            WaylandEvent::DesktopCapabilities(caps) => {
+                let mut coord = coord_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                coord.negotiate_capabilities(Some(caps));
+            }
+            WaylandEvent::DesktopRejected {
+                panel_id,
+                scene_seq,
+                record_index,
+                reason,
+                ..
+            } => {
+                tracing::warn!(
+                    panel_id = %panel_id,
+                    scene_seq,
+                    record_index,
+                    reason = %reason,
+                    "compositor rejected desktop widget scene revision"
+                );
+            }
+            WaylandEvent::DesktopVisibility { .. }
+            | WaylandEvent::DesktopFrameSample { .. }
+            | WaylandEvent::DesktopPresented { .. } => {}
+            _ => {}
         }
     }
 }

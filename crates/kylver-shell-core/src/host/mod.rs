@@ -170,6 +170,7 @@ pub struct ShellHost {
     active_modal: ActiveModalState,
     ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    desktop_widgets: Option<Arc<Mutex<crate::desktop_widgets::DesktopWidgetCoordinator>>>,
     on_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     launcher_panel_id: String,
     action_tx: Sender<ShellAction>,
@@ -192,6 +193,7 @@ impl ShellHost {
             active_modal: ActiveModalState::new(),
             ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             extensions: None,
+            desktop_widgets: None,
             on_reload: None,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             action_tx,
@@ -301,6 +303,22 @@ impl ShellHost {
     }
 
     #[must_use]
+    pub fn with_desktop_widgets(
+        mut self,
+        coordinator: Arc<Mutex<crate::desktop_widgets::DesktopWidgetCoordinator>>,
+    ) -> Self {
+        self.desktop_widgets = Some(coordinator);
+        self
+    }
+
+    pub fn set_desktop_widgets(
+        &mut self,
+        coordinator: Arc<Mutex<crate::desktop_widgets::DesktopWidgetCoordinator>>,
+    ) {
+        self.desktop_widgets = Some(coordinator);
+    }
+
+    #[must_use]
     pub fn with_reload_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_reload = Some(Arc::new(hook));
         self
@@ -370,6 +388,7 @@ struct HostRuntime<T: HostTransport> {
     active_modal: ActiveModalState,
     ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    desktop_widgets: Option<Arc<Mutex<crate::desktop_widgets::DesktopWidgetCoordinator>>>,
     on_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,

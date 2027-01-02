@@ -38,6 +38,7 @@ use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod desktop_widgets;
 mod search_providers_watch;
 
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -79,6 +80,9 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     no_extensions: bool,
+
+    #[arg(long, default_value_t = false)]
+    no_desktop_widgets: bool,
 }
 
 fn apply_floating_override(paths: &mut ServicePaths) -> Result<NamedTempFile> {
@@ -358,13 +362,14 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let shell_cfg = hub.snapshot().config;
-        let disabled: std::collections::BTreeSet<String> = shell_cfg
+        let mut disabled: std::collections::BTreeSet<String> = shell_cfg
             .extensions
             .disabled
             .iter()
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
             .collect();
+        desktop_widgets::exclude_desktop_ids(&mut disabled, mgr.bundled_dir(), mgr.user_dir());
         let load_errors = mgr.discover_and_load_with_disabled(&disabled);
         for err in load_errors {
             warn!(error = %err, "isolated Luau extension load error");
@@ -553,6 +558,7 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     mounts.mount_builtins()?;
     let mut extensions = ExtensionRuntime::default();
     extensions.start(cli, &mut mounts)?;
+    desktop_widgets::attach_if_enabled(cli.no_desktop_widgets, cli.no_watchers, &mut host);
 
     let bar_anchors = host.bar_anchors();
     let host = host.with_bar_factory(status_bar_factory_with_zone_indicators_and_anchors(
@@ -810,6 +816,7 @@ mod tests {
             offline_primary_bar: false,
             cutouts: None,
             no_extensions: extensions_dir.is_none(),
+            no_desktop_widgets: false,
             extensions_dir,
         }
     }
@@ -838,6 +845,7 @@ mod tests {
                 cutouts: None,
                 extensions_dir: None,
                 no_extensions: false,
+                no_desktop_widgets: false,
             }
         );
 
@@ -1289,5 +1297,14 @@ return ext
             |msg| sent.push(msg.to_owned()),
         );
         assert_eq!(sent, vec!["kylver-shell disabled"]);
+    }
+
+    #[test]
+    fn cli_parses_no_desktop_widgets_flag() {
+        let parsed = Cli::try_parse_from(["kylver-shell", "--no-desktop-widgets"])
+            .expect("parse --no-desktop-widgets");
+        assert!(parsed.no_desktop_widgets);
+        let default_cli = Cli::try_parse_from(["kylver-shell"]).expect("parse default cli");
+        assert!(!default_cli.no_desktop_widgets);
     }
 }
