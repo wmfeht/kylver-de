@@ -21,13 +21,47 @@ const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ScriptStep {
-    Move { x: f32, y: f32 },
-    Click { x: f32, y: f32 },
-    ClickKey { key: String },
-    Key { key: String },
-    Wait { secs: f64 },
-    Action { name: String, arg: Option<String> },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    ClickKey {
+        key: String,
+    },
+    Key {
+        key: String,
+    },
+    Wait {
+        secs: f64,
+    },
+    Action {
+        name: String,
+        arg: Option<String>,
+    },
+    Step,
+    Advance {
+        ms: u64,
+    },
+    Activate {
+        node: String,
+        tag: Option<String>,
+    },
+    Service {
+        source: String,
+        #[serde(default = "default_true")]
+        available: bool,
+        #[serde(default)]
+        value: Value,
+    },
     Reload,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 pub fn run_headless(cli: &CliConfig) -> Result<()> {
@@ -56,6 +90,24 @@ pub fn run_headless(cli: &CliConfig) -> Result<()> {
         write_file_parent(tree_path)?;
         std::fs::write(tree_path, serde_json::to_vec_pretty(&tree_json)?)
             .with_context(|| format!("failed to write --tree output {}", tree_path.display()))?;
+    }
+
+    if let Some(trace_path) = cli.trace_out.as_deref() {
+        let mut trace_res: Option<Result<Value, String>> = None;
+        let _ = runtime.update_if(|host, _| {
+            trace_res = Some(host.component.on_command(
+                "desktop_trace_json",
+                &[],
+                &host.dispatcher,
+            ));
+            false
+        });
+        let trace_json = trace_res
+            .unwrap_or_else(|| Err("trace command did not run".to_owned()))
+            .map_err(|err| anyhow::anyhow!("failed to export desktop trace: {err}"))?;
+        write_file_parent(trace_path)?;
+        std::fs::write(trace_path, serde_json::to_vec_pretty(&trace_json)?)
+            .with_context(|| format!("failed to write --trace-out {}", trace_path.display()))?;
     }
 
     if let Some(snap_path) = cli.headless.snap.as_deref() {
@@ -214,6 +266,10 @@ fn apply_script(runtime: &mut Runtime<ComponentHost>, path: &Path) -> Result<()>
                 }
                 settle(runtime, 3);
             }
+            ScriptStep::Step
+            | ScriptStep::Advance { .. }
+            | ScriptStep::Activate { .. }
+            | ScriptStep::Service { .. } => apply_desktop_step(runtime, step)?,
             ScriptStep::Reload => {
                 let mut cmd_err: Option<String> = None;
                 let _ = runtime.update_if(|host, _| {
@@ -232,6 +288,56 @@ fn apply_script(runtime: &mut Runtime<ComponentHost>, path: &Path) -> Result<()>
             }
         }
     }
+    Ok(())
+}
+
+fn apply_desktop_step(runtime: &mut Runtime<ComponentHost>, step: ScriptStep) -> Result<()> {
+    match step {
+        ScriptStep::Step => run_host_cmd(runtime, "action", &["desktop_step".to_owned()]),
+        ScriptStep::Advance { ms } => run_host_cmd(
+            runtime,
+            "action",
+            &["desktop_advance".to_owned(), ms.to_string()],
+        ),
+        ScriptStep::Activate { node, tag } => {
+            let mut args = vec![node];
+            if let Some(t) = tag {
+                args.push(t);
+            }
+            run_host_cmd(runtime, "desktop_activate", &args)
+        }
+        ScriptStep::Service {
+            source,
+            available,
+            value,
+        } => {
+            let encoded = serde_json::to_string(&value)?;
+            run_host_cmd(
+                runtime,
+                "desktop_service",
+                &[source, available.to_string(), encoded],
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+fn run_host_cmd(runtime: &mut Runtime<ComponentHost>, cmd: &str, args: &[String]) -> Result<()> {
+    let mut cmd_err: Option<String> = None;
+    let _ =
+        runtime.update_if(
+            |host, _| match host.component.on_command(cmd, args, &host.dispatcher) {
+                Ok(_) => true,
+                Err(err) => {
+                    cmd_err = Some(err);
+                    false
+                }
+            },
+        );
+    if let Some(err) = cmd_err {
+        bail!("script {cmd} failed: {err}");
+    }
+    settle(runtime, 2);
     Ok(())
 }
 

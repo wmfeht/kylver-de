@@ -20,7 +20,7 @@ fn main() -> Result<()> {
     let Some(cli) = parse_cli(std::env::args().skip(1).collect())? else {
         return Ok(());
     };
-    if cli.headless.is_active() {
+    if cli.headless.is_active() || cli.trace_out.is_some() {
         run_headless(&cli)
     } else {
         run_wayland_preview(&cli)

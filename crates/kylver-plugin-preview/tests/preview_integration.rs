@@ -532,7 +532,7 @@ fn overlay_non_setter_and_config_are_not_reapplied_every_poll_tick() {
             let snap = ext.hub.snapshot();
             (snap.idle.stay_awake, snap.config.bar.floating)
         }
-        PreviewBackend::Chrome(_) => panic!("expected extension"),
+        PreviewBackend::Chrome(_) | PreviewBackend::Desktop(_) => panic!("expected extension"),
     };
     assert!(stay_awake);
     assert!(floating);
@@ -549,7 +549,7 @@ fn overlay_non_setter_and_config_are_not_reapplied_every_poll_tick() {
     let _ = app.poll_tick(0.08);
     let rev_before = match &app.backend {
         PreviewBackend::Extension(ext) => ext.hub.snapshot().revision,
-        PreviewBackend::Chrome(_) => panic!("expected extension"),
+        PreviewBackend::Chrome(_) | PreviewBackend::Desktop(_) => panic!("expected extension"),
     };
 
     assert!(!app.poll_tick(0.1));
@@ -563,7 +563,7 @@ fn overlay_non_setter_and_config_are_not_reapplied_every_poll_tick() {
                 snap.config.bar.floating,
             )
         }
-        PreviewBackend::Chrome(_) => panic!("expected extension"),
+        PreviewBackend::Chrome(_) | PreviewBackend::Desktop(_) => panic!("expected extension"),
     };
     assert_eq!(rev_before, rev_after);
     assert!(!stay_after);

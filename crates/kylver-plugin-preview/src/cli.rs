@@ -55,6 +55,13 @@ pub struct CliConfig {
     pub chrome_state: Option<PreviewChromeState>,
     pub tab_count: Option<usize>,
     pub hit_overlay: bool,
+    pub desktop_freeze: bool,
+    pub desktop_show_hit_regions: bool,
+    pub desktop_show_mesh_points: bool,
+    pub desktop_wallpaper: Option<String>,
+    pub desktop_unix_time: Option<i64>,
+    pub desktop_advance_ms: Option<u64>,
+    pub trace_out: Option<PathBuf>,
     pub embedded_fonts: bool,
     pub headless: HeadlessOptions,
 }
@@ -82,6 +89,13 @@ impl Default for CliConfig {
             chrome_state: None,
             tab_count: None,
             hit_overlay: true,
+            desktop_freeze: false,
+            desktop_show_hit_regions: false,
+            desktop_show_mesh_points: false,
+            desktop_wallpaper: None,
+            desktop_unix_time: None,
+            desktop_advance_ms: None,
+            trace_out: None,
             embedded_fonts: false,
             headless: HeadlessOptions::default(),
         }
@@ -115,6 +129,13 @@ OPTIONS:
   --chrome-state <STATE>        Decoration state: rest, focused, urgent, hover-close, hover-min, hover-max, hover-tab
   --tabs <COUNT>                Number of synthetic tabs for tab strip preview (1..=6)
   --no-hit-overlay              Hide hit-zone overlay outlines in chrome preview
+  --freeze                      Freeze desktop widget animations at rest frame
+  --show-hit-regions            Show desktop widget interactive hit-region outlines
+  --show-mesh-points            Show desktop widget mesh control points
+  --wallpaper <NAME>            Desktop backdrop: midnight, dusk, light, checker, solid
+  --unix-time <SECS>            Deterministic desktop virtual clock start (UTC seconds)
+  --advance-ms <MS>             Advance desktop virtual clock by MS before capture
+  --trace-out <OUT.json>        Export sanitized deterministic desktop trace JSON
   --embedded-fonts              Skip host Nerd Font discovery (use embedded Inter only)
   --list-fixtures               Print available fixture profiles and exit
 
@@ -210,17 +231,10 @@ pub fn parse_cli(raw_args: Vec<String>) -> Result<Option<CliConfig>> {
             "--crop" => cfg.headless.crop = Some(next_val()?),
             "--settle" => cfg.headless.settle = true,
             "--" => {
-                if let Some(path_arg) = args.next() {
-                    if positional_path.is_some() {
-                        bail!("unexpected extra positional argument `{path_arg}`");
-                    }
-                    positional_path = Some(PathBuf::from(path_arg));
-                }
-                if let Some(extra) = args.next() {
-                    bail!("unexpected extra positional argument `{extra}`");
-                }
+                positional_path = parse_after_dashdash(&mut args, positional_path)?;
                 break;
             }
+            other if crate::desktop::try_parse_desktop_flag(&mut cfg, other, &mut args)? => {}
             other if other.starts_with('-') => {
                 bail!("unknown flag `{other}` (pass --help for usage)");
             }
@@ -306,4 +320,20 @@ fn parse_chrome_mode(raw: &str) -> Result<ChromeMode> {
         "none" | "border" => Ok(ChromeMode::None),
         other => bail!("unknown --chrome-mode `{other}` (expected: titlebar, tab_strip, none)"),
     }
+}
+
+fn parse_after_dashdash(
+    args: &mut impl Iterator<Item = String>,
+    mut positional: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if let Some(path_arg) = args.next() {
+        if positional.is_some() {
+            bail!("unexpected extra positional argument `{path_arg}`");
+        }
+        positional = Some(PathBuf::from(path_arg));
+    }
+    if let Some(extra) = args.next() {
+        bail!("unexpected extra positional argument `{extra}`");
+    }
+    Ok(positional)
 }

@@ -15,6 +15,9 @@ use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text};
 use serde_json::{Value, json};
 
 use crate::chrome::{ChromePreviewSnapshot, effective_hovered_zone};
+use crate::desktop::{
+    desktop_stage_view, desktop_toolbar_controls, handle_desktop_command, parse_desktop_action,
+};
 use crate::detect::DetectedKind;
 use crate::extension::ExtensionPreviewHost;
 use crate::host::{PreviewApp, PreviewBackend};
@@ -73,7 +76,7 @@ pub fn build_component_host(app: PreviewApp) -> (ComponentHost, Arc<std::sync::M
     let scale = app.ui.scale;
     let (snap, dispatcher) = match &app.backend {
         PreviewBackend::Extension(ext) => (Arc::new(ext.hub.snapshot()), ext.dispatcher.clone()),
-        PreviewBackend::Chrome(_) => {
+        PreviewBackend::Chrome(_) | PreviewBackend::Desktop(_) => {
             let hub = kylver_services::ServiceHub::offline();
             let (tx, _rx) = std::sync::mpsc::channel();
             (Arc::new(hub.snapshot()), ShellDispatcher::from_mpsc(tx))
@@ -129,6 +132,7 @@ impl ShellComponent for PreviewShellComponent {
                     let snap = chrome.build_snapshot(&self.app.ui, &self.app.tokens, canvas);
                     chrome_stage_view(&self.app, &snap, chrome.rule_count(), chrome.last_eval_us())
                 }
+                PreviewBackend::Desktop(desktop) => desktop_stage_view(&self.app, desktop, look),
             });
 
         let mut root = col()
@@ -183,29 +187,7 @@ impl ShellComponent for PreviewShellComponent {
                 }))
             }
             "layout_bounds" => {
-                let mock_rect = if args.len() >= 4 {
-                    match (
-                        args[0].parse::<f32>(),
-                        args[1].parse::<f32>(),
-                        args[2].parse::<f32>(),
-                        args[3].parse::<f32>(),
-                    ) {
-                        (Ok(x), Ok(y), Ok(w), Ok(h)) if w > 0.0 && h > 0.0 => {
-                            Some(kylver_core::Rect::new(x, y, w, h))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let toolbar_h = args
-                    .get(4)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
-                let banner_h = args
-                    .get(5)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
+                let (mock_rect, toolbar_h, banner_h) = parse_layout_bounds_args(args);
                 self.app
                     .update_layout_bounds(mock_rect, toolbar_h, banner_h);
                 Ok(json!({ "ok": true }))
@@ -250,9 +232,31 @@ impl ShellComponent for PreviewShellComponent {
                 Ok(json!({ "changed": changed }))
             }
             "telemetry" => Ok(self.app.telemetry_json()),
-            other => Err(format!("unknown preview command `{other}`")),
+            other => {
+                let res = handle_desktop_command(&mut self.app, other, args)
+                    .unwrap_or_else(|| Err(format!("unknown preview command `{other}`")));
+                if res.is_ok() {
+                    self.refresh_telemetry();
+                }
+                res
+            }
         }
     }
+}
+
+fn parse_layout_bounds_args(args: &[String]) -> (Option<kylver_core::Rect>, f32, f32) {
+    let parse_f = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok());
+    let mock_rect = match (parse_f(0), parse_f(1), parse_f(2), parse_f(3)) {
+        (Some(x), Some(y), Some(w), Some(h)) if w > 0.0 && h > 0.0 => {
+            Some(kylver_core::Rect::new(x, y, w, h))
+        }
+        _ => None,
+    };
+    (
+        mock_rect,
+        parse_f(4).unwrap_or(0.0),
+        parse_f(5).unwrap_or(0.0),
+    )
 }
 
 fn extension_stage_view(
@@ -674,10 +678,7 @@ fn developer_toolbar(app: &PreviewApp, look: &KylverLook) -> El {
         ))
         .child(toolbar_divider(look));
 
-    bar = match app.plugin.kind {
-        DetectedKind::ShellExtension => extension_toolbar_controls(bar, app, look),
-        DetectedKind::ChromeDecoration => chrome_toolbar_controls(bar, app, look),
-    };
+    bar = kind_toolbar_controls(bar, app, look);
 
     bar.child(spacer()).child(toolbar_btn(
         "toolbar-reload",
@@ -687,6 +688,14 @@ fn developer_toolbar(app: &PreviewApp, look: &KylverLook) -> El {
         look,
         |host| dispatch_ui_action(host, "reload", None),
     ))
+}
+
+fn kind_toolbar_controls(bar: El, app: &PreviewApp, look: &KylverLook) -> El {
+    match app.plugin.kind {
+        DetectedKind::ShellExtension => extension_toolbar_controls(bar, app, look),
+        DetectedKind::ChromeDecoration => chrome_toolbar_controls(bar, app, look),
+        DetectedKind::DesktopWidget => desktop_toolbar_controls(bar, app, look),
+    }
 }
 
 fn extension_toolbar_controls(mut bar: El, app: &PreviewApp, look: &KylverLook) -> El {
@@ -807,6 +816,7 @@ fn kind_badge(kind: DetectedKind, plugin_id: &str, look: &KylverLook) -> El {
     let (icon, tag) = match kind {
         DetectedKind::ShellExtension => (IconName::FileCode, "EXT"),
         DetectedKind::ChromeDecoration => (IconName::AppWindow, "CHROME"),
+        DetectedKind::DesktopWidget => (IconName::AppWindow, "DESKTOP"),
     };
     row()
         .key("toolbar-plugin-badge")
@@ -837,7 +847,7 @@ fn toolbar_divider(look: &KylverLook) -> El {
         .fill(look.border_subtle)
 }
 
-fn toolbar_btn(
+pub(crate) fn toolbar_btn(
     key: impl Into<String>,
     label: &str,
     icon: Option<IconName>,
@@ -961,7 +971,8 @@ fn parse_named_action(name: &str, param: Option<&str>) -> Result<PreviewAction, 
         "cycle_tabs" => Ok(PreviewAction::CycleTabCount),
         "toggle_hit_overlay" => Ok(PreviewAction::ToggleHitOverlay),
         "reload" => Ok(PreviewAction::ReloadRequested),
-        _ => Err(format!("unknown preview action `{name}`")),
+        _ => parse_desktop_action(name, param)
+            .unwrap_or_else(|| Err(format!("unknown preview action `{name}`"))),
     }
 }
 

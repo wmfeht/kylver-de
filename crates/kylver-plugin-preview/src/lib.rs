@@ -2,6 +2,7 @@
 
 pub mod chrome;
 pub mod cli;
+pub mod desktop;
 pub mod detect;
 pub mod extension;
 pub mod headless;
