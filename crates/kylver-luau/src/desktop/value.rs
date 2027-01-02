@@ -211,14 +211,11 @@ fn decode_inner(
             Ok(DesktopValue::Number(n))
         }
         Value::String(s) => {
-            let text = s
-                .to_str()
-                .map_err(|_| DesktopValueError::InvalidUtf8 {
-                    path: path.to_owned(),
-                })?
-                .to_owned();
-            state.charge(text.len() + 2)?;
-            Ok(DesktopValue::String(text))
+            let text = s.to_str().map_err(|_| DesktopValueError::InvalidUtf8 {
+                path: path.to_owned(),
+            })?;
+            state.charge(text.len().saturating_add(2))?;
+            Ok(DesktopValue::String(text.to_owned()))
         }
         Value::Table(table) => decode_table(table, depth, path, state),
         other => Err(DesktopValueError::UnsupportedType {
