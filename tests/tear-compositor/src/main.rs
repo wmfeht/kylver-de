@@ -2,6 +2,7 @@
 
 mod capture;
 mod ctm;
+mod desktop_widgets;
 mod direct_scanout;
 mod gpu_pure;
 mod ipc_headless;
@@ -30,6 +31,7 @@ fn main() {
         Box::new(wayland_output_color::WaylandOutputColorTest),
         Box::new(wayland_presentation_syncobj::WaylandPresentationSyncobjTest),
         Box::new(wayland_frame_pacing::WaylandFramePacingTest),
+        Box::new(desktop_widgets::DesktopWidgetsTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-compositor host error: {err}");
