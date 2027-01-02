@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod action_loop;
+pub mod desktop_trace;
 pub mod fixtures;
 mod host;
 pub use host::OfflinePanels;

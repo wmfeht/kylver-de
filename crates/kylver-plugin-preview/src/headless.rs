@@ -21,13 +21,47 @@ const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ScriptStep {
-    Move { x: f32, y: f32 },
-    Click { x: f32, y: f32 },
-    ClickKey { key: String },
-    Key { key: String },
-    Wait { secs: f64 },
-    Action { name: String, arg: Option<String> },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    ClickKey {
+        key: String,
+    },
+    Key {
+        key: String,
+    },
+    Wait {
+        secs: f64,
+    },
+    Action {
+        name: String,
+        arg: Option<String>,
+    },
+    Step,
+    Advance {
+        ms: u64,
+    },
+    Activate {
+        node: String,
+        tag: Option<String>,
+    },
+    Service {
+        source: String,
+        #[serde(default = "default_true")]
+        available: bool,
+        #[serde(default)]
+        value: Value,
+    },
     Reload,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 pub fn run_headless(cli: &CliConfig) -> Result<()> {
@@ -56,6 +90,24 @@ pub fn run_headless(cli: &CliConfig) -> Result<()> {
         write_file_parent(tree_path)?;
         std::fs::write(tree_path, serde_json::to_vec_pretty(&tree_json)?)
             .with_context(|| format!("failed to write --tree output {}", tree_path.display()))?;
+    }
+
+    if let Some(trace_path) = cli.trace_out.as_deref() {
+        let mut trace_res: Option<Result<Value, String>> = None;
+        let _ = runtime.update_if(|host, _| {
+            trace_res = Some(host.component.on_command(
+                "desktop_trace_json",
+                &[],
+                &host.dispatcher,
+            ));
+            false
+        });
+        let trace_json = trace_res
+            .unwrap_or_else(|| Err("trace command did not run".to_owned()))
+            .map_err(|err| anyhow::anyhow!("failed to export desktop trace: {err}"))?;
+        write_file_parent(trace_path)?;
+        std::fs::write(trace_path, serde_json::to_vec_pretty(&trace_json)?)
+            .with_context(|| format!("failed to write --trace-out {}", trace_path.display()))?;
     }
 
     if let Some(snap_path) = cli.headless.snap.as_deref() {
@@ -136,102 +188,141 @@ fn apply_script(runtime: &mut Runtime<ComponentHost>, path: &Path) -> Result<()>
 
     for step in steps {
         match step {
-            ScriptStep::Move { x, y } => {
-                runtime.pointer_move(x, y);
-                let _ = runtime.update_if(|host, _| {
-                    host.component
-                        .on_command(
-                            "pointer_move",
-                            &[x.to_string(), y.to_string()],
-                            &host.dispatcher,
-                        )
-                        .ok()
-                        .and_then(|v| v.get("changed").and_then(Value::as_bool))
-                        .unwrap_or(false)
-                });
-                let _ = runtime.frame(0.016);
-            }
-            ScriptStep::Click { x, y } => {
-                runtime.pointer_move(x, y);
-                let _ = runtime.frame(0.016);
-                runtime.pointer_down(x, y);
-                let _ = runtime.frame(0.016);
-                runtime.pointer_up(x, y);
-                settle(runtime, 3);
-            }
-            ScriptStep::ClickKey { key } => {
-                let rect = runtime
-                    .elements()
-                    .into_iter()
-                    .find(|el| el.key.as_deref() == Some(key.as_str()) && !el.exiting)
-                    .map(|el| el.rect)
-                    .ok_or_else(|| anyhow::anyhow!("script click_key target `{key}` not found"))?;
-                let cx = rect[0] + rect[2] * 0.5;
-                let cy = rect[1] + rect[3] * 0.5;
-                runtime.pointer_move(cx, cy);
-                let _ = runtime.frame(0.016);
-                runtime.pointer_down(cx, cy);
-                let _ = runtime.frame(0.016);
-                runtime.pointer_up(cx, cy);
-                settle(runtime, 3);
-            }
-            ScriptStep::Key { key } => {
-                let parsed = parse_script_key(&key)?;
-                let ev = KeyEvent {
-                    key: parsed,
-                    mods: Mods::default(),
-                };
-                runtime.key(ev.clone());
-                let _ = runtime.frame(0.016);
-                let _ = runtime.key_up(ev);
-                settle(runtime, 2);
-            }
-            ScriptStep::Wait { secs } => {
-                if !secs.is_finite() || secs < 0.0 {
-                    bail!("script wait `secs` must be a finite non-negative number, got {secs}");
-                }
-                let dt = secs.clamp(0.0, 10.0);
-                let _ = runtime.frame(dt);
-                settle(runtime, 2);
-            }
-            ScriptStep::Action { name, arg } => {
-                let args = match arg {
-                    Some(v) => vec![name.clone(), v],
-                    None => vec![name.clone()],
-                };
-                let mut cmd_err: Option<String> = None;
-                let _ = runtime.update_if(|host, _| {
-                    match host.component.on_command("action", &args, &host.dispatcher) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            cmd_err = Some(err);
-                            false
-                        }
-                    }
-                });
-                if let Some(err) = cmd_err {
-                    bail!("script action `{name}` failed: {err}");
-                }
-                settle(runtime, 3);
-            }
+            ScriptStep::Move { x, y } => apply_move(runtime, x, y),
+            ScriptStep::Click { x, y } => click_at(runtime, x, y),
+            ScriptStep::ClickKey { key } => click_key(runtime, &key)?,
+            ScriptStep::Key { key } => send_key(runtime, &key)?,
+            ScriptStep::Wait { secs } => wait_secs(runtime, secs)?,
+            ScriptStep::Action { name, arg } => run_action_step(runtime, &name, arg)?,
             ScriptStep::Reload => {
-                let mut cmd_err: Option<String> = None;
-                let _ = runtime.update_if(|host, _| {
-                    match host.component.on_command("reload", &[], &host.dispatcher) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            cmd_err = Some(err);
-                            false
-                        }
-                    }
-                });
-                if let Some(err) = cmd_err {
-                    bail!("script reload failed: {err}");
-                }
-                settle(runtime, 3);
+                run_host_cmd(runtime, "reload", &[])?;
+                settle(runtime, 1);
             }
+            other => apply_desktop_step(runtime, other)?,
         }
     }
+    Ok(())
+}
+
+fn apply_move(runtime: &mut Runtime<ComponentHost>, x: f32, y: f32) {
+    runtime.pointer_move(x, y);
+    let _ = runtime.update_if(|host, _| {
+        host.component
+            .on_command(
+                "pointer_move",
+                &[x.to_string(), y.to_string()],
+                &host.dispatcher,
+            )
+            .ok()
+            .and_then(|v| v.get("changed").and_then(Value::as_bool))
+            .unwrap_or(false)
+    });
+    let _ = runtime.frame(0.016);
+}
+
+fn click_at(runtime: &mut Runtime<ComponentHost>, x: f32, y: f32) {
+    runtime.pointer_move(x, y);
+    let _ = runtime.frame(0.016);
+    runtime.pointer_down(x, y);
+    let _ = runtime.frame(0.016);
+    runtime.pointer_up(x, y);
+    settle(runtime, 3);
+}
+
+fn click_key(runtime: &mut Runtime<ComponentHost>, key: &str) -> Result<()> {
+    let rect = runtime
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+        .map(|el| el.rect)
+        .ok_or_else(|| anyhow::anyhow!("script click_key target `{key}` not found"))?;
+    click_at(runtime, rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    Ok(())
+}
+
+fn send_key(runtime: &mut Runtime<ComponentHost>, key: &str) -> Result<()> {
+    let ev = KeyEvent {
+        key: parse_script_key(key)?,
+        mods: Mods::default(),
+    };
+    runtime.key(ev.clone());
+    let _ = runtime.frame(0.016);
+    let _ = runtime.key_up(ev);
+    settle(runtime, 2);
+    Ok(())
+}
+
+fn wait_secs(runtime: &mut Runtime<ComponentHost>, secs: f64) -> Result<()> {
+    if !secs.is_finite() || secs < 0.0 {
+        bail!("script wait `secs` must be a finite non-negative number, got {secs}");
+    }
+    let _ = runtime.frame(secs.clamp(0.0, 10.0));
+    settle(runtime, 2);
+    Ok(())
+}
+
+fn run_action_step(
+    runtime: &mut Runtime<ComponentHost>,
+    name: &str,
+    arg: Option<String>,
+) -> Result<()> {
+    let args = match arg {
+        Some(v) => vec![name.to_owned(), v],
+        None => vec![name.to_owned()],
+    };
+    run_host_cmd(runtime, "action", &args)
+        .map_err(|err| anyhow::anyhow!("script action `{name}` failed: {err}"))?;
+    settle(runtime, 1);
+    Ok(())
+}
+
+fn apply_desktop_step(runtime: &mut Runtime<ComponentHost>, step: ScriptStep) -> Result<()> {
+    match step {
+        ScriptStep::Step => run_host_cmd(runtime, "action", &["desktop_step".to_owned()]),
+        ScriptStep::Advance { ms } => run_host_cmd(
+            runtime,
+            "action",
+            &["desktop_advance".to_owned(), ms.to_string()],
+        ),
+        ScriptStep::Activate { node, tag } => {
+            let mut args = vec![node];
+            if let Some(t) = tag {
+                args.push(t);
+            }
+            run_host_cmd(runtime, "desktop_activate", &args)
+        }
+        ScriptStep::Service {
+            source,
+            available,
+            value,
+        } => {
+            let encoded = serde_json::to_string(&value)?;
+            run_host_cmd(
+                runtime,
+                "desktop_service",
+                &[source, available.to_string(), encoded],
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+fn run_host_cmd(runtime: &mut Runtime<ComponentHost>, cmd: &str, args: &[String]) -> Result<()> {
+    let mut cmd_err: Option<String> = None;
+    let _ =
+        runtime.update_if(
+            |host, _| match host.component.on_command(cmd, args, &host.dispatcher) {
+                Ok(_) => true,
+                Err(err) => {
+                    cmd_err = Some(err);
+                    false
+                }
+            },
+        );
+    if let Some(err) = cmd_err {
+        bail!("script {cmd} failed: {err}");
+    }
+    settle(runtime, 2);
     Ok(())
 }
 

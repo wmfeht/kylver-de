@@ -120,6 +120,10 @@ pub struct PreviewUiState {
     pub chrome_state: PreviewChromeState,
     pub tab_count: usize,
     pub show_hit_overlay: bool,
+    pub desktop_frozen: bool,
+    pub desktop_show_hit_regions: bool,
+    pub desktop_show_mesh_points: bool,
+    pub desktop_show_inspector: bool,
     pub pointer_hit_zone: Option<SsdHitZone>,
     pub show_diagnostics_panel: bool,
     pub synthetic_events: Vec<SyntheticEvent>,
@@ -151,6 +155,10 @@ impl PreviewUiState {
             chrome_state: PreviewChromeState::Focused,
             tab_count: 3,
             show_hit_overlay: true,
+            desktop_frozen: false,
+            desktop_show_hit_regions: false,
+            desktop_show_mesh_points: false,
+            desktop_show_inspector: true,
             pointer_hit_zone: None,
             show_diagnostics_panel: false,
             synthetic_events: Vec::new(),
@@ -202,6 +210,15 @@ pub enum PreviewAction {
     SetTabCount(usize),
     CycleTabCount,
     ToggleHitOverlay,
+    DesktopStep,
+    DesktopAdvanceMs(u64),
+    DesktopToggleFreeze,
+    DesktopToggleHitRegions,
+    DesktopToggleMeshPoints,
+    DesktopToggleInspector,
+    DesktopCycleWallpaper,
+    DesktopCyclePermission(String),
+    DesktopExportTrace,
     SetPointerHitZone(Option<SsdHitZone>),
     ToggleDiagnosticsPanel,
     ReloadRequested,
@@ -230,11 +247,20 @@ pub enum PreviewEffect {
     SyncPanelOpen(bool),
     SyncModalOpen(bool),
     DeliverEvent(SyntheticEvent),
+    DesktopStep,
+    DesktopAdvanceMs(u64),
+    DesktopSetFrozen(bool),
+    DesktopCycleWallpaper,
+    DesktopCyclePermission(String),
+    DesktopExportTrace,
     SyncChromePreview,
     ReloadPlugin,
 }
 
 pub fn update(state: &mut PreviewUiState, action: PreviewAction) -> Vec<PreviewEffect> {
+    if let Some(effects) = crate::desktop::update_desktop_action(state, &action) {
+        return effects;
+    }
     match action {
         PreviewAction::SetFixture(profile) => set_fixture(state, profile),
         PreviewAction::CycleFixture => {
@@ -268,15 +294,7 @@ pub fn update(state: &mut PreviewUiState, action: PreviewAction) -> Vec<PreviewE
             state.bar_background = bg;
             vec![bar_config_effect(state)]
         }
-        PreviewAction::CycleBarBackground => {
-            let modes = [
-                BarBackgroundMode::Opaque,
-                BarBackgroundMode::Glassy,
-                BarBackgroundMode::Transparent,
-            ];
-            state.bar_background = cycle_item(&modes, state.bar_background, 1);
-            vec![bar_config_effect(state)]
-        }
+        PreviewAction::CycleBarBackground => cycle_bar_background(state),
         PreviewAction::SetBarScale(scale) => {
             state.bar_scale = scale.clamp(0.5, 2.0);
             vec![bar_config_effect(state)]
@@ -366,7 +384,18 @@ pub fn update(state: &mut PreviewUiState, action: PreviewAction) -> Vec<PreviewE
             state.diagnostic = diag;
             Vec::new()
         }
+        _ => Vec::new(),
     }
+}
+
+fn cycle_bar_background(state: &mut PreviewUiState) -> Vec<PreviewEffect> {
+    let modes = [
+        BarBackgroundMode::Opaque,
+        BarBackgroundMode::Glassy,
+        BarBackgroundMode::Transparent,
+    ];
+    state.bar_background = cycle_item(&modes, state.bar_background, 1);
+    vec![bar_config_effect(state)]
 }
 
 fn set_fixture(state: &mut PreviewUiState, profile: FixtureProfile) -> Vec<PreviewEffect> {

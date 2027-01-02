@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use kylver_luau::{ExtensionManifest, PluginKind as LuauPluginKind, PluginManifest};
+use kylver_luau::{ExtensionKind, ExtensionManifest, PluginKind as LuauPluginKind, PluginManifest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedKind {
     ShellExtension,
     ChromeDecoration,
+    DesktopWidget,
 }
 
 impl DetectedKind {
@@ -17,6 +18,7 @@ impl DetectedKind {
         match self {
             Self::ShellExtension => "extension",
             Self::ChromeDecoration => "decoration",
+            Self::DesktopWidget => "desktop",
         }
     }
 }
@@ -87,8 +89,13 @@ pub fn detect_plugin(path: &Path) -> Result<DetectedPlugin> {
             manifest_path.display()
         )
     })?;
+    let kind = if manifest.has_kind(ExtensionKind::Desktop) {
+        DetectedKind::DesktopWidget
+    } else {
+        DetectedKind::ShellExtension
+    };
     Ok(DetectedPlugin {
-        kind: DetectedKind::ShellExtension,
+        kind,
         entry_path: dir.join(&manifest.entry),
         id: manifest.id,
         name: manifest.name,

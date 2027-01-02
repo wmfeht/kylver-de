@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::chrome::ChromePreviewHost;
 use crate::cli::{CliConfig, parse_trigger_spec};
+use crate::desktop::{DesktopPreviewHost, execute_desktop_effect, init_desktop_backend};
 use crate::detect::{DetectedKind, DetectedPlugin, detect_plugin};
 use crate::extension::ExtensionPreviewHost;
 use crate::overlay::load_overlay;
@@ -20,6 +21,7 @@ pub const TOOLBAR_HEIGHT_PX: f32 = 44.0;
 pub enum PreviewBackend {
     Extension(Box<ExtensionPreviewHost>),
     Chrome(Box<ChromePreviewHost>),
+    Desktop(Box<DesktopPreviewHost>),
 }
 
 pub struct PreviewApp {
@@ -58,54 +60,7 @@ impl PreviewApp {
         };
 
         let mut ui = PreviewUiState::new(plugin.kind, plugin.id.clone(), plugin.name.clone());
-        ui.scale = cli.scale;
-        ui.show_hit_overlay = cli.hit_overlay;
-        if let Some(ref ov) = overlay {
-            if let Some(profile) = ov.fixture
-                && !cli.fixture_explicit
-            {
-                ui.fixture = profile;
-            }
-            ui.synthetic_events = ov.events.clone();
-            if let Some(ref chrome_ov) = ov.chrome
-                && let Some(mode) = chrome_ov.parsed_chrome_mode()
-            {
-                ui.chrome_mode = mode;
-            }
-        }
-        if cli.fixture_explicit {
-            ui.fixture = cli.fixture;
-        }
-        if cli.light {
-            let _ = update(&mut ui, PreviewAction::SetPreset("kylver-light".to_owned()));
-        }
-        if let Some(preset) = cli.preset.as_deref() {
-            let _ = update(&mut ui, PreviewAction::SetPreset(preset.to_owned()));
-        }
-        if let Some(tone) = cli.tone {
-            ui.tone = tone;
-        }
-        if let Some(edge) = cli.edge {
-            ui.edge = edge;
-        }
-        if cli.floating {
-            ui.floating = true;
-        }
-        if let Some(bg) = cli.bar_background {
-            ui.bar_background = bg;
-        }
-        if let Some(scale) = cli.bar_scale {
-            ui.bar_scale = scale;
-        }
-        if let Some(mode) = cli.chrome_mode {
-            ui.chrome_mode = mode;
-        }
-        if let Some(state) = cli.chrome_state {
-            ui.chrome_state = state;
-        }
-        if let Some(tabs) = cli.tab_count {
-            ui.tab_count = tabs;
-        }
+        apply_initial_ui_config(&mut ui, overlay.as_ref(), cli);
 
         let tokens = resolve_tokens(ui.active_preset(), ui.tone);
         let look = KylverLook::from_tokens(&tokens);
@@ -114,26 +69,13 @@ impl PreviewApp {
 
         let backend = match plugin.kind {
             DetectedKind::ShellExtension => {
-                let mut ext_host = ExtensionPreviewHost::new(
-                    plugin.dir.clone(),
-                    plugin.id.clone(),
-                    &ui,
-                    canvas_size,
-                    overlay,
+                let (ext_host, diag) = init_extension_backend(
+                    &plugin,
+                    &mut ui,
+                    (cli, canvas_size),
+                    (overlay, &initial_diag),
                 );
-                if let Some(ref parse_diag) = initial_diag {
-                    ext_host.set_overlay_parse_diagnostic(Some(parse_diag.clone()));
-                }
-                initial_diag = ext_host.diagnostic().cloned();
-                if cli.open_modal {
-                    ui.modal_open = true;
-                    ui.panel_open = false;
-                    let _ = ext_host.set_modal_open(true);
-                } else if cli.open_panel {
-                    ui.panel_open = true;
-                    ui.modal_open = false;
-                    ext_host.set_panel_open(true, &ui);
-                }
+                initial_diag = diag;
                 PreviewBackend::Extension(Box::new(ext_host))
             }
             DetectedKind::ChromeDecoration => {
@@ -143,6 +85,11 @@ impl PreviewApp {
                     initial_diag = chrome_host.diagnostic().cloned();
                 }
                 PreviewBackend::Chrome(Box::new(chrome_host))
+            }
+            DetectedKind::DesktopWidget => {
+                let (desktop_host, diag) = init_desktop_backend(&plugin, &mut ui, cli, &tokens);
+                initial_diag = initial_diag.or(diag);
+                PreviewBackend::Desktop(Box::new(desktop_host))
             }
         };
 
@@ -173,8 +120,10 @@ impl PreviewApp {
         self.viewport_size = viewport_size;
         self.ui.scale = scale;
         let canvas = self.canvas_size();
-        if let PreviewBackend::Extension(ext) = &mut self.backend {
-            ext.set_viewport(canvas, scale);
+        match &mut self.backend {
+            PreviewBackend::Extension(ext) => ext.set_viewport(canvas, scale),
+            PreviewBackend::Desktop(desktop) => desktop.set_scale(scale),
+            PreviewBackend::Chrome(_) => {}
         }
     }
 
@@ -188,55 +137,69 @@ impl PreviewApp {
 
     fn execute_effect(&mut self, effect: PreviewEffect) {
         match effect {
+            PreviewEffect::DesktopStep
+            | PreviewEffect::DesktopAdvanceMs(_)
+            | PreviewEffect::DesktopSetFrozen(_)
+            | PreviewEffect::DesktopCycleWallpaper
+            | PreviewEffect::DesktopCyclePermission(_)
+            | PreviewEffect::DesktopExportTrace => self.execute_desktop(effect),
+            PreviewEffect::ApplyTheme { preset, tone } => self.apply_theme(preset, tone),
+            PreviewEffect::ApplyScale(scale) => self.apply_scale(scale),
+            PreviewEffect::ReloadPlugin => self.reload_all(),
+            other => self.execute_extension_effect(other),
+        }
+    }
+
+    fn execute_desktop(&mut self, effect: PreviewEffect) {
+        if let PreviewBackend::Desktop(desktop) = &mut self.backend {
+            execute_desktop_effect(desktop, &mut self.ui, effect);
+        }
+    }
+
+    fn execute_extension_effect(&mut self, effect: PreviewEffect) {
+        let PreviewBackend::Extension(ext) = &mut self.backend else {
+            return;
+        };
+        match effect {
             PreviewEffect::ApplyFixture(profile) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let diag = ext.apply_fixture_and_overlay(profile, &self.ui);
-                    self.ui.diagnostic = diag;
-                }
-            }
-            PreviewEffect::ApplyTheme { preset, tone } => {
-                self.tokens = resolve_tokens(preset, tone);
-                self.look = KylverLook::from_tokens(&self.tokens);
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.apply_theme(preset, tone);
-                }
-            }
-            PreviewEffect::ApplyScale(scale) => {
-                let canvas = self.canvas_size();
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.set_viewport(canvas, scale);
-                }
+                self.ui.diagnostic = ext.apply_fixture_and_overlay(profile, &self.ui);
             }
             PreviewEffect::ApplyBarConfig {
                 edge,
                 floating,
                 background,
                 bar_scale,
-            } => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.apply_bar_config(edge, floating, background, bar_scale);
-                }
-            }
-            PreviewEffect::SyncPanelOpen(open) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.set_panel_open(open, &self.ui);
-                }
-            }
+            } => ext.apply_bar_config(edge, floating, background, bar_scale),
+            PreviewEffect::SyncPanelOpen(open) => ext.set_panel_open(open, &self.ui),
             PreviewEffect::SyncModalOpen(open) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let _ = ext.set_modal_open(open);
-                }
+                let _ = ext.set_modal_open(open);
             }
             PreviewEffect::DeliverEvent(ev) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let _ = ext.deliver_event(&ev.topic, ev.payload);
-                    if let Some(d) = ext.diagnostic().cloned() {
-                        self.ui.diagnostic = Some(d);
-                    }
+                let _ = ext.deliver_event(&ev.topic, ev.payload);
+                if let Some(d) = ext.diagnostic().cloned() {
+                    self.ui.diagnostic = Some(d);
                 }
             }
-            PreviewEffect::SyncChromePreview => {}
-            PreviewEffect::ReloadPlugin => self.reload_all(),
+            _ => {}
+        }
+    }
+
+    fn apply_theme(&mut self, preset: &str, tone: ThemeTone) {
+        self.tokens = resolve_tokens(preset, tone);
+        self.look = KylverLook::from_tokens(&self.tokens);
+        match &mut self.backend {
+            PreviewBackend::Extension(ext) => ext.apply_theme(preset, tone),
+            PreviewBackend::Desktop(desktop) => desktop.apply_theme(self.tokens.clone(), preset),
+            PreviewBackend::Chrome(_) => {}
+        }
+    }
+
+    fn apply_scale(&mut self, scale: f32) {
+        let canvas = self.canvas_size();
+        match &mut self.backend {
+            PreviewBackend::Extension(ext) => ext.set_viewport(canvas, scale),
+            PreviewBackend::Desktop(desktop) => desktop.set_scale(scale),
+            PreviewBackend::Chrome(_) => {}
         }
     }
 
@@ -294,6 +257,7 @@ impl PreviewApp {
                 }
                 chrome.reload(true)
             }
+            PreviewBackend::Desktop(desktop) => desktop.reload(true),
         };
 
         let diagnostic = plugin_diag.or(overlay_err);
@@ -330,7 +294,7 @@ impl PreviewApp {
                 }
                 changed
             }
-            PreviewBackend::Chrome(_) => false,
+            PreviewBackend::Chrome(_) | PreviewBackend::Desktop(_) => false,
         }
     }
 
@@ -346,6 +310,7 @@ impl PreviewApp {
         match &mut self.backend {
             PreviewBackend::Extension(ext) => ext.set_viewport(canvas, self.ui.scale),
             PreviewBackend::Chrome(chrome) => chrome.set_rendered_mock_rect(mock_rect),
+            PreviewBackend::Desktop(_) => {}
         }
     }
 
@@ -386,6 +351,7 @@ impl PreviewApp {
         let mode_detail = match &self.backend {
             PreviewBackend::Extension(ext) => ext.telemetry_json(),
             PreviewBackend::Chrome(chrome) => chrome.telemetry_json(&self.ui, &self.tokens, canvas),
+            PreviewBackend::Desktop(desktop) => desktop.telemetry_json(),
         };
         json!({
             "plugin": {
@@ -436,4 +402,79 @@ pub fn resolve_tokens(preset: &str, tone: ThemeTone) -> SemanticTokens {
     } else {
         base.with_tone(tone)
     }
+}
+
+fn apply_initial_ui_config(
+    ui: &mut PreviewUiState,
+    overlay: Option<&crate::overlay::PreviewOverlay>,
+    cli: &CliConfig,
+) {
+    ui.scale = cli.scale;
+    ui.show_hit_overlay = cli.hit_overlay;
+    if let Some(ov) = overlay {
+        if let Some(profile) = ov.fixture
+            && !cli.fixture_explicit
+        {
+            ui.fixture = profile;
+        }
+        ui.synthetic_events = ov.events.clone();
+        if let Some(mode) = ov
+            .chrome
+            .as_ref()
+            .and_then(crate::overlay::ChromeOverlay::parsed_chrome_mode)
+        {
+            ui.chrome_mode = mode;
+        }
+    }
+    if cli.fixture_explicit {
+        ui.fixture = cli.fixture;
+    }
+    if cli.light {
+        let _ = update(ui, PreviewAction::SetPreset("kylver-light".to_owned()));
+    }
+    if let Some(preset) = cli.preset.as_deref() {
+        let _ = update(ui, PreviewAction::SetPreset(preset.to_owned()));
+    }
+    ui.tone = cli.tone.unwrap_or(ui.tone);
+    ui.edge = cli.edge.unwrap_or(ui.edge);
+    ui.floating |= cli.floating;
+    ui.bar_background = cli.bar_background.unwrap_or(ui.bar_background);
+    ui.bar_scale = cli.bar_scale.unwrap_or(ui.bar_scale);
+    ui.chrome_mode = cli.chrome_mode.unwrap_or(ui.chrome_mode);
+    ui.chrome_state = cli.chrome_state.unwrap_or(ui.chrome_state);
+    ui.tab_count = cli.tab_count.unwrap_or(ui.tab_count);
+}
+
+fn init_extension_backend(
+    plugin: &DetectedPlugin,
+    ui: &mut PreviewUiState,
+    layout: (&CliConfig, (f32, f32)),
+    overlay_diag: (
+        Option<crate::overlay::PreviewOverlay>,
+        &Option<DiagnosticReport>,
+    ),
+) -> (ExtensionPreviewHost, Option<DiagnosticReport>) {
+    let (cli, canvas_size) = layout;
+    let (overlay, initial_diag) = overlay_diag;
+    let mut ext_host = ExtensionPreviewHost::new(
+        plugin.dir.clone(),
+        plugin.id.clone(),
+        ui,
+        canvas_size,
+        overlay,
+    );
+    if let Some(parse_diag) = initial_diag {
+        ext_host.set_overlay_parse_diagnostic(Some(parse_diag.clone()));
+    }
+    let diag = ext_host.diagnostic().cloned();
+    if cli.open_modal {
+        ui.modal_open = true;
+        ui.panel_open = false;
+        let _ = ext_host.set_modal_open(true);
+    } else if cli.open_panel {
+        ui.panel_open = true;
+        ui.modal_open = false;
+        ext_host.set_panel_open(true, ui);
+    }
+    (ext_host, diag)
 }
