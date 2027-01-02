@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod automation;
+pub mod desktop_widgets;
 pub mod exec;
 pub mod ipc;
 pub mod recorder;
