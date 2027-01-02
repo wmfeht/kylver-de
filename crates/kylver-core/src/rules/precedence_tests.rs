@@ -171,7 +171,26 @@ fn tag_tier_outranks_app_and_title_tier_at_equal_priority() {
 }
 
 #[test]
+fn app_id_breaks_ties_between_equal_exact_tags() {
+    assert_outranks(
+        user_rule(
+            "a.toml",
+            0,
+            WindowRuleMatch {
+                app_id: exact(APP),
+                ..by_tag(exact(TAG))
+            },
+        ),
+        user_rule("z.toml", 0, scoped(by_tag(exact(TAG)))),
+    );
+}
+
+#[test]
 fn six_tier_specificity_orders_rules_at_equal_priority() {
+    assert_outranks(
+        user_rule("a.toml", 0, by_app(glob("*kylver*"), None)),
+        user_rule("z.toml", 0, scoped(by_app(None, exact(TITLE)))),
+    );
     let tiers = [
         by_app(glob("*kylver*"), None),
         by_app(glob("*kylver*"), glob("Kylver*")),
@@ -192,10 +211,16 @@ fn six_tier_specificity_orders_rules_at_equal_priority() {
 #[test]
 fn output_scope_then_filename_break_remaining_ties() {
     let matcher = by_app(exact(APP), None);
-    assert_outranks(
-        user_rule("a.toml", 0, scoped(matcher.clone())),
-        user_rule("z.toml", 0, matcher.clone()),
-    );
+    for selector in ["DP-1", "SN-123"] {
+        let scoped_matcher = WindowRuleMatch {
+            output: Some(selector.to_owned()),
+            ..matcher.clone()
+        };
+        assert_outranks(
+            user_rule("a.toml", 0, scoped_matcher),
+            user_rule("z.toml", 0, matcher.clone()),
+        );
+    }
     assert_outranks(
         user_rule("z.toml", 0, matcher.clone()),
         user_rule("a.toml", 0, matcher),
