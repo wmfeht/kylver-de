@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod bundled;
 mod checks;
 mod ops;
 mod scripts;
@@ -24,6 +25,9 @@ pub enum DesktopLuauElmAction {
     SuspendResume,
     FaultQuarantineWindow,
     HotReloadAtomic,
+    BundledTideReplay,
+    BundledMonitorLifecycle,
+    BundledMotifDeclarative,
 }
 
 pub struct DesktopLuauElmApp {
@@ -96,6 +100,9 @@ impl Host for DesktopLuauElmHost {
             DesktopLuauElmAction::SuspendResume => ops::op_suspend_resume(app),
             DesktopLuauElmAction::FaultQuarantineWindow => ops::op_fault_quarantine_window(app),
             DesktopLuauElmAction::HotReloadAtomic => ops::op_hot_reload_atomic(app),
+            DesktopLuauElmAction::BundledTideReplay => bundled::check_bundled_tide(),
+            DesktopLuauElmAction::BundledMonitorLifecycle => bundled::check_bundled_monitor(),
+            DesktopLuauElmAction::BundledMotifDeclarative => bundled::check_bundled_motif(),
         };
         if let Err(err) = res.and_then(|()| ops::check_common_invariants(app)) {
             app.err = Some(err);
@@ -159,6 +166,9 @@ impl Test for DesktopLuauElmTest {
             Choice::exact(DesktopLuauElmAction::SuspendResume),
             Choice::exact(DesktopLuauElmAction::FaultQuarantineWindow),
             Choice::exact(DesktopLuauElmAction::HotReloadAtomic),
+            Choice::exact(DesktopLuauElmAction::BundledTideReplay),
+            Choice::exact(DesktopLuauElmAction::BundledMonitorLifecycle),
+            Choice::exact(DesktopLuauElmAction::BundledMotifDeclarative),
         ]
     }
 

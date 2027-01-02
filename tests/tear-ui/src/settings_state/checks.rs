@@ -155,6 +155,8 @@ impl SettingsApp {
         self.rt.inspect_state(|s| check_audio_state(s))?;
         self.rt.inspect_state(|s| check_display_state(s))?;
         self.rt.inspect_state(|s| check_recorders_exclusive(s))?;
+        self.rt
+            .inspect_state(|s| super::desktop_widgets::check_desktop_widgets_state(s))?;
         check_widgets(&shell)?;
         self.check_keybinds()?;
         if let Some(ref ed) = shell.general.editor

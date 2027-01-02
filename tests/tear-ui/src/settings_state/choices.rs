@@ -12,6 +12,7 @@ pub(super) fn choices() -> Vec<Choice<SettingsAction>> {
     out.extend(controls());
     out.extend(audio_routing());
     out.extend(displays_and_hdr());
+    out.extend(desktop_widgets());
     out
 }
 
@@ -361,5 +362,50 @@ fn displays_and_hdr() -> Vec<Choice<SettingsAction>> {
         }),
         Choice::exact(SettingsAction::HdrCancelCalibration),
         Choice::exact(SettingsAction::HdrRefresh),
+    ]
+}
+
+fn desktop_widgets() -> Vec<Choice<SettingsAction>> {
+    vec![
+        Choice::exact(SettingsAction::DwSeedFixture).weight(3),
+        Choice::exact(SettingsAction::DwToggleCatalog),
+        Choice::exact(SettingsAction::DwTogglePermissions).weight(2),
+        Choice::exact(SettingsAction::DwSetPauseAnimations(true)),
+        Choice::exact(SettingsAction::DwSetPauseAnimations(false)),
+        Choice::exact(SettingsAction::DwAddWidget("kylver.tide".to_owned())),
+        Choice::exact(SettingsAction::DwAddWidget(
+            "kylver.desktop-motif".to_owned(),
+        )),
+        Choice::exact(SettingsAction::DwSetEnabled {
+            id: "tide-1".to_owned(),
+            enabled: false,
+        }),
+        Choice::exact(SettingsAction::DwSetEnabled {
+            id: "tide-1".to_owned(),
+            enabled: true,
+        }),
+        Choice::exact(SettingsAction::DwRemoveWidget("tide-1".to_owned())),
+        Choice::exact(SettingsAction::DwMoveToOutput("tide-1".to_owned())),
+        Choice::exact(SettingsAction::DwRetryWidget("monitor-1".to_owned())),
+        Choice::exact(SettingsAction::DwSetPermission {
+            placement_id: "monitor-1".to_owned(),
+            rule_id: "system.cpu".to_owned(),
+            action: 0,
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::DwSetPermission {
+            placement_id: "monitor-1".to_owned(),
+            rule_id: "system.cpu".to_owned(),
+            action: 1,
+        }),
+        Choice::exact(SettingsAction::DwSetPermission {
+            placement_id: "monitor-1".to_owned(),
+            rule_id: "system.cpu".to_owned(),
+            action: 2,
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::DwImportDivergenceAndClear).weight(2),
+        Choice::exact(SettingsAction::DwInvalidPluginIds),
+        Choice::exact(SettingsAction::DwSearchRoutes),
     ]
 }
