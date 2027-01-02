@@ -114,7 +114,7 @@ Open the launcher with `Mod+Space` and type to search apps, menus, settings page
 ### Desktop Integration, Window Rules & CLI
 
 - **XDG Desktop Portals (`kylver-portal`):** Implements `ScreenCast`, `Screenshot` (including `PickColor`), `Settings` (color scheme, accent color, contrast), and `GlobalShortcuts`, while delegating `FileChooser`, `OpenURI`, `Access`, `Background`, and `Notification` to `xdg-desktop-portal-gtk`.
-- **Window Rules (`~/.config/kylver/rules/*.toml`):** One-file-per-rule TOML definitions layer over `/usr/share/kylver/rules/*.toml` to configure `[placement]`, opt-in `[transparency]`, and `[hdr]` per app or window. Inspect active rules with `kylverctl rules list`.
+- **Window Rules (`~/.config/kylver/rules/*.toml`):** One-file-per-rule TOML definitions layer over `/usr/share/kylver/rules/*.toml` to configure `[placement]`, opt-in `[transparency]`, and `[hdr]` per app or window. Your rules always take precedence over the bundled defaults; among your own rules, the highest `priority` wins first, followed by the most specific match. Inspect active rules with `kylverctl rules list`.
 - **Sparse configuration:** Immutable defaults live in `/usr/share/kylver/`; user overrides live sparsely in `~/.config/kylver/` (`theme.toml`, `shell.toml`, `keybinds.toml`, `input.toml`, `monitors.toml`, `hdr.toml`, `night_light.toml`, `layouts.toml`, `sync.toml`, `wallpapers.toml`, `pins.toml`, plus `rules/`). Changes hot-reload automatically.
 - **Control CLI (`kylverctl`):** Script or inspect a running session from any terminal:
 

@@ -184,7 +184,8 @@ pub struct WindowRuleConfig {
     pub hdr: Option<HdrRuleSection>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// Variant order is ranking order: later variants outrank earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuleSourceLayer {
     System,

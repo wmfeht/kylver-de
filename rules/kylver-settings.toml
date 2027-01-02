@@ -3,7 +3,7 @@
 [rule]
 id = "kylver-settings"
 label = "Kylver Settings"
-# Keep below default user rule priority (0) so exact-match user overrides win regardless of filename.
+# User rules always outrank bundled ones; -100 also yields to other bundled rules at default priority (0).
 priority = -100
 
 [match]

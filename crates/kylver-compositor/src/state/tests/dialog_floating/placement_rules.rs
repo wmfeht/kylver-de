@@ -517,7 +517,7 @@ fn bundled_settings_rule_clamps_on_small_display_and_stays_compact_on_ultrawide(
 }
 
 #[test]
-fn user_rules_override_bundled_settings_default_by_priority_and_filename() {
+fn user_rules_override_bundled_settings_default_by_layer_and_filename() {
     let repo_rules = repo_rules_dir();
     let tmp = tempfile::tempdir().expect("tempdir");
     let user_rules = tmp.path().join("rules");
@@ -532,8 +532,11 @@ fn user_rules_override_bundled_settings_default_by_priority_and_filename() {
     std::fs::write(
         &early_override,
         r#"
+[rule]
+priority = -200
+
 [match]
-app_id = { mode = "exact", value = "org.kylver.Settings" }
+app_id = { mode = "glob", value = "org.kylver.*" }
 
 [placement]
 floating = false
@@ -558,7 +561,7 @@ floating = false
             .window(tiled_id)
             .expect("settings overridden tiled")
             .floating,
-        "exact-match user rule at default priority must override bundled kylver-settings.toml"
+        "low-priority glob user rule must override bundled kylver-settings.toml"
     );
 
     std::fs::remove_file(&early_override).expect("remove early override");
