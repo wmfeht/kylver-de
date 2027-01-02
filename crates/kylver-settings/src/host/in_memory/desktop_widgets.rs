@@ -27,15 +27,13 @@ impl Default for DesktopWidgetsMockState {
 pub(in crate::host) fn desktop_widgets_snapshot(
     host: &InMemorySettingsHost,
 ) -> DesktopWidgetsSnapshot {
-    host.lock().desktop_widgets_mock.snapshot.clone()
+    host.lock_desktop_widgets().snapshot.clone()
 }
 
 pub(in crate::host) fn desktop_widgets_open_editor(host: &InMemorySettingsHost) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock.snapshot.editing = true;
-    g.desktop_widgets_mock
-        .commands
-        .push(("open-editor".to_owned(), Vec::new()));
+    let mut g = host.lock_desktop_widgets();
+    g.snapshot.editing = true;
+    g.commands.push(("open-editor".to_owned(), Vec::new()));
     Ok(())
 }
 
@@ -43,10 +41,9 @@ pub(in crate::host) fn desktop_widgets_set_pause_animations(
     host: &InMemorySettingsHost,
     paused: bool,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock.snapshot.pause_animations = paused;
-    g.desktop_widgets_mock
-        .commands
+    let mut g = host.lock_desktop_widgets();
+    g.snapshot.pause_animations = paused;
+    g.commands
         .push(("set-pause-animations".to_owned(), vec![paused.to_string()]));
     Ok(())
 }
@@ -55,26 +52,19 @@ pub(in crate::host) fn desktop_widgets_add(
     host: &InMemorySettingsHost,
     plugin_id: &str,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock
-        .commands
+    let mut g = host.lock_desktop_widgets();
+    g.commands
         .push(("add".to_owned(), vec![plugin_id.to_owned()]));
     let id = plugin_id.replace('.', "-");
     let output = g
-        .desktop_widgets_mock
         .snapshot
         .primary_output
         .clone()
         .unwrap_or_else(|| "primary".to_owned());
-    if !g
-        .desktop_widgets_mock
-        .snapshot
-        .placements
-        .iter()
-        .any(|p| p.id == id)
-    {
-        g.desktop_widgets_mock.snapshot.placements.push(
-            crate::host::DesktopWidgetPlacementSummary {
+    if !g.snapshot.placements.iter().any(|p| p.id == id) {
+        g.snapshot
+            .placements
+            .push(crate::host::DesktopWidgetPlacementSummary {
                 id,
                 plugin: plugin_id.to_owned(),
                 output,
@@ -91,8 +81,7 @@ pub(in crate::host) fn desktop_widgets_add(
                 parked_reason: None,
                 health_status: "healthy".to_owned(),
                 last_error: None,
-            },
-        );
+            });
     }
     Ok(())
 }
@@ -102,13 +91,12 @@ pub(in crate::host) fn desktop_widgets_set_enabled(
     placement_id: &str,
     enabled: bool,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock.commands.push((
+    let mut g = host.lock_desktop_widgets();
+    g.commands.push((
         "set-enabled".to_owned(),
         vec![placement_id.to_owned(), enabled.to_string()],
     ));
     if let Some(p) = g
-        .desktop_widgets_mock
         .snapshot
         .placements
         .iter_mut()
@@ -124,16 +112,12 @@ pub(in crate::host) fn desktop_widgets_remove(
     host: &InMemorySettingsHost,
     placement_id: &str,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock
-        .commands
+    let mut g = host.lock_desktop_widgets();
+    g.commands
         .push(("remove".to_owned(), vec![placement_id.to_owned()]));
-    let before = g.desktop_widgets_mock.snapshot.placements.len();
-    g.desktop_widgets_mock
-        .snapshot
-        .placements
-        .retain(|p| p.id != placement_id);
-    if g.desktop_widgets_mock.snapshot.placements.len() < before {
+    let before = g.snapshot.placements.len();
+    g.snapshot.placements.retain(|p| p.id != placement_id);
+    if g.snapshot.placements.len() < before {
         Ok(())
     } else {
         Err(format!("unknown placement `{placement_id}`"))
@@ -145,17 +129,16 @@ pub(in crate::host) fn desktop_widgets_move_to_output(
     placement_id: &str,
     output: Option<&str>,
 ) -> HostResult {
-    let mut g = host.lock();
+    let mut g = host.lock_desktop_widgets();
     let target = output
         .map(str::to_owned)
-        .or_else(|| g.desktop_widgets_mock.snapshot.primary_output.clone())
+        .or_else(|| g.snapshot.primary_output.clone())
         .unwrap_or_else(|| "primary".to_owned());
-    g.desktop_widgets_mock.commands.push((
+    g.commands.push((
         "move-to-output".to_owned(),
         vec![placement_id.to_owned(), target.clone()],
     ));
     if let Some(p) = g
-        .desktop_widgets_mock
         .snapshot
         .placements
         .iter_mut()
@@ -173,12 +156,10 @@ pub(in crate::host) fn desktop_widgets_retry(
     host: &InMemorySettingsHost,
     placement_id: &str,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock
-        .commands
+    let mut g = host.lock_desktop_widgets();
+    g.commands
         .push(("retry".to_owned(), vec![placement_id.to_owned()]));
     if let Some(p) = g
-        .desktop_widgets_mock
         .snapshot
         .placements
         .iter_mut()
@@ -197,14 +178,13 @@ pub(in crate::host) fn desktop_widgets_set_permission(
     rule_id: &str,
     action: DesktopPermissionAction,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.desktop_widgets_mock.commands.push((
+    let mut g = host.lock_desktop_widgets();
+    g.commands.push((
         action.as_command().to_owned(),
         vec![placement_id.to_owned(), rule_id.to_owned()],
     ));
     let decision = action.decision_label();
     if let Some(r) = g
-        .desktop_widgets_mock
         .snapshot
         .permission_rules
         .iter_mut()
@@ -220,9 +200,8 @@ pub(in crate::host) fn desktop_widgets_export(
     host: &InMemorySettingsHost,
     placement_id: &str,
 ) -> HostResult<String> {
-    let mut g = host.lock();
-    g.desktop_widgets_mock
-        .commands
+    let mut g = host.lock_desktop_widgets();
+    g.commands
         .push(("export".to_owned(), vec![placement_id.to_owned()]));
     Ok(serde_json::json!({ "version": 1, "id": placement_id }).to_string())
 }
@@ -232,8 +211,8 @@ pub(in crate::host) fn desktop_widgets_import(
     payload_json: &str,
     confirm: bool,
 ) -> HostResult<String> {
-    let mut g = host.lock();
-    g.desktop_widgets_mock.commands.push((
+    let mut g = host.lock_desktop_widgets();
+    g.commands.push((
         "import".to_owned(),
         vec![payload_json.to_owned(), confirm.to_string()],
     ));

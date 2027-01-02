@@ -10,6 +10,12 @@ use crate::host::{DesktopPermissionAction, DesktopWidgetsSnapshot};
 
 use super::SettingsState;
 
+#[derive(Clone, Debug, Default)]
+pub struct DesktopWidgetsState {
+    pub snapshot: DesktopWidgetsSnapshot,
+    pub ui: DesktopWidgetsUiState,
+}
+
 #[derive(Clone, Debug)]
 pub struct DesktopWidgetsUiState {
     pub permissions_open: bool,
@@ -41,6 +47,9 @@ pub const IMPORT_DRAFT_KEY: &str = "desktop-widgets-import-json";
 
 fn is_valid_plugin_id(plugin_id: &str) -> bool {
     !plugin_id.is_empty()
+        && plugin_id != "."
+        && !plugin_id.starts_with('.')
+        && !plugin_id.ends_with('.')
         && !plugin_id.contains("..")
         && plugin_id
             .chars()
@@ -75,7 +84,7 @@ fn resolve_widget_source_path(plugin_id: &str) -> Result<PathBuf, String> {
 
 impl SettingsState {
     pub fn refresh_desktop_widgets(&mut self) {
-        self.desktop_widgets = self.host.desktop_widgets_snapshot();
+        self.desktop_widgets.snapshot = self.host.desktop_widgets_snapshot();
     }
 
     pub fn open_desktop_widget_editor(&mut self) {
@@ -96,7 +105,7 @@ impl SettingsState {
             self.host.desktop_widgets_add(plugin_id),
             Some(format!("Added desktop widget {plugin_id}")),
         );
-        self.desktop_widgets_ui.catalog_open = false;
+        self.desktop_widgets.ui.catalog_open = false;
         self.refresh_desktop_widgets();
     }
 
@@ -117,7 +126,7 @@ impl SettingsState {
     }
 
     pub fn move_desktop_widget_to_current_output(&mut self, placement_id: &str) {
-        let target = self.desktop_widgets.primary_output.clone();
+        let target = self.desktop_widgets.snapshot.primary_output.clone();
         self.record_host_result(
             self.host
                 .desktop_widgets_move_to_output(placement_id, target.as_deref()),
@@ -166,7 +175,7 @@ impl SettingsState {
     pub fn export_desktop_widget(&mut self, placement_id: &str) {
         match self.host.desktop_widgets_export(placement_id) {
             Ok(json) => {
-                self.desktop_widgets_ui.export_output = Some(json);
+                self.desktop_widgets.ui.export_output = Some(json);
                 self.status_banner =
                     Some(format!("Exported appearance settings for {placement_id}"));
                 self.save_error = None;
@@ -180,14 +189,15 @@ impl SettingsState {
     #[must_use]
     pub fn current_import_draft_text(&self) -> String {
         self.draft_edits.get(IMPORT_DRAFT_KEY).map_or_else(
-            || self.desktop_widgets_ui.import_draft.text.clone(),
+            || self.desktop_widgets.ui.import_draft.text.clone(),
             |d| d.text.clone(),
         )
     }
 
     #[must_use]
     pub fn import_preview_matches_draft(&self) -> bool {
-        self.desktop_widgets_ui
+        self.desktop_widgets
+            .ui
             .import_preview_json
             .as_deref()
             .is_some_and(|previewed| previewed == self.current_import_draft_text())
@@ -195,16 +205,16 @@ impl SettingsState {
 
     pub fn preview_import_desktop_widget(&mut self) {
         let raw = self.current_import_draft_text();
-        self.desktop_widgets_ui.import_draft = TextEdit::new(&raw);
+        self.desktop_widgets.ui.import_draft = TextEdit::new(&raw);
         match self.host.desktop_widgets_import(&raw, false) {
             Ok(preview) => {
-                self.desktop_widgets_ui.import_preview = Some(preview);
-                self.desktop_widgets_ui.import_preview_json = Some(raw);
+                self.desktop_widgets.ui.import_preview = Some(preview);
+                self.desktop_widgets.ui.import_preview_json = Some(raw);
                 self.save_error = None;
             }
             Err(err) => {
-                self.desktop_widgets_ui.import_preview = None;
-                self.desktop_widgets_ui.import_preview_json = None;
+                self.desktop_widgets.ui.import_preview = None;
+                self.desktop_widgets.ui.import_preview_json = None;
                 self.save_error = Some(err);
             }
         }
@@ -212,19 +222,19 @@ impl SettingsState {
 
     pub fn confirm_import_desktop_widget(&mut self) {
         let raw = self.current_import_draft_text();
-        if self.desktop_widgets_ui.import_preview_json.as_deref() != Some(raw.as_str()) {
-            self.desktop_widgets_ui.import_preview = None;
-            self.desktop_widgets_ui.import_preview_json = None;
+        if self.desktop_widgets.ui.import_preview_json.as_deref() != Some(raw.as_str()) {
+            self.desktop_widgets.ui.import_preview = None;
+            self.desktop_widgets.ui.import_preview_json = None;
             self.save_error =
                 Some("Import JSON changed; preview again before applying.".to_owned());
             return;
         }
         match self.host.desktop_widgets_import(&raw, true) {
             Ok(_) => {
-                self.desktop_widgets_ui.import_open = false;
-                self.desktop_widgets_ui.import_preview = None;
-                self.desktop_widgets_ui.import_preview_json = None;
-                self.desktop_widgets_ui.import_draft = TextEdit::new("");
+                self.desktop_widgets.ui.import_open = false;
+                self.desktop_widgets.ui.import_preview = None;
+                self.desktop_widgets.ui.import_preview_json = None;
+                self.desktop_widgets.ui.import_draft = TextEdit::new("");
                 let _ = self.draft_edits.remove(IMPORT_DRAFT_KEY);
                 self.status_banner = Some("Imported desktop widget appearance settings".to_owned());
                 self.save_error = None;
@@ -238,6 +248,6 @@ impl SettingsState {
 
     #[must_use]
     pub fn desktop_widgets_snapshot(&self) -> &DesktopWidgetsSnapshot {
-        &self.desktop_widgets
+        &self.desktop_widgets.snapshot
     }
 }

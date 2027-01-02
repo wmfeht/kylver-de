@@ -433,7 +433,7 @@ fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
         kylver_tokens::WallpaperMode::PerMonitor
     );
     click_control(&mut rt, "appearance-wallpaper-target-1", "Select output");
-    assert!(rt.inspect_state(|s| s.wallpaper_target_output.is_some()));
+    assert!(rt.inspect_state(|s| s.wallpaper_ui.target_output.is_some()));
 
     click_control(&mut rt, "appearance-wallpaper-mode-2", "Span mode");
     assert_eq!(

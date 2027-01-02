@@ -12,7 +12,7 @@ use crate::host::DesktopWidgetCatalogEntry;
 use crate::state::SettingsState;
 
 pub(super) fn catalog_rows(state: &SettingsState, look: &KylverLook) -> Vec<Option<El>> {
-    let entries = &state.desktop_widgets.catalog;
+    let entries = &state.desktop_widgets.snapshot.catalog;
     if entries.is_empty() {
         let c = &look.kit.c;
         let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
@@ -42,7 +42,7 @@ fn catalog_entry_row(
     look: &KylverLook,
     entry: &DesktopWidgetCatalogEntry,
 ) -> El {
-    let previewing = state.desktop_widgets_ui.preview_plugin_id.as_deref() == Some(&entry.id);
+    let previewing = state.desktop_widgets.ui.preview_plugin_id.as_deref() == Some(&entry.id);
     row()
         .key(format!("desktop-widget-catalog-{}", entry.id))
         .w_full()
@@ -146,10 +146,10 @@ fn catalog_entry_actions(
             false,
             false,
             move |s, _| {
-                if s.desktop_widgets_ui.preview_plugin_id.as_deref() == Some(preview_id.as_str()) {
-                    s.desktop_widgets_ui.preview_plugin_id = None;
+                if s.desktop_widgets.ui.preview_plugin_id.as_deref() == Some(preview_id.as_str()) {
+                    s.desktop_widgets.ui.preview_plugin_id = None;
                 } else {
-                    s.desktop_widgets_ui.preview_plugin_id = Some(preview_id.clone());
+                    s.desktop_widgets.ui.preview_plugin_id = Some(preview_id.clone());
                 }
             },
         )))

@@ -139,25 +139,31 @@ fn desktop_widgets_actions_route_exclusively_through_host() {
     let mut state = SettingsState::new(host.clone(), SettingsPage::Appearance);
 
     state.set_desktop_animations_paused(true);
-    assert!(state.desktop_widgets.pause_animations);
+    assert!(state.desktop_widgets.snapshot.pause_animations);
 
     state.move_desktop_widget_to_current_output("tide-1");
-    assert!(!state.desktop_widgets.placements[0].parked);
-    assert_eq!(state.desktop_widgets.placements[0].output, "DP-1");
+    assert!(!state.desktop_widgets.snapshot.placements[0].parked);
+    assert_eq!(state.desktop_widgets.snapshot.placements[0].output, "DP-1");
 
     state.retry_desktop_widget("monitor-1");
-    assert_eq!(state.desktop_widgets.placements[1].health_status, "healthy");
+    assert_eq!(
+        state.desktop_widgets.snapshot.placements[1].health_status,
+        "healthy"
+    );
 
     state.set_desktop_widget_permission("monitor-1", "system.cpu", DesktopPermissionAction::Grant);
     assert_eq!(
-        state.desktop_widgets.permission_rules[0].decision,
+        state.desktop_widgets.snapshot.permission_rules[0].decision,
         "granted"
     );
     state.set_desktop_widget_permission("monitor-1", "system.cpu", DesktopPermissionAction::Deny);
-    assert_eq!(state.desktop_widgets.permission_rules[0].decision, "denied");
+    assert_eq!(
+        state.desktop_widgets.snapshot.permission_rules[0].decision,
+        "denied"
+    );
     state.set_desktop_widget_permission("monitor-1", "system.cpu", DesktopPermissionAction::Revoke);
     assert_eq!(
-        state.desktop_widgets.permission_rules[0].decision,
+        state.desktop_widgets.snapshot.permission_rules[0].decision,
         "revoked"
     );
 
@@ -187,7 +193,7 @@ fn desktop_widgets_actions_route_exclusively_through_host() {
             .draft_edits
             .contains_key(kylver_settings::state::IMPORT_DRAFT_KEY)
     );
-    assert!(!state.desktop_widgets_ui.import_open);
+    assert!(!state.desktop_widgets.ui.import_open);
 }
 
 #[test]
@@ -213,7 +219,7 @@ fn desktop_widgets_renders_across_widths_roundness_and_subview_states() {
         (620.0, 560.0),
     ] {
         let mut state = SettingsState::new(host.clone(), SettingsPage::Appearance);
-        state.desktop_widgets_ui.catalog_open = true;
+        state.desktop_widgets.ui.catalog_open = true;
         let mut panel = CpuPanelRuntime::new(
             format!("org.kylver.Settings.desktop-widgets-{w}x{h}"),
             state,
@@ -240,8 +246,8 @@ fn desktop_widgets_renders_across_widths_roundness_and_subview_states() {
     }
 
     let mut perm_state = SettingsState::new(host, SettingsPage::Appearance);
-    perm_state.desktop_widgets_ui.permissions_open = true;
-    perm_state.desktop_widgets_ui.import_open = true;
+    perm_state.desktop_widgets.ui.permissions_open = true;
+    perm_state.desktop_widgets.ui.import_open = true;
     let mut perm_panel = CpuPanelRuntime::new(
         "org.kylver.Settings.desktop-widgets-perms",
         perm_state,

@@ -173,13 +173,13 @@ struct InMemoryInner {
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
     updates_mock: updates::UpdatesMockState,
-    desktop_widgets_mock: desktop_widgets::DesktopWidgetsMockState,
 }
 
 pub struct InMemorySettingsHost {
     inner: Mutex<InMemoryInner>,
     diagnostics_mock: Mutex<DiagnosticsMockState>,
     display_identify: Mutex<DisplayIdentifyMockState>,
+    desktop_widgets_mock: Mutex<desktop_widgets::DesktopWidgetsMockState>,
 }
 
 impl Default for InMemorySettingsHost {
@@ -195,6 +195,7 @@ impl InMemorySettingsHost {
             inner: Mutex::new(fixtures::initial_state()),
             diagnostics_mock: Mutex::new(DiagnosticsMockState::default()),
             display_identify: Mutex::new(DisplayIdentifyMockState::default()),
+            desktop_widgets_mock: Mutex::new(desktop_widgets::DesktopWidgetsMockState::default()),
         }
     }
 
@@ -204,17 +205,25 @@ impl InMemorySettingsHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn lock_desktop_widgets(
+        &self,
+    ) -> std::sync::MutexGuard<'_, desktop_widgets::DesktopWidgetsMockState> {
+        self.desktop_widgets_mock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn set_update_snapshot(&self, snapshot: kylver_tokens::UpdateSnapshot) {
         self.lock().updates_mock.snapshot = snapshot;
     }
 
     pub fn set_desktop_widgets_snapshot(&self, snapshot: crate::host::DesktopWidgetsSnapshot) {
-        self.lock().desktop_widgets_mock.snapshot = snapshot;
+        self.lock_desktop_widgets().snapshot = snapshot;
     }
 
     #[must_use]
     pub fn desktop_widget_commands(&self) -> Vec<(String, Vec<String>)> {
-        self.lock().desktop_widgets_mock.commands.clone()
+        self.lock_desktop_widgets().commands.clone()
     }
 
     pub fn set_update_check_override(&self, snapshot: Option<kylver_tokens::UpdateSnapshot>) {

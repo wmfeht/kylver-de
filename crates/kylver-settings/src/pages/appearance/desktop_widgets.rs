@@ -67,7 +67,7 @@ pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool 
     if query.is_empty() || ALL_METAS.iter().any(|m| m.matches(query)) {
         return true;
     }
-    let snap = &state.desktop_widgets;
+    let snap = &state.desktop_widgets.snapshot;
     snap.catalog
         .iter()
         .any(|p| query.matches_fields(&[&p.id, &p.name, &p.description]))
@@ -86,7 +86,7 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
     if query.is_empty() {
         return Vec::new();
     }
-    let snap = &state.desktop_widgets;
+    let snap = &state.desktop_widgets.snapshot;
     let mut hits = Vec::new();
     if PAUSE_ANIMATIONS_META.matches(query) {
         hits.push(hit(
@@ -146,6 +146,7 @@ fn hit(meta: SearchMeta, value: String, focus_key: String) -> SearchResult {
 fn placement_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     state
         .desktop_widgets
+        .snapshot
         .placements
         .iter()
         .filter(|p| query.matches_fields(&[&p.id, &p.plugin, &p.output, &p.health_status]))
@@ -179,8 +180,8 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     if !matches_query(state, query) {
         return None;
     }
-    let snap = &state.desktop_widgets;
-    let ui = &state.desktop_widgets_ui;
+    let snap = &state.desktop_widgets.snapshot;
+    let ui = &state.desktop_widgets.ui;
 
     let mut rows: Vec<Option<El>> = Vec::new();
     rows.push(Some(header_controls_row(state, look)));
@@ -215,11 +216,11 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
 
 fn widget_body_rows(state: &SettingsState, look: &KylverLook) -> Vec<Option<El>> {
     let mut rows = Vec::new();
-    let catalog_open = state.desktop_widgets_ui.catalog_open;
+    let catalog_open = state.desktop_widgets.ui.catalog_open;
     if catalog_open {
         rows.extend(catalog::catalog_rows(state, look));
     }
-    if state.desktop_widgets.placements.is_empty() {
+    if state.desktop_widgets.snapshot.placements.is_empty() {
         if !catalog_open {
             rows.push(Some(empty_state_row(state, look)));
         }
@@ -256,8 +257,8 @@ fn header_controls_row(state: &SettingsState, look: &KylverLook) -> El {
 }
 
 fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
-    let ui = &state.desktop_widgets_ui;
-    let available = state.desktop_widgets.available;
+    let ui = &state.desktop_widgets.ui;
+    let available = state.desktop_widgets.snapshot.available;
     let add_label = if ui.catalog_open {
         "Hide catalog"
     } else {
@@ -268,7 +269,8 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
     } else {
         "Permissions"
     };
-    let highlight_add = !ui.permissions_open && state.desktop_widgets.placements.is_empty();
+    let highlight_add =
+        !ui.permissions_open && state.desktop_widgets.snapshot.placements.is_empty();
     row()
         .w_full()
         .min_w(0.0)
@@ -283,8 +285,8 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
             highlight_add,
             !available,
             |s, _| {
-                s.desktop_widgets_ui.permissions_open = false;
-                s.desktop_widgets_ui.catalog_open = !s.desktop_widgets_ui.catalog_open;
+                s.desktop_widgets.ui.permissions_open = false;
+                s.desktop_widgets.ui.catalog_open = !s.desktop_widgets.ui.catalog_open;
             },
         )))
         .child(btn_32(action_button(
@@ -304,7 +306,7 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
             false,
             false,
             |s, _| {
-                s.desktop_widgets_ui.permissions_open = !s.desktop_widgets_ui.permissions_open;
+                s.desktop_widgets.ui.permissions_open = !s.desktop_widgets.ui.permissions_open;
             },
         )))
         .child(btn_32(action_button(
@@ -315,7 +317,7 @@ fn header_action_strip(state: &SettingsState, look: &KylverLook) -> El {
             false,
             !available,
             |s, _| {
-                s.desktop_widgets_ui.import_open = !s.desktop_widgets_ui.import_open;
+                s.desktop_widgets.ui.import_open = !s.desktop_widgets.ui.import_open;
             },
         )))
 }
@@ -335,9 +337,9 @@ fn empty_state_row(state: &SettingsState, look: &KylverLook) -> El {
             "Add widget",
             Some(IconName::Launcher),
             true,
-            !state.desktop_widgets.available,
+            !state.desktop_widgets.snapshot.available,
             |s, _| {
-                s.desktop_widgets_ui.catalog_open = true;
+                s.desktop_widgets.ui.catalog_open = true;
             },
         )),
     )
@@ -368,7 +370,7 @@ fn import_export_row(state: &SettingsState, look: &KylverLook) -> El {
     let c = &look.kit.c;
     let title_ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_strong);
     let desc_ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_base);
-    let ui = &state.desktop_widgets_ui;
+    let ui = &state.desktop_widgets.ui;
 
     let mut body = col()
         .key(format!("settings-row-{}", IMPORT_EXPORT_META.id))
@@ -448,7 +450,7 @@ fn import_controls_row(state: &SettingsState, look: &KylverLook, preview_valid: 
             "Preview import",
             Some(IconName::Eye),
             false,
-            !state.desktop_widgets.available,
+            !state.desktop_widgets.snapshot.available,
             |s, _| s.preview_import_desktop_widget(),
         )))
         .child(btn_32(action_button(
@@ -457,7 +459,7 @@ fn import_controls_row(state: &SettingsState, look: &KylverLook, preview_valid: 
             "Apply import",
             Some(IconName::Check),
             preview_valid,
-            !preview_valid || !state.desktop_widgets.available,
+            !preview_valid || !state.desktop_widgets.snapshot.available,
             |s, _| s.confirm_import_desktop_widget(),
         )))
 }

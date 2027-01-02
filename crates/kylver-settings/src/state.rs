@@ -20,11 +20,11 @@ use rune::{TextEdit, Tx};
 use crate::controls::{MonitorCanvasState, NumberFieldState, SliderFieldState, settings_bar};
 use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
-    AudioTarget, ConfigFileKind, ConfigHealth, DecorationPackSummary, DesktopWidgetsSnapshot,
-    DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot,
-    KeybindEntry, KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry,
-    NetworkSettingsSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection,
-    SettingsDiagnostics, ThemeCatalogEntry,
+    AudioTarget, ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
+    KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot,
+    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::pages::power_lock::{IdleStage, SavedIdleDelays};
@@ -47,7 +47,7 @@ mod bluetooth;
 mod color_picker;
 mod color_profile;
 mod desktop_widgets;
-pub use desktop_widgets::{DesktopWidgetsUiState, IMPORT_DRAFT_KEY};
+pub use desktop_widgets::{DesktopWidgetsState, DesktopWidgetsUiState, IMPORT_DRAFT_KEY};
 mod devices;
 mod diagnostics;
 mod displays;
@@ -80,7 +80,7 @@ pub use hdr::{
     HDR_DRAFT_APP_ID_INPUT_KEY,
 };
 pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
-pub use rules::TransparencyRuleDraft;
+pub use rules::{TransparencyRuleDraft, TransparencyUiState};
 
 pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
 pub use launcher::{HiddenLauncherItemSummary, LauncherUiState, resolve_hidden_launcher_items};
@@ -270,8 +270,7 @@ pub struct SettingsState {
     pub hdr_draft_output_scoped: bool,
     pub hdr_draft_app_id_error: Option<&'static str>,
     pub window_rules: Vec<WindowRuleSummary>,
-    pub transparency_add_open: bool,
-    pub transparency_draft: TransparencyRuleDraft,
+    pub transparency_ui: TransparencyUiState,
     pub pending_scroll_target: Option<String>,
     pub network: NetworkSettingsSnapshot,
     pub bluetooth: BluetoothSnapshot,
@@ -297,8 +296,7 @@ pub struct SettingsState {
     pub search_query: TextEdit,
     pub theme_query: TextEdit,
     pub theme_filter: ThemeFilter,
-    pub wallpaper_target_output: Option<String>,
-    pub(crate) wallpaper_hdr_cache: (Option<String>, bool),
+    pub wallpaper_ui: appearance::WallpaperUiState,
     pub open_choice: Option<String>,
     pub recording_keybind: Option<String>,
     pub recording_app_shortcut: Option<(String, String)>,
@@ -312,8 +310,7 @@ pub struct SettingsState {
     pub confirm_reset_bar: bool,
     pub window_styles_ui: WindowStylesUiState,
     pub theme_ownership_ui: ThemeOwnershipUiState,
-    pub desktop_widgets: DesktopWidgetsSnapshot,
-    pub desktop_widgets_ui: DesktopWidgetsUiState,
+    pub desktop_widgets: DesktopWidgetsState,
 
     pub selected_display_connector: Option<String>,
     pub display_draft_outputs: Vec<OutputSummary>,
@@ -421,8 +418,7 @@ impl SettingsState {
             hdr_draft_output_scoped: false,
             hdr_draft_app_id_error: None,
             window_rules: host.load_window_rules(),
-            transparency_add_open: false,
-            transparency_draft: TransparencyRuleDraft::default(),
+            transparency_ui: TransparencyUiState::default(),
             pending_scroll_target: None,
             network: host.load_network(),
             bluetooth: host.load_bluetooth(),
@@ -447,8 +443,7 @@ impl SettingsState {
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
-            wallpaper_target_output: None,
-            wallpaper_hdr_cache: (None, false),
+            wallpaper_ui: appearance::WallpaperUiState::default(),
             open_choice: None,
             recording_keybind: None,
             recording_app_shortcut: None,
@@ -462,8 +457,7 @@ impl SettingsState {
             confirm_reset_bar: false,
             window_styles_ui: WindowStylesUiState::default(),
             theme_ownership_ui: ThemeOwnershipUiState::default(),
-            desktop_widgets: host.desktop_widgets_snapshot(),
-            desktop_widgets_ui: DesktopWidgetsUiState::default(),
+            desktop_widgets: DesktopWidgetsState::default(),
             selected_display_connector: None,
             display_draft_outputs: Vec::new(),
             display_revert_pending: None,
@@ -502,6 +496,7 @@ impl SettingsState {
     }
 
     fn finalized(mut self, initial_target: &PageTarget) -> Self {
+        self.refresh_desktop_widgets();
         self.refresh_hidden_launcher_items();
         self.audio_routing.last_generation = self.audio.routing.generation;
         self.finalize_init(initial_target);
@@ -807,7 +802,7 @@ impl SettingsState {
         self.workspace_layouts = self.host.workspace_layouts();
         self.refresh_keybinds();
         self.extensions = self.host.list_extensions();
-        self.desktop_widgets = self.host.desktop_widgets_snapshot();
+        self.desktop_widgets.snapshot = self.host.desktop_widgets_snapshot();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();
         self.refresh_input();

@@ -14,6 +14,7 @@ use crate::state::SettingsState;
 pub(super) fn placement_rows(state: &SettingsState, look: &KylverLook) -> Vec<Option<El>> {
     state
         .desktop_widgets
+        .snapshot
         .placements
         .iter()
         .map(|p| Some(placement_row(look, p)))
@@ -40,7 +41,8 @@ fn placement_row(look: &KylverLook, p: &DesktopWidgetPlacementSummary) -> El {
                 .child(
                     text(p.id.clone())
                         .font(row_title_font(look))
-                        .color(title_ink),
+                        .color(title_ink)
+                        .wrap(),
                 )
                 .child(badge_pill(look, status_label, tone)),
         )

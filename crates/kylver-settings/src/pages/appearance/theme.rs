@@ -528,7 +528,7 @@ fn wallpaper_edit_target(state: &SettingsState) -> WallpaperEditTarget {
     match state.theme_snapshot.wallpaper_config.mode {
         WallpaperMode::Same => WallpaperEditTarget::SharedDefault,
         WallpaperMode::Span => WallpaperEditTarget::Span,
-        WallpaperMode::PerMonitor => match state.wallpaper_target_output.as_deref() {
+        WallpaperMode::PerMonitor => match state.wallpaper_ui.target_output.as_deref() {
             None => WallpaperEditTarget::MonitorDefault,
             Some(target) if output_has_wallpaper_override(state, target) => {
                 WallpaperEditTarget::MonitorOverride
@@ -552,7 +552,7 @@ fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option
     if outputs.is_empty() {
         return None;
     }
-    let active_target = state.wallpaper_target_output.as_deref();
+    let active_target = state.wallpaper_ui.target_output.as_deref();
     let mut buttons: Vec<(String, bool, PickHandler)> = Vec::with_capacity(1 + outputs.len());
     buttons.push((
         "Default".to_owned(),
@@ -584,7 +584,7 @@ pub(crate) fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticToken
     match wp_cfg.mode {
         WallpaperMode::Span => wp_cfg.span_image().map_or(tokens.wallpaper_fit, |(_, f)| f),
         WallpaperMode::PerMonitor => {
-            if let Some(target) = state.wallpaper_target_output.as_deref() {
+            if let Some(target) = state.wallpaper_ui.target_output.as_deref() {
                 if let Some(fit) = state
                     .displays
                     .outputs
@@ -624,7 +624,8 @@ pub(crate) fn active_wallpaper_path<'a>(
             .map(|(p, _)| p)
             .or(tokens.wallpaper.as_deref()),
         WallpaperMode::PerMonitor => state
-            .wallpaper_target_output
+            .wallpaper_ui
+            .target_output
             .as_deref()
             .and_then(|target| {
                 let sel = kylver_tokens::MonitorSelector::by_connector(target);
@@ -1149,7 +1150,7 @@ mod tests {
             path: "/wp/shadowed-connector.png".to_owned(),
             fit: WallpaperFit::Stretch,
         }];
-        state.wallpaper_target_output = Some("DP-1".to_owned());
+        state.wallpaper_ui.target_output = Some("DP-1".to_owned());
         state.displays.outputs = vec![OutputSummary {
             name: "DP-1".to_owned(),
             enabled: true,
@@ -1183,7 +1184,7 @@ mod tests {
         assert_eq!(wallpaper_edit_target(&state), WallpaperEditTarget::Span);
 
         state.theme_snapshot.wallpaper_config.mode = WallpaperMode::PerMonitor;
-        state.wallpaper_target_output = None;
+        state.wallpaper_ui.target_output = None;
         assert_eq!(
             wallpaper_edit_target(&state),
             WallpaperEditTarget::MonitorDefault
@@ -1209,7 +1210,7 @@ mod tests {
             },
         ];
 
-        state.wallpaper_target_output = Some("DP-1".to_owned());
+        state.wallpaper_ui.target_output = Some("DP-1".to_owned());
         assert_eq!(
             wallpaper_edit_target(&state),
             WallpaperEditTarget::MonitorInheriting
@@ -1227,7 +1228,7 @@ mod tests {
             WallpaperEditTarget::MonitorOverride
         );
 
-        state.wallpaper_target_output = Some("DP-2".to_owned());
+        state.wallpaper_ui.target_output = Some("DP-2".to_owned());
         assert_eq!(
             wallpaper_edit_target(&state),
             WallpaperEditTarget::MonitorInheriting

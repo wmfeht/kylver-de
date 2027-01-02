@@ -9,6 +9,12 @@ use rune::Tx;
 use super::SettingsState;
 use crate::host::ConfigFileKind;
 
+#[derive(Clone, Debug, Default)]
+pub struct WallpaperUiState {
+    pub target_output: Option<String>,
+    pub hdr_cache: (Option<String>, bool),
+}
+
 impl SettingsState {
     pub fn set_theme_variant(&mut self, tone: ThemeTone) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
@@ -154,7 +160,7 @@ impl SettingsState {
 
     pub fn set_wallpaper_fit(&mut self, fit: WallpaperFit) {
         let mode = self.theme_snapshot.wallpaper_config.mode;
-        let target = self.wallpaper_target_output.clone();
+        let target = self.wallpaper_ui.target_output.clone();
         self.record_host_result(
             self.host.set_wallpaper_fit(mode, target.as_deref(), fit),
             None,
@@ -166,7 +172,7 @@ impl SettingsState {
         if self.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
             return;
         }
-        let Some(output) = self.wallpaper_target_output.clone() else {
+        let Some(output) = self.wallpaper_ui.target_output.clone() else {
             return;
         };
         let fit = crate::pages::appearance::active_wallpaper_fit(self, &self.theme_snapshot.tokens);
@@ -184,7 +190,7 @@ impl SettingsState {
     }
 
     pub fn set_wallpaper_target_output(&mut self, output: Option<String>) {
-        self.wallpaper_target_output = output;
+        self.wallpaper_ui.target_output = output;
         self.refresh_wallpaper_hdr_cache();
     }
 
@@ -192,23 +198,23 @@ impl SettingsState {
         let next_path =
             crate::pages::appearance::active_wallpaper_path(self, &self.theme_snapshot.tokens)
                 .map(str::to_owned);
-        if self.wallpaper_hdr_cache.0 == next_path {
+        if self.wallpaper_ui.hdr_cache.0 == next_path {
             return;
         }
         let is_hdr = next_path
             .as_deref()
             .is_some_and(|p| kylver_tokens::is_hdr_wallpaper_path(std::path::Path::new(p)));
-        self.wallpaper_hdr_cache = (next_path, is_hdr);
+        self.wallpaper_ui.hdr_cache = (next_path, is_hdr);
     }
 
     pub(crate) fn is_cached_wallpaper_hdr(&self, path: &str) -> bool {
-        self.wallpaper_hdr_cache.0.as_deref() == Some(path) && self.wallpaper_hdr_cache.1
+        self.wallpaper_ui.hdr_cache.0.as_deref() == Some(path) && self.wallpaper_ui.hdr_cache.1
     }
 
     pub fn clear_wallpaper(&mut self) {
         let mode = self.theme_snapshot.wallpaper_config.mode;
         if mode == WallpaperMode::PerMonitor
-            && let Some(output) = self.wallpaper_target_output.clone()
+            && let Some(output) = self.wallpaper_ui.target_output.clone()
         {
             self.record_host_result(
                 self.host.clear_output_wallpaper(&output),

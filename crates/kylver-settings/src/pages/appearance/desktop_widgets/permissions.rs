@@ -12,7 +12,7 @@ use crate::host::{DesktopPermissionAction, DesktopWidgetAuditEntry, DesktopWidge
 use crate::state::SettingsState;
 
 pub(super) fn subview_rows(state: &SettingsState, look: &KylverLook) -> Vec<Option<El>> {
-    let snap = &state.desktop_widgets;
+    let snap = &state.desktop_widgets.snapshot;
     let mut rows = Vec::new();
     if snap.permission_rules.is_empty() {
         rows.push(Some(empty_note(

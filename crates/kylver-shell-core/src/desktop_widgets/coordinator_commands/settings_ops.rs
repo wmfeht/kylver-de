@@ -111,17 +111,6 @@ fn placement_json(
 
 pub(super) fn catalog_payload(state: &mut CoordinatorState) -> Value {
     ensure_catalog_loaded(state);
-    let granted_rules: std::collections::BTreeSet<(&str, &str)> = state
-        .grants
-        .records()
-        .filter(|r| r.decision == GrantDecision::Granted)
-        .filter_map(|r| {
-            state
-                .instances
-                .get(&r.placement_id)
-                .map(|inst| (inst.plugin_id.as_str(), r.rule_id.as_str()))
-        })
-        .collect();
     let items: Vec<Value> = state
         .catalog
         .packages
@@ -131,9 +120,7 @@ pub(super) fn catalog_payload(state: &mut CoordinatorState) -> Value {
                 .manifest
                 .permissions
                 .as_ref()
-                .map_or_else(Vec::new, |perms| {
-                    ungranted_permission_labels(&pkg.id, perms, &granted_rules)
-                });
+                .map_or_else(Vec::new, declared_permission_labels);
             json!({
                 "id": pkg.id,
                 "name": pkg.manifest.name,
@@ -149,33 +136,28 @@ pub(super) fn catalog_payload(state: &mut CoordinatorState) -> Value {
     json!({ "packages": items })
 }
 
-fn ungranted_permission_labels(
-    plugin_id: &str,
-    perms: &DesktopPermissions,
-    granted: &std::collections::BTreeSet<(&str, &str)>,
-) -> Vec<String> {
+fn declared_permission_labels(perms: &DesktopPermissions) -> Vec<String> {
     let mut labels = Vec::new();
-    let mut push = |prefix: &str, id: &str| {
-        if !granted.contains(&(plugin_id, id)) {
-            labels.push(format!("{prefix}:{id}"));
-        }
-    };
-    perms.ipc.call.iter().for_each(|r| push("ipc.call", &r.id));
+    perms
+        .ipc
+        .call
+        .iter()
+        .for_each(|r| labels.push(format!("ipc.call:{}", r.id)));
     perms
         .ipc
         .receive
         .iter()
-        .for_each(|r| push("ipc.receive", &r.id));
+        .for_each(|r| labels.push(format!("ipc.receive:{}", r.id)));
     perms
         .process
         .run
         .iter()
-        .for_each(|r| push("process.run", &r.id));
+        .for_each(|r| labels.push(format!("process.run:{}", r.id)));
     perms
         .services
         .read
         .iter()
-        .for_each(|s| push("service", s.as_str()));
+        .for_each(|s| labels.push(format!("service:{s}")));
     labels
 }
 

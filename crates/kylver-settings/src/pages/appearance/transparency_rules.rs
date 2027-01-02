@@ -188,7 +188,7 @@ fn expanded_content(
         action_row(state, look, summary),
     ));
 
-    if state.transparency_add_open {
+    if state.transparency_ui.add_open {
         inner = inner.child(divided_slot(
             "trans-slot-form".to_owned(),
             divider,
@@ -215,7 +215,7 @@ fn divided_slot(key: String, divider: rune::Color, child: El) -> El {
 }
 
 fn action_row(state: &SettingsState, look: &KylverLook, summary: &str) -> El {
-    let btn = if state.transparency_add_open {
+    let btn = if state.transparency_ui.add_open {
         action_button(
             look,
             "appearance-trans-rule-add-toggle".to_owned(),
@@ -224,7 +224,7 @@ fn action_row(state: &SettingsState, look: &KylverLook, summary: &str) -> El {
             false,
             false,
             |s, _| {
-                s.transparency_add_open = false;
+                s.transparency_ui.add_open = false;
             },
         )
     } else {
@@ -270,7 +270,7 @@ fn primary_add_rule_button(look: &KylverLook) -> El {
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(|s: &mut SettingsState, _: &mut Tx| {
-            s.transparency_add_open = true;
+            s.transparency_ui.add_open = true;
         })
         .child(look.icon_el(IconName::Plus, 14.0, c.text_inverse))
         .child(
@@ -433,12 +433,12 @@ fn draft_options_row(state: &SettingsState, look: &KylverLook) -> El {
     ]
     .into_iter()
     .map(|(lbl, mode)| {
-        let active = state.transparency_draft.mode == mode;
+        let active = state.transparency_ui.draft.mode == mode;
         (
             lbl.to_owned(),
             active,
             Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                s.transparency_draft.mode = mode;
+                s.transparency_ui.draft.mode = mode;
             }) as PickHandler,
         )
     })
@@ -448,17 +448,17 @@ fn draft_options_row(state: &SettingsState, look: &KylverLook) -> El {
         look,
         "trans-draft-blur".to_owned(),
         "Blur behind window",
-        state.transparency_draft.blur,
+        state.transparency_ui.draft.blur,
         false,
-        |s, on, _| s.transparency_draft.blur = on,
+        |s, on, _| s.transparency_ui.draft.blur = on,
     );
     let fs_toggle = switch_control(
         look,
         "trans-draft-fullscreen-exempt".to_owned(),
         "Fullscreen exempt",
-        state.transparency_draft.fullscreen_exempt,
+        state.transparency_ui.draft.fullscreen_exempt,
         false,
-        |s, on, _| s.transparency_draft.fullscreen_exempt = on,
+        |s, on, _| s.transparency_ui.draft.fullscreen_exempt = on,
     );
     row()
         .w_full()
@@ -489,10 +489,10 @@ fn draft_save_button(look: &KylverLook) -> El {
         false,
         |s, _| {
             if let Some(edit) = s.draft_edits.get("trans-draft-app-id") {
-                s.transparency_draft.app_id = edit.text.clone();
+                s.transparency_ui.draft.app_id = edit.text.clone();
             }
             if let Some(edit) = s.draft_edits.get("trans-draft-label") {
-                s.transparency_draft.label = edit.text.clone();
+                s.transparency_ui.draft.label = edit.text.clone();
             }
             s.add_transparency_rule_from_draft();
             if s.save_error.is_none() {
@@ -509,11 +509,11 @@ fn draft_percent_sliders(state: &SettingsState, look: &KylverLook) -> El {
         look,
         "trans-draft-opacity".to_owned(),
         "Opacity".to_owned(),
-        f64::from(state.transparency_draft.opacity_percent),
+        f64::from(state.transparency_ui.draft.opacity_percent),
         Range::new(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT, 1.0),
         "%",
         |s, val, _| {
-            s.transparency_draft.opacity_percent =
+            s.transparency_ui.draft.opacity_percent =
                 val.round().clamp(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT) as u8;
         },
     );
@@ -522,11 +522,11 @@ fn draft_percent_sliders(state: &SettingsState, look: &KylverLook) -> El {
         look,
         "trans-draft-unfocused".to_owned(),
         "Unfocused".to_owned(),
-        f64::from(state.transparency_draft.unfocused_percent),
+        f64::from(state.transparency_ui.draft.unfocused_percent),
         Range::new(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT, 1.0),
         "%",
         |s, val, _| {
-            s.transparency_draft.unfocused_percent =
+            s.transparency_ui.draft.unfocused_percent =
                 val.round()
                     .clamp(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT) as u8;
         },
@@ -817,12 +817,12 @@ mod tests {
         assert!(matches_search(&state, "fullscreen exempt"));
         assert_eq!(state.transparency_rules().len(), 2);
 
-        state.transparency_draft.app_id = "foot".to_owned();
-        state.transparency_draft.label = "Foot Terminal".to_owned();
-        state.transparency_draft.mode = Some(TransparencyMode::Native);
-        state.transparency_draft.opacity_percent = 0;
-        state.transparency_draft.unfocused_percent = 200;
-        state.transparency_draft.blur = true;
+        state.transparency_ui.draft.app_id = "foot".to_owned();
+        state.transparency_ui.draft.label = "Foot Terminal".to_owned();
+        state.transparency_ui.draft.mode = Some(TransparencyMode::Native);
+        state.transparency_ui.draft.opacity_percent = 0;
+        state.transparency_ui.draft.unfocused_percent = 200;
+        state.transparency_ui.draft.blur = true;
         state.add_transparency_rule_from_draft();
         assert!(state.save_error.is_none());
         assert_eq!(state.transparency_rules().len(), 3);

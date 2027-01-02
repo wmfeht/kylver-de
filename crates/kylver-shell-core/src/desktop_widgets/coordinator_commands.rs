@@ -78,12 +78,20 @@ fn open_editor(state: &mut CoordinatorState) -> Result<Value, String> {
 }
 
 fn focus_command(state: &mut CoordinatorState, args: &[String]) -> Result<Value, String> {
-    let output = args
-        .first()
-        .map(String::as_str)
-        .or_else(|| state.editor.primary_output_identity())
-        .ok_or_else(|| "no active output available for desktop widget focus".to_owned())?
-        .to_owned();
+    let output = match args.first() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("output must not be empty".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        None => state
+            .editor
+            .primary_output_identity()
+            .ok_or_else(|| "no active output available for desktop widget focus".to_owned())?
+            .to_owned(),
+    };
     let focused = enter_focus(state, &output, None);
     Ok(json!({ "output": output, "focused_widget_id": focused }))
 }
