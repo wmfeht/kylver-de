@@ -35,6 +35,7 @@ pub struct DesktopWidgetInstance {
     scene: DesktopScene,
     subscriptions: BTreeMap<String, ReconciledSubscription>,
     one_shots: BTreeMap<String, OneShotTimer>,
+    dispatched_one_shots: BTreeMap<String, DispatchedOneShot>,
     active_requests: BTreeMap<String, ActiveRequest>,
     queue: VecDeque<QueuedEvent>,
     visible: bool,
@@ -58,6 +59,12 @@ struct EvalBundle<'a> {
     existing_one_shots: &'a BTreeMap<String, OneShotTimer>,
 }
 
+struct DispatchedOneShot {
+    generation: u64,
+    revision: u64,
+    tag: String,
+}
+
 #[derive(Default)]
 struct StagedTurn {
     msg: Option<DesktopValue>,
@@ -65,6 +72,7 @@ struct StagedTurn {
     every_update: Option<(String, u64, u64)>,
     frame_update: Option<(String, u64)>,
     remove_request: Option<String>,
+    consume_one_shot: Option<(String, u64)>,
 }
 
 impl DesktopWidgetInstance {
@@ -120,6 +128,7 @@ impl DesktopWidgetInstance {
             scene: candidate.scene,
             subscriptions,
             one_shots: BTreeMap::new(),
+            dispatched_one_shots: BTreeMap::new(),
             active_requests: BTreeMap::new(),
             queue: VecDeque::new(),
             visible: true,
@@ -290,10 +299,18 @@ impl DesktopWidgetInstance {
             let ev = QueuedEvent::OneShot {
                 key: shot.key,
                 revision: shot.revision,
-                tag: shot.tag,
+                tag: shot.tag.clone(),
             };
             if enqueue_bounded(&mut self.queue, ev).is_ok() {
                 self.one_shots.remove(&key);
+                self.dispatched_one_shots.insert(
+                    key,
+                    DispatchedOneShot {
+                        generation: self.generation,
+                        revision: shot.revision,
+                        tag: shot.tag,
+                    },
+                );
             }
         }
     }
@@ -337,13 +354,21 @@ impl DesktopWidgetInstance {
         due_keys
             .into_iter()
             .filter_map(|key| {
-                self.one_shots
-                    .remove(&key)
-                    .map(|shot| QueuedEvent::OneShot {
+                self.one_shots.remove(&key).map(|shot| {
+                    self.dispatched_one_shots.insert(
+                        key,
+                        DispatchedOneShot {
+                            generation: self.generation,
+                            revision: shot.revision,
+                            tag: shot.tag.clone(),
+                        },
+                    );
+                    QueuedEvent::OneShot {
                         key: shot.key,
                         revision: shot.revision,
                         tag: shot.tag,
-                    })
+                    }
+                })
             })
             .collect()
     }
@@ -395,6 +420,7 @@ impl DesktopWidgetInstance {
         self.scene = candidate.scene;
         self.subscriptions = subscriptions;
         self.one_shots.clear();
+        self.dispatched_one_shots.clear();
         self.active_requests.clear();
         self.queue.clear();
         self.quarantined = false;
@@ -471,6 +497,22 @@ impl DesktopWidgetInstance {
         if let Some(req_key) = &staged.remove_request {
             self.active_requests.remove(req_key);
         }
+        if let Some((key, rev)) = &staged.consume_one_shot {
+            self.consume_one_shot(key, *rev);
+        }
+    }
+
+    fn consume_one_shot(&mut self, key: &str, rev: u64) {
+        if self.one_shots.get(key).is_some_and(|s| s.revision == rev) {
+            self.one_shots.remove(key);
+        }
+        if self
+            .dispatched_one_shots
+            .get(key)
+            .is_some_and(|d| d.generation == self.generation && d.revision == rev)
+        {
+            self.dispatched_one_shots.remove(key);
+        }
     }
 
     fn process_context_refresh(
@@ -546,10 +588,7 @@ impl DesktopWidgetInstance {
         match event {
             QueuedEvent::Activate { node_key, tag } => self.stage_activate(node_key, tag),
             QueuedEvent::Change { .. } => self.stage_change(event),
-            QueuedEvent::OneShot { tag, .. } => StagedTurn {
-                msg: Some(MsgTag(tag).activate()),
-                ..Default::default()
-            },
+            QueuedEvent::OneShot { key, revision, tag } => self.stage_one_shot(key, *revision, tag),
             QueuedEvent::EffectResult { .. } => self.stage_effect_result(event),
             QueuedEvent::EveryTick { .. } | QueuedEvent::FrameSample { .. } => {
                 self.stage_timed_source(event)
@@ -563,6 +602,24 @@ impl DesktopWidgetInstance {
                 msg: self.subscribed_source_message(event),
                 ..Default::default()
             },
+        }
+    }
+
+    fn stage_one_shot(&self, key: &str, revision: u64, tag: &str) -> StagedTurn {
+        let live_match = self
+            .one_shots
+            .get(key)
+            .is_some_and(|s| s.revision == revision && s.tag == tag);
+        let dispatched_match = self.dispatched_one_shots.get(key).is_some_and(|d| {
+            d.generation == self.generation && d.revision == revision && d.tag == tag
+        });
+        if !live_match && !dispatched_match {
+            return StagedTurn::default();
+        }
+        StagedTurn {
+            msg: Some(MsgTag(tag).activate()),
+            consume_one_shot: Some((key.to_owned(), revision)),
+            ..Default::default()
         }
     }
 
@@ -811,27 +868,46 @@ impl DesktopWidgetInstance {
     }
 
     fn apply_effects(&mut self, effects: Vec<DesktopEffect>, now_ms: u64) -> Vec<DesktopEffect> {
+        let mut net_timers: BTreeMap<String, Option<(u64, String)>> = BTreeMap::new();
         let mut emitted = Vec::new();
         for effect in effects {
-            if let Some(outbound) = self.apply_one_effect(effect, now_ms) {
-                emitted.push(outbound);
+            match effect {
+                DesktopEffect::After { key, delay_ms, tag } => {
+                    net_timers.insert(key, Some((delay_ms, tag)));
+                }
+                DesktopEffect::Cancel { key } => {
+                    net_timers.insert(key, None);
+                }
+                DesktopEffect::Request { .. } => {
+                    if let Some(outbound) = self.register_request(effect) {
+                        emitted.push(outbound);
+                    }
+                }
+                other => emitted.push(other),
             }
         }
+        self.apply_net_one_shots(net_timers, now_ms);
         emitted
     }
 
-    fn apply_one_effect(&mut self, effect: DesktopEffect, now_ms: u64) -> Option<DesktopEffect> {
-        match effect {
-            DesktopEffect::After { .. } => {
-                self.schedule_one_shot(effect, now_ms);
-                None
+    fn apply_net_one_shots(
+        &mut self,
+        net_timers: BTreeMap<String, Option<(u64, String)>>,
+        now_ms: u64,
+    ) {
+        // Apply cancellations before additions so paired Cancel + After at MAX_LIVE_TIMERS succeeds.
+        for (key, spec) in &net_timers {
+            if spec.is_none() {
+                self.one_shots.remove(key);
+                self.dispatched_one_shots.remove(key);
             }
-            DesktopEffect::Cancel { key } => {
-                self.one_shots.remove(&key);
-                None
-            }
-            DesktopEffect::Request { .. } => self.register_request(effect),
-            other => Some(other),
+        }
+        for (key, spec) in net_timers {
+            let Some((delay_ms, tag)) = spec else {
+                continue;
+            };
+            self.dispatched_one_shots.remove(&key);
+            self.schedule_one_shot(DesktopEffect::After { key, delay_ms, tag }, now_ms);
         }
     }
 

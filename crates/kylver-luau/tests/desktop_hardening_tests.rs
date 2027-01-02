@@ -437,3 +437,84 @@ fn rejects_symlink_to_device_and_non_utf8_filename() {
     assert!(compute_package_digest(&pkg3).is_err());
     assert!(DesktopModuleBundle::compile_from_dir("t3", &pkg3, "init.luau").is_err());
 }
+
+const ONESHOT_SWAP_SCRIPT: &str = r#"
+local function init()
+    return { shots = 0, last = "" }, { { kind = "after", key = "s1", delay_ms = 100, tag = "Old" } }
+end
+local function subscriptions()
+    return {
+        { kind = "every", key = "t1", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t2", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t3", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t4", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t5", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t6", interval_ms = 1000, tag = "T" },
+        { kind = "every", key = "t7", interval_ms = 1000, tag = "T" },
+    }
+end
+local function update(m, msg)
+    if msg.tag == "Swap" then
+        return m, {
+            { kind = "after", key = "s2", delay_ms = 200, tag = "New" },
+            { kind = "cancel", key = "s1" },
+        }
+    elseif msg.tag == "Rearm" then
+        return m, { { kind = "after", key = "s2", delay_ms = 200, tag = "Replaced" } }
+    end
+    return { shots = m.shots + 1, last = msg.tag }, {}
+end
+local function view()
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 100, 100 },
+        children = {
+            { kind = "button", key = "swap", box = { 0, 0, 40, 20 }, label = "Swap", on_activate = { tag = "Swap" } },
+            { kind = "button", key = "rearm", box = { 0, 25, 40, 20 }, label = "Rearm", on_activate = { tag = "Rearm" } },
+        },
+    }
+end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+
+#[test]
+fn stale_one_shot_rejected_and_paired_after_cancel_at_limit_succeeds() {
+    let bundle = DesktopModuleBundle::compile_from_source("test.oneshot", ONESHOT_SWAP_SCRIPT)
+        .expect("compile");
+    let (mut inst, _) =
+        DesktopWidgetInstance::mount("os1", bundle, test_ctx(0, "0"), 0).expect("mount");
+    assert_eq!(inst.live_timer_count(), 8);
+
+    // Swap while all 8 timer slots are occupied (After s2 listed before Cancel s1).
+    inst.dispatch_event(
+        QueuedEvent::Activate {
+            node_key: "swap".into(),
+            tag: "Swap".into(),
+        },
+        50,
+    )
+    .expect("swap at limit");
+    assert!(inst.one_shots().contains_key("s2"));
+    assert!(!inst.one_shots().contains_key("s1"));
+    assert_eq!(inst.live_timer_count(), 8);
+
+    // Fire s2, then replace it via Rearm before delivering the old OneShot event.
+    let fired_old = inst.fire_due_one_shots(300);
+    assert_eq!(fired_old.len(), 1);
+    inst.dispatch_event(
+        QueuedEvent::Activate {
+            node_key: "rearm".into(),
+            tag: "Rearm".into(),
+        },
+        310,
+    )
+    .expect("rearm");
+    inst.dispatch_event(fired_old[0].clone(), 320)
+        .expect("stale ignored");
+    assert_eq!(
+        inst.model()
+            .as_record()
+            .and_then(|m| m.get("shots"))
+            .and_then(DesktopValue::as_f64),
+        Some(0.0)
+    );
+}
