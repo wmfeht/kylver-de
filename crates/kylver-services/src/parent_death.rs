@@ -154,10 +154,48 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "clear FD_CLOEXEC with fcntl in test to verify configure_cloexec_above_stdio closes inherited fds on exec"
+    )]
     fn cloexec_above_stdio_succeeds_in_child() {
-        let mut cmd = Command::new("/usr/bin/true");
+        use std::os::fd::AsRawFd;
+
+        let file = fs::File::open("/dev/null").expect("open /dev/null");
+        let raw_fd = file.as_raw_fd();
+        assert!(raw_fd >= 3, "expected fd >= 3, got {raw_fd}");
+        // SAFETY: `raw_fd` is an open descriptor owned by `file`; `F_SETFD` with `0` clears
+        // `FD_CLOEXEC` solely for this test.
+        let rc = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, 0) };
+        assert_eq!(rc, 0, "fcntl(F_SETFD, 0) failed");
+
+        let check_open = Command::new("/usr/bin/sh")
+            .args([
+                "-c",
+                "test -e \"/proc/self/fd/$1\"",
+                "--",
+                &raw_fd.to_string(),
+            ])
+            .status()
+            .expect("spawn control child");
+        assert!(
+            check_open.success(),
+            "expected fd to be inherited without cloexec"
+        );
+
+        let mut cmd = Command::new("/usr/bin/sh");
+        cmd.args([
+            "-c",
+            "test ! -e \"/proc/self/fd/$1\"",
+            "--",
+            &raw_fd.to_string(),
+        ]);
         super::configure_cloexec_above_stdio(&mut cmd);
-        let status = cmd.status().expect("spawn true with cloexec");
-        assert!(status.success(), "child failed: {status}");
+        let status = cmd.status().expect("spawn child with cloexec");
+        assert!(
+            status.success(),
+            "expected fd {raw_fd} to be closed on exec"
+        );
+        drop(file);
     }
 }

@@ -191,9 +191,15 @@ async fn bounded_process_enforces_cancel_and_nonzero_exit() {
 
 #[tokio::test]
 async fn bounded_process_reports_drain_timeout_when_pipe_stays_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("grandchild.pid");
+    let script = format!(
+        "printf 'partial'; (sleep 10) & echo $! > '{}'; exit 0",
+        pid_file.display()
+    );
     let (_tx, rx) = watch::channel(false);
     let done = run_bounded_process(BoundedProcessSpec {
-        command: sh_command("printf 'partial'; (sleep 2) & exit 0"),
+        command: sh_command(&script),
         timeout: Duration::from_secs(2),
         max_output_bytes: 1_024,
         cancel: rx,
@@ -204,6 +210,25 @@ async fn bounded_process_reports_drain_timeout_when_pipe_stays_open() {
     assert_eq!(done.exit_code, None);
     assert!(done.stdout.is_empty());
     assert!(done.stderr.is_empty());
+
+    let pid_raw: i32 = fs::read_to_string(&pid_file)
+        .expect("grandchild pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = fs::read_to_string(format!("/proc/{pid_raw}/stat")).unwrap_or_default();
+        let gone_or_zombie = state.is_empty() || state.contains(") Z ");
+        if gone_or_zombie {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grandchild {pid_raw} survived drain timeout: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

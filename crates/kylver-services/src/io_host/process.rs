@@ -47,6 +47,15 @@ impl ProcessGroupGuard {
         }
     }
 
+    pub(super) fn kill(&mut self) {
+        if self.armed
+            && let Some(raw_pid) = self.pgid
+        {
+            kill_process_group_id(raw_pid);
+        }
+        self.armed = false;
+    }
+
     pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -54,11 +63,7 @@ impl ProcessGroupGuard {
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(raw_pid) = self.pgid
-        {
-            kill_process_group_id(raw_pid);
-        }
+        self.kill();
     }
 }
 

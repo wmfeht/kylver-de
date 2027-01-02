@@ -8,9 +8,7 @@ use tokio::sync::watch;
 
 use crate::ServiceError;
 
-use super::process::{
-    POST_EXIT_PIPE_DRAIN_GRACE, POST_KILL_WAIT_GRACE, ProcessGroupGuard, kill_process_tree,
-};
+use super::process::{POST_EXIT_PIPE_DRAIN_GRACE, POST_KILL_WAIT_GRACE, ProcessGroupGuard};
 
 const CHUNK_BYTES: usize = 4096;
 
@@ -110,13 +108,8 @@ impl PumpState {
         }
     }
 
-    fn on_exit(
-        &mut self,
-        status: std::io::Result<std::process::ExitStatus>,
-        pg_guard: &mut ProcessGroupGuard,
-    ) {
+    fn on_exit(&mut self, status: std::io::Result<std::process::ExitStatus>) {
         self.exited = true;
-        pg_guard.disarm();
         self.exit_code = status.ok().and_then(|s| s.code());
     }
 
@@ -141,7 +134,6 @@ impl PumpState {
 
 struct PumpIo<'a> {
     child: &'a mut Child,
-    pg_guard: &'a mut ProcessGroupGuard,
     pipes: &'a mut PipeState,
     cancel: &'a mut watch::Receiver<bool>,
 }
@@ -157,10 +149,9 @@ async fn read_next(
 }
 
 async fn kill_and_reap(child: &mut Child, pg_guard: &mut ProcessGroupGuard) {
-    kill_process_tree(child);
+    pg_guard.kill();
     let _ = child.kill().await;
     let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
-    pg_guard.disarm();
 }
 
 fn elapsed_ms_since(start: Instant) -> u64 {
@@ -207,7 +198,7 @@ async fn drive_pump(io: &mut PumpIo<'_>, timeout: Duration) -> PumpState {
                 break;
             }
             status = io.child.wait(), if !pump.exited => {
-                pump.on_exit(status, io.pg_guard);
+                pump.on_exit(status);
                 let drain_until = (tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE)
                     .min(deadline.deadline());
                 deadline.as_mut().reset(drain_until);
@@ -242,12 +233,13 @@ pub(crate) async fn run_bounded_process(
     let mut pipes = PipeState::new(&mut child, spec.max_output_bytes);
     let mut io = PumpIo {
         child: &mut child,
-        pg_guard: &mut pg_guard,
         pipes: &mut pipes,
         cancel: &mut spec.cancel,
     };
     let pump = drive_pump(&mut io, spec.timeout).await;
-    if pump.reason != BoundedExitReason::Exited {
+    if pump.reason == BoundedExitReason::Exited {
+        pg_guard.disarm();
+    } else {
         kill_and_reap(&mut child, &mut pg_guard).await;
     }
     Ok(build_result(pump, start, pipes))
