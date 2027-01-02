@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+mod bounded;
 mod process;
 mod sockets;
+pub(crate) use bounded::{
+    BoundedExitReason, BoundedProcessResult, BoundedProcessSpec, run_bounded_process,
+};
 pub use process::{
     DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS, ProcessRunResult, ProcessRunSpec,
     ProcessSpawnSpec, clipboard_copy, clipboard_read, process_run, process_spawn_detached,

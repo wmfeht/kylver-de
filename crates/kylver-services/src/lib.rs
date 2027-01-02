@@ -8,6 +8,7 @@ pub mod clock;
 pub mod color_profile;
 pub mod compositor;
 pub mod config;
+pub mod desktop_process;
 pub mod diagnostics;
 pub mod editor;
 pub mod fcitx5;
@@ -27,6 +28,7 @@ pub mod polkit;
 pub mod portal_picker;
 pub mod power;
 pub mod sync;
+pub mod system_cpu;
 pub mod theme;
 pub mod thumbnails;
 pub mod tray;
@@ -90,9 +92,15 @@ pub use config::{
     POWER_CONFIRM_SETTING_KEY, PowerButtonAction, PowerConfirmPolicy, PowerPolicyConfig,
     PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig, ShellConfig, SystemBellMode,
     WorkspaceSwitchingMode, clamp_workspace_count, default_shell_config_path,
-    evaluate_lid_close_policy, is_bar_widget_mounted, kylver_cache_dir, kylver_config_dir,
-    kylver_state_dir, merge_toml_tables, power_confirm_extension_overrides,
-    shell_config_layers_for_env,
+    evaluate_lid_close_policy, format_toml_pretty, is_bar_widget_mounted, kylver_cache_dir,
+    kylver_config_dir, kylver_state_dir, merge_toml_tables, parse_toml,
+    power_confirm_extension_overrides, shell_config_layers_for_env, write_file_atomic_private,
+};
+pub use desktop_process::{
+    BUILTIN_DESKTOP_PROCESS_PROFILES, BWRAP_PATH, BwrapDesktopProcessRunner,
+    DESKTOP_PROCESS_MAX_OUTPUT_BYTES, DESKTOP_PROCESS_MAX_TIMEOUT_MS, DesktopProcessFuture,
+    DesktopProcessOutcome, DesktopProcessProfile, DesktopProcessRequest, DesktopProcessRunner,
+    FakeDesktopProcessRunner, build_bwrap_args, lookup_desktop_process_profile,
 };
 pub use editor::{
     EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name,
@@ -263,6 +271,9 @@ pub use sync::{
     resolve_safe_symlink_destination, sanitize_target_dir_name, sha256_hex,
     strip_jsonc_comments_and_trailing_commas, strip_managed_block, sync_backups_dir_with_env,
     sync_config_path_with_env, sync_ledger_path_with_env, unified_diff, verify_safe_write_target,
+};
+pub use system_cpu::{
+    CpuCounters, SystemCpuSample, SystemCpuSampler, compute_cpu_percent, parse_proc_stat_cpu,
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, OutputWallpaperEntry,

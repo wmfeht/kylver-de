@@ -27,7 +27,8 @@ mod power;
 mod power_confirm;
 
 pub use appearance::AppearanceConfig;
-pub(crate) use atomic::{write_file_atomic, write_file_atomic_private};
+pub(crate) use atomic::write_file_atomic;
+pub use atomic::{format_toml_pretty, parse_toml, write_file_atomic_private};
 pub use bar::{
     BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig, BarPosition, BarZone,
     DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, MAX_BAR_HEIGHT_SCALE,

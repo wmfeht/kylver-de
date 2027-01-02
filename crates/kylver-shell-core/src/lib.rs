@@ -2,6 +2,7 @@
 
 pub mod a11y;
 pub mod cutout;
+pub mod desktop_permissions;
 pub mod hardware_dispatch;
 pub mod host;
 pub mod idle_daemon;
@@ -14,6 +15,15 @@ pub mod surface;
 pub mod wayland;
 
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
+pub use desktop_permissions::{
+    ActivationToken, AuditEntry, AuditLog, AuditOutcome, DispatchProvenance, DispatchRequest,
+    DispatchResultMeta, DispatchTicket, DispatchTrigger, EffectivePermission, GrantBinding,
+    GrantDecision, GrantKey, GrantRecord, GrantStore, GrantStoreError, InboundAck,
+    InboundCallRequest, InboundIpcRegistry, InboundRegistration, IpcPolicyError, OutboundCall,
+    OutboundIpcAdapter, PlacementInteractionState, PolicyConfig, PolicyEnforcer, PolicyError,
+    ReplyProjection, ServiceProjection, ServiceSources, TimerDeliveryToken, TimerTokenParams,
+    default_grants_store_path, project_outbound_reply, project_service, resolve_grants_store_path,
+};
 pub use hardware_dispatch::{
     DEFAULT_MAX_VOLUME, OVER_AMPLIFIED_MAX_VOLUME, dispatch_hardware_command,
     dispatch_hardware_command_with_volume_cap, is_hardware_command_target, resolve_max_volume,
