@@ -428,18 +428,22 @@ export type ImageNode = NodeBase & {
 	radius: number?,
 }
 
-export type ButtonNode = NodeBase & {
-	kind: "button",
+export type InteractiveNodeBase = {
+	key: string,
 	box: Box4,
+	opacity: number?,
+}
+
+export type ButtonNode = InteractiveNodeBase & {
+	kind: "button",
 	label: string,
 	pressed: boolean?,
 	disabled: boolean?,
 	on_activate: MessageBinding?,
 }
 
-export type SliderNode = NodeBase & {
+export type SliderNode = InteractiveNodeBase & {
 	kind: "slider",
-	box: Box4,
 	label: string,
 	value: number,
 	min: number,
@@ -449,9 +453,8 @@ export type SliderNode = NodeBase & {
 	on_change: MessageBinding?,
 }
 
-export type ToggleNode = NodeBase & {
+export type ToggleNode = InteractiveNodeBase & {
 	kind: "toggle",
-	box: Box4,
 	label: string,
 	checked: boolean,
 	disabled: boolean?,
@@ -483,94 +486,77 @@ export type DesktopWidgetModule<Model = any, Msg = any> = {
 	view: (model: Model, ctx: Context) -> SceneNode,
 }
 
+export type NodeCommon = {
+	key: string,
+	opacity: number?,
+	clip: boolean?,
+	transform: TransformSpec?,
+	tween: TweenSpec?,
+	keyframes: KeyframesSpec?,
+	loop: LoopSpec?,
+}
+
 export type DesktopApi = {
-	scene: (props: { key: string, box: Box4, children: { Node }, opacity: number?, clip: boolean? }) -> SceneNode,
-	group: (props: {
-		key: string,
-		children: { Node },
+	scene: (props: NodeCommon & { box: Box4, children: { Node } }) -> SceneNode,
+	group: (props: NodeCommon & { box: Box4?, children: { Node } }) -> GroupNode,
+	row: (props: NodeCommon & {
 		box: Box4?,
-		opacity: number?,
-		clip: boolean?,
-		transform: TransformSpec?,
-		tween: TweenSpec?,
-		keyframes: KeyframesSpec?,
-		loop: LoopSpec?,
-	}) -> GroupNode,
-	row: (props: {
-		key: string,
 		children: { Node },
 		gap: number?,
 		padding: number?,
 		align: LayoutAlign?,
 		justify: LayoutJustify?,
-		box: Box4?,
-		opacity: number?,
 	}) -> RowNode,
-	column: (props: {
-		key: string,
+	column: (props: NodeCommon & {
+		box: Box4?,
 		children: { Node },
 		gap: number?,
 		padding: number?,
 		align: LayoutAlign?,
 		justify: LayoutJustify?,
-		box: Box4?,
-		opacity: number?,
 	}) -> ColumnNode,
-	stack: (props: {
-		key: string,
+	stack: (props: NodeCommon & {
+		box: Box4?,
 		children: { Node },
 		align: LayoutAlign?,
-		box: Box4?,
-		opacity: number?,
 	}) -> StackNode,
-	rect: (props: {
-		key: string,
+	rect: (props: NodeCommon & {
 		box: Box4,
 		radius: number?,
 		fill: Fill?,
 		stroke: StrokeSpec?,
-		opacity: number?,
-		tween: TweenSpec?,
 	}) -> RectNode,
-	circle: (props: {
-		key: string,
+	circle: (props: NodeCommon & {
+		box: Box4?,
 		cx: number,
 		cy: number,
 		r: number,
 		fill: Fill?,
 		stroke: StrokeSpec?,
-		opacity: number?,
-		tween: TweenSpec?,
 	}) -> CircleNode,
-	arc: (props: {
-		key: string,
+	arc: (props: NodeCommon & {
+		box: Box4?,
 		cx: number,
 		cy: number,
 		r: number,
 		start_deg: number,
 		end_deg: number,
 		stroke: StrokeSpec,
-		opacity: number?,
-		tween: TweenSpec?,
 	}) -> ArcNode,
-	path: (props: {
-		key: string,
+	path: (props: NodeCommon & {
+		box: Box4?,
 		d: string,
 		fill: Fill?,
 		stroke: StrokeSpec?,
-		opacity: number?,
-		tween: TweenSpec?,
 	}) -> PathNode,
-	polyline: (props: {
-		key: string,
+	polyline: (props: NodeCommon & {
+		box: Box4?,
 		points: { { number } },
 		fill: Fill?,
 		stroke: StrokeSpec?,
-		opacity: number?,
-		tween: TweenSpec?,
 	}) -> PolylineNode,
-	text: (props: {
-		key: string,
+	text: (props: NodeCommon & {
+		box: Box4?,
 		x: number,
 		y: number,
 		text: string,
@@ -581,36 +567,28 @@ export type DesktopApi = {
 		tabular: boolean?,
 		weight: ("thin" | "light" | "normal" | "medium" | "semibold" | "bold" | "extrabold")?,
 		max_width: number?,
-		opacity: number?,
 	}) -> TextNode,
-	icon: (props: {
-		key: string,
+	icon: (props: NodeCommon & {
+		box: Box4?,
 		name: string,
 		x: number,
 		y: number,
 		size: number,
 		color: string,
-		opacity: number?,
 	}) -> IconNode,
-	image: (props: {
-		key: string,
+	image: (props: NodeCommon & {
 		asset: string,
 		box: Box4,
 		fit: ("contain" | "cover" | "fill" | "none")?,
 		radius: number?,
-		opacity: number?,
 	}) -> ImageNode,
-	button: (props: {
-		key: string,
-		box: Box4,
+	button: (props: InteractiveNodeBase & {
 		label: string,
 		pressed: boolean?,
 		disabled: boolean?,
 		on_activate: MessageBinding?,
 	}) -> ButtonNode,
-	slider: (props: {
-		key: string,
-		box: Box4,
+	slider: (props: InteractiveNodeBase & {
 		label: string,
 		value: number,
 		min: number,
@@ -619,9 +597,7 @@ export type DesktopApi = {
 		disabled: boolean?,
 		on_change: MessageBinding?,
 	}) -> SliderNode,
-	toggle: (props: {
-		key: string,
-		box: Box4,
+	toggle: (props: InteractiveNodeBase & {
 		label: string,
 		checked: boolean,
 		disabled: boolean?,

@@ -327,6 +327,12 @@ fn validate_capabilities(caps: &DesktopCapabilities) -> Result<(), DesktopWireEr
 pub fn encode_visibility_update(
     update: &DesktopVisibilityUpdate,
 ) -> Result<Vec<u8>, DesktopWireError> {
+    if update.widget_slot as usize >= MAX_WIDGETS_PER_OUTPUT {
+        return Err(DesktopWireError::OutOfRange {
+            field: "visibility.widget_slot",
+            value: update.widget_slot as usize,
+        });
+    }
     let mut w = WireWriter::with_capacity(VISIBILITY_UPDATE_WIRE_SIZE);
     w.write_header(KIND_VISIBILITY_UPDATE);
     w.write_u64(update.generation);

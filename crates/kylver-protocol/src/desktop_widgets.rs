@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 pub mod codec;
+mod mesh_validate;
 pub mod records;
 pub mod scene_codec;
 
@@ -109,6 +110,20 @@ pub enum DesktopWireError {
     InvalidMeshDimensions { rows: u8, cols: u8 },
     #[error("mesh point coordinate out of [0, 1] at index {0}")]
     MeshPointOutOfBounds(usize),
+    #[error("mesh point color channel out of [0, 1] at index {0}")]
+    MeshColorOutOfBounds(usize),
+    #[error("invalid fixed mesh corner at index {0}")]
+    InvalidMeshCorner(usize),
+    #[error("mesh boundary point off its edge at index {0}")]
+    InvalidMeshBoundary(usize),
+    #[error("mesh boundary points not strictly ordered at index {0}")]
+    UnorderedMeshBoundary(usize),
+    #[error("degenerate or inverted mesh cell at ({row}, {col})")]
+    DegenerateMeshCell { row: usize, col: usize },
+    #[error("track keyframe offset {0} out of [0, 1]")]
+    InvalidKeyframeOffset(String),
+    #[error("cross-widget reference in {0}")]
+    CrossWidgetReference(&'static str),
     #[error("invalid rectangle dimensions for {0}")]
     InvalidRect(&'static str),
     #[error("invalid opacity value for {0}")]

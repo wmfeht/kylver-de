@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use super::animation::{
-    Easing, Keyframe, LoopDirection, PropertyKey, RetargetConfig, RetargetedTrack,
-    TrackEvalContext, TrackKind, detect_track_conflicts, interpolate_angle_cw_deg,
+    AngleArc, Easing, EvalRequest, Keyframe, LoopDirection, PropertyKey, RetargetConfig,
+    RetargetRequest, RetargetedTrack, TrackEvalContext, TrackKind, detect_track_conflicts,
+    interpolate_angle_cw_deg,
 };
 use super::color::{
-    ColorParseError, PremulRgba, Rgba, composite_isolated_group, deterministic_dither,
-    linear_to_srgb, parse_hex_color, smoothstep, srgb_to_linear,
+    Channel, ColorParseError, Opacity, PixelCoord, PremulRgba, Rgba, composite_isolated_group,
+    deterministic_dither, linear_to_srgb, parse_hex_color, smoothstep, srgb_to_linear,
 };
 use super::mesh::{MeshError, MeshGrid, MeshPoint};
 use super::mesh_anim::{
@@ -27,7 +28,7 @@ fn uniform_mesh(rows: usize, cols: usize) -> MeshGrid {
         let y = r as f32 / (rows - 1) as f32;
         for c in 0..cols {
             let x = c as f32 / (cols - 1) as f32;
-            let color = Rgba::new(x, y, 1.0 - x, 1.0);
+            let color = Rgba::from_array([x, y, 1.0 - x, 1.0]);
             points.push(MeshPoint::new(x, y, color));
         }
     }
@@ -70,46 +71,47 @@ fn hex_parsing_and_srgb_round_trip() {
     );
 
     for v in [0.0, 0.02, 0.04045, 0.25, 0.5, 0.75, 1.0] {
-        let rt = linear_to_srgb(srgb_to_linear(v));
+        let rt = linear_to_srgb(Channel(srgb_to_linear(Channel(v))));
         assert!((rt - v).abs() < 1e-5, "srgb round-trip failed for {v}");
     }
-    assert!((smoothstep(0.0)).abs() < 1e-6);
-    assert!((smoothstep(0.5) - 0.5).abs() < 1e-6);
-    assert!((smoothstep(1.0) - 1.0).abs() < 1e-6);
+    assert!((smoothstep(Channel(0.0))).abs() < 1e-6);
+    assert!((smoothstep(Channel(0.5)) - 0.5).abs() < 1e-6);
+    assert!((smoothstep(Channel(1.0)) - 1.0).abs() < 1e-6);
 }
 
 #[test]
 fn alpha_8_8_percent_and_50_percent_isolated_group() {
     // Issue #989: #ffae9740 at 35% dial opacity contributes ~8.8% alpha before coverage.
     let corner = parse_hex_color("#ffae9740").expect("valid hex");
-    let scaled = corner.to_premul_linear().scale_opacity(0.35);
+    let scaled = corner.to_premul_linear().scale_opacity(Opacity(0.35));
     assert!((scaled.a - (64.0 / 255.0) * 0.35).abs() < 1e-6);
     assert!((scaled.a - 0.087_843).abs() < 1e-3);
 
     // Zero alpha contributes no color.
-    let zero = Rgba::new(1.0, 0.5, 0.25, 0.0).to_premul_linear();
+    let zero = Rgba::from_array([1.0, 0.5, 0.25, 0.0]).to_premul_linear();
     assert_eq!(zero.r, 0.0);
     assert_eq!(zero.g, 0.0);
     assert_eq!(zero.b, 0.0);
 
     // Two overlapping opaque shapes at 50% group opacity must composite to 50%, not 75%.
-    let red = Rgba::new(1.0, 0.0, 0.0, 1.0).to_premul_linear();
-    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0).to_premul_linear();
-    let composed = composite_isolated_group(PremulRgba::TRANSPARENT, &[red, blue], 0.5);
+    let red = Rgba::from_array([1.0, 0.0, 0.0, 1.0]).to_premul_linear();
+    let blue = Rgba::from_array([0.0, 0.0, 1.0, 1.0]).to_premul_linear();
+    let composed = composite_isolated_group(PremulRgba::TRANSPARENT, &[red, blue], Opacity(0.5));
     assert!((composed.a - 0.5).abs() < 1e-6);
     assert!((composed.r).abs() < 1e-6);
     assert!((composed.b - 0.5).abs() < 1e-6);
 
     // Non-isolated sequential compositing would have yielded 0.75.
-    let ungrouped = blue
-        .scale_opacity(0.5)
-        .source_over(red.scale_opacity(0.5).source_over(PremulRgba::TRANSPARENT));
+    let ungrouped = blue.scale_opacity(Opacity(0.5)).source_over(
+        red.scale_opacity(Opacity(0.5))
+            .source_over(PremulRgba::TRANSPARENT),
+    );
     assert!((ungrouped.a - 0.75).abs() < 1e-6);
 }
 
 #[test]
 fn mesh_validation_rejects_invalid_topology_and_values() {
-    let black = Rgba::new(0.0, 0.0, 0.0, 1.0);
+    let black = Rgba::from_array([0.0, 0.0, 0.0, 1.0]);
     let mut bad_dim = uniform_mesh(2, 2).points().to_vec();
     bad_dim.truncate(1);
     assert!(matches!(
@@ -198,7 +200,8 @@ fn bilinear_inverse_and_rasterizer_2x2_3x3_8x8() {
     }
 
     // Dither is deterministic in widget space.
-    assert_eq!(deterministic_dither(12, 34), deterministic_dither(12, 34));
+    let p = PixelCoord::new(12, 34);
+    assert_eq!(deterministic_dither(p), deterministic_dither(p));
 
     // Reject oversized raster dimensions (> 512).
     assert!(matches!(
@@ -220,7 +223,7 @@ fn quadratic_jacobian_safety_and_crossfade_fallback() {
     assert!((mid.point(1, 1).x - 0.59).abs() < 1e-5);
 
     // Endpoints t=0 and t=1 are both valid, while t=0.5 folds cell (0,0) corner (1,1) to det=-0.13.
-    let c = Rgba::new(0.4, 0.6, 0.9, 1.0);
+    let c = Rgba::from_array([0.4, 0.6, 0.9, 1.0]);
     let make_edge_swap = |u_top: f32, v_left: f32| {
         MeshGrid::new(
             3,
@@ -268,9 +271,13 @@ fn quadratic_jacobian_safety_and_crossfade_fallback() {
 
 #[test]
 fn angle_wraparound_retargeting_and_reduced_motion() {
-    assert!((interpolate_angle_cw_deg(359.0, 0.0, 0.5) - 359.5).abs() < 1e-4);
-    assert!((interpolate_angle_cw_deg(359.0, 0.0, 1.0) - 0.0).abs() < 1e-4);
-    assert!((interpolate_angle_cw_deg(350.0, 10.0, 0.5) - 0.0).abs() < 1e-4);
+    assert!(
+        (interpolate_angle_cw_deg(AngleArc::new(359.0, 0.0), Channel(0.5)) - 359.5).abs() < 1e-4
+    );
+    assert!((interpolate_angle_cw_deg(AngleArc::new(359.0, 0.0), Channel(1.0)) - 0.0).abs() < 1e-4);
+    assert!(
+        (interpolate_angle_cw_deg(AngleArc::new(350.0, 10.0), Channel(0.5)) - 0.0).abs() < 1e-4
+    );
 
     // Geometry easing is strictly bounded to [0, 1] even for underdamped springs.
     let spring = Easing::Spring {
@@ -278,22 +285,38 @@ fn angle_wraparound_retargeting_and_reduced_motion() {
         damping: 8.0,
     };
     for i in 0..=20 {
-        let g = spring.sample_geometry(i as f32 / 20.0);
+        let g = spring.sample_geometry(Channel(i as f32 / 20.0));
         assert!((0.0..=1.0).contains(&g));
     }
+
+    // Critically damped spring just below zeta=1.0 must remain finite and monotonic.
+    let crit = Easing::Spring {
+        stiffness: 100.0,
+        damping: 19.999,
+    };
+    let crit_mid = crit.sample_visual(Channel(0.25));
+    assert!(crit_mid.is_finite() && (0.0..=1.0).contains(&crit_mid));
 
     // Issue #989 Tide clock retargeting timeline:
     // t=3500ms: toggle calm=true -> target 0.35 over 900ms (deadline 4400ms).
     // t=4000ms: text tick changes clock, opacity target stays 0.35 -> deadline MUST remain 4400ms.
-    let mut opacity = RetargetedTrack::new(1.0, 0);
+    let mut opacity = RetargetedTrack::settled(1.0, 0);
     let cfg = RetargetConfig {
         duration_ms: 900,
         easing: Easing::Linear,
         reduced_motion: false,
     };
-    assert!(opacity.retarget(0.35, 3500, cfg));
+    assert!(opacity.retarget(RetargetRequest {
+        new_target: 0.35,
+        now_ms: 3500,
+        cfg,
+    }));
     assert_eq!(opacity.deadline_ms(), 4400);
-    assert!(!opacity.retarget(0.35, 4000, cfg));
+    assert!(!opacity.retarget(RetargetRequest {
+        new_target: 0.35,
+        now_ms: 4000,
+        cfg,
+    }));
     assert_eq!(opacity.deadline_ms(), 4400);
     let end_sample = opacity.sample(TrackEvalContext {
         now_ms: 4400,
@@ -302,7 +325,10 @@ fn angle_wraparound_retargeting_and_reduced_motion() {
     });
     assert!((end_sample.value - 0.35).abs() < 1e-6);
     assert!(end_sample.completed);
+}
 
+#[test]
+fn reduced_motion_freezes_loops_and_detects_conflicts() {
     // Reduced motion snaps finite tracks and freezes decorative loops at rest frame.
     let loop_track = TrackKind::Loop {
         keyframes: vec![
@@ -323,14 +349,14 @@ fn angle_wraparound_retargeting_and_reduced_motion() {
         direction: LoopDirection::Forward,
         rest: 0.65,
     };
-    let frozen = loop_track.evaluate(
-        0,
-        TrackEvalContext {
+    let frozen = loop_track.evaluate(EvalRequest {
+        start_ms: 0,
+        ctx: TrackEvalContext {
             now_ms: 2000,
             reduced_motion: true,
             clock_discontinuity: false,
         },
-    );
+    });
     assert!((frozen.value - 0.65).abs() < 1e-6);
     assert!(!frozen.active);
 

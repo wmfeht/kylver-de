@@ -6,6 +6,7 @@ use super::codec::{
     HEADER_SIZE, KIND_SCENE_REVISION, WireReader, WireWriter, validate_opacity, validate_radius,
     validate_rect,
 };
+use super::mesh_validate::validate_mesh_record;
 use super::records::{
     DesktopDrawRangeRecord, DesktopMeshRecord, DesktopSceneHeader, DesktopSceneRevision,
     DesktopTrackRecord, DesktopWidgetRecord, DrawRangeKind, MeshPointWire, TrackEasingWire,
@@ -13,9 +14,8 @@ use super::records::{
 };
 use super::{
     DesktopWireError, MAX_CLIP_GROUP_DEPTH, MAX_DRAW_RANGES_PER_PLANE, MAX_KEYFRAMES_PER_TRACK,
-    MAX_MESH_DIM, MAX_MESHES_PER_PLANE, MAX_MESHES_PER_WIDGET, MAX_POINTS_PER_MESH,
-    MAX_TRACKS_PER_PLANE, MAX_WIDGETS_PER_OUTPUT, MIN_MESH_DIM, TRACK_FLAG_KNOWN_MASK,
-    WIDGET_FLAG_KNOWN_MASK,
+    MAX_MESH_DIM, MAX_MESHES_PER_PLANE, MAX_MESHES_PER_WIDGET, MAX_TRACKS_PER_PLANE,
+    MAX_WIDGETS_PER_OUTPUT, MIN_MESH_DIM, TRACK_FLAG_KNOWN_MASK, WIDGET_FLAG_KNOWN_MASK,
 };
 
 pub fn encode_scene_revision(rev: &DesktopSceneRevision) -> Result<Vec<u8>, DesktopWireError> {
@@ -88,13 +88,12 @@ pub fn validate_scene_revision(rev: &DesktopSceneRevision) -> Result<(), Desktop
         rev.draw_ranges.len(),
     )?;
 
-    let mesh_count = rev.meshes.len();
     let range_count = rev.draw_ranges.len();
 
     let valid_slots = validate_widgets(&rev.widgets, range_count)?;
     validate_meshes(&rev.meshes, &valid_slots)?;
     validate_tracks(&rev.tracks, &valid_slots)?;
-    validate_draw_ranges(&rev.draw_ranges, &valid_slots, mesh_count)
+    validate_draw_ranges(&rev.widgets, &rev.draw_ranges, &rev.meshes)
 }
 
 fn validate_header_counts(h: &DesktopSceneHeader) -> Result<(), DesktopWireError> {
@@ -172,44 +171,7 @@ fn validate_meshes(
                 max: MAX_MESHES_PER_WIDGET,
             });
         }
-        validate_mesh_geometry(m)?;
-    }
-    Ok(())
-}
-
-fn validate_mesh_geometry(m: &DesktopMeshRecord) -> Result<(), DesktopWireError> {
-    let valid_dims = (MIN_MESH_DIM..=MAX_MESH_DIM).contains(&m.rows)
-        && (MIN_MESH_DIM..=MAX_MESH_DIM).contains(&m.cols);
-    if !valid_dims {
-        return Err(DesktopWireError::InvalidMeshDimensions {
-            rows: m.rows,
-            cols: m.cols,
-        });
-    }
-    let expected = (m.rows as usize) * (m.cols as usize);
-    check_limit("mesh.points", expected, MAX_POINTS_PER_MESH)?;
-    check_count("mesh.points", expected, m.points.len())?;
-    validate_rect(m.bounds, "mesh.bounds")?;
-    validate_rect(m.clip_rect, "mesh.clip_rect")?;
-    validate_radius(m.clip_radius, "mesh.clip_radius")?;
-    validate_opacity(m.opacity, "mesh.opacity")?;
-    for (i, pt) in m.points.iter().enumerate() {
-        validate_mesh_point(pt, i)?;
-    }
-    Ok(())
-}
-
-fn validate_mesh_point(pt: &MeshPointWire, index: usize) -> Result<(), DesktopWireError> {
-    if ![pt.x, pt.y, pt.r, pt.g, pt.b, pt.a]
-        .into_iter()
-        .all(f32::is_finite)
-    {
-        return Err(DesktopWireError::NonFiniteFloat {
-            field: "mesh.point",
-        });
-    }
-    if !(0.0..=1.0).contains(&pt.x) || !(0.0..=1.0).contains(&pt.y) {
-        return Err(DesktopWireError::MeshPointOutOfBounds(index));
+        validate_mesh_record(m)?;
     }
     Ok(())
 }
@@ -218,8 +180,13 @@ fn validate_tracks(
     tracks: &[DesktopTrackRecord],
     valid_slots: &BTreeSet<u16>,
 ) -> Result<(), DesktopWireError> {
+    let mut seen_writers = BTreeSet::new();
     for t in tracks {
         validate_track_record(t, valid_slots)?;
+        let writer_key = (t.widget_slot, t.node_key_hash, t.property_kind as u8);
+        if !seen_writers.insert(writer_key) {
+            return Err(DesktopWireError::DuplicateEntry("track.property"));
+        }
     }
     Ok(())
 }
@@ -263,22 +230,52 @@ fn validate_keyframe(kf: &TrackKeyframeWire) -> Result<(), DesktopWireError> {
         });
     }
     if !(0.0..=1.0).contains(&kf.offset) {
-        return Err(DesktopWireError::OutOfRange {
-            field: "track.keyframe.offset",
-            value: (kf.offset * 100.0) as usize,
-        });
+        return Err(DesktopWireError::InvalidKeyframeOffset(format!(
+            "{:.4}",
+            kf.offset
+        )));
     }
     Ok(())
 }
 
 fn validate_draw_ranges(
+    widgets: &[DesktopWidgetRecord],
     ranges: &[DesktopDrawRangeRecord],
-    valid_slots: &BTreeSet<u16>,
-    mesh_count: usize,
+    meshes: &[DesktopMeshRecord],
 ) -> Result<(), DesktopWireError> {
+    let mut covered = vec![false; ranges.len()];
+    for w in widgets {
+        validate_widget_draw_slice(w, ranges, meshes, &mut covered)?;
+    }
+    if covered.iter().any(|&used| !used) {
+        return Err(DesktopWireError::CrossWidgetReference("draw_range.orphan"));
+    }
+    Ok(())
+}
+
+fn validate_widget_draw_slice(
+    w: &DesktopWidgetRecord,
+    ranges: &[DesktopDrawRangeRecord],
+    meshes: &[DesktopMeshRecord],
+    covered: &mut [bool],
+) -> Result<(), DesktopWireError> {
+    let start = w.draw_range_start as usize;
+    let end = start
+        .checked_add(w.draw_range_len as usize)
+        .ok_or(DesktopWireError::Overflow("widget.draw_range"))?;
     let mut depth: u8 = 0;
-    for r in ranges {
-        depth = validate_draw_range_record(r, valid_slots, mesh_count, depth)?;
+    for idx in start..end {
+        if covered[idx] {
+            return Err(DesktopWireError::DuplicateEntry("widget.draw_range"));
+        }
+        covered[idx] = true;
+        let r = &ranges[idx];
+        if r.widget_slot != w.placement_slot {
+            return Err(DesktopWireError::CrossWidgetReference(
+                "draw_range.widget_slot",
+            ));
+        }
+        depth = validate_draw_range_record(r, meshes, depth)?;
     }
     if depth != 0 {
         return Err(DesktopWireError::UnbalancedGroup);
@@ -288,29 +285,23 @@ fn validate_draw_ranges(
 
 fn validate_draw_range_record(
     r: &DesktopDrawRangeRecord,
-    valid_slots: &BTreeSet<u16>,
-    mesh_count: usize,
+    meshes: &[DesktopMeshRecord],
     depth: u8,
 ) -> Result<u8, DesktopWireError> {
-    if !valid_slots.contains(&r.widget_slot) {
-        return Err(DesktopWireError::IndexOutOfBounds("draw_range.widget_slot"));
-    }
     validate_opacity(r.opacity, "draw_range.opacity")?;
     validate_rect(r.clip_rect, "draw_range.clip_rect")?;
     validate_radius(r.clip_radius, "draw_range.clip_radius")?;
-    update_draw_range_depth(r, mesh_count, depth)
+    update_draw_range_depth(r, meshes, depth)
 }
 
 fn update_draw_range_depth(
     r: &DesktopDrawRangeRecord,
-    mesh_count: usize,
+    meshes: &[DesktopMeshRecord],
     depth: u8,
 ) -> Result<u8, DesktopWireError> {
     match r.kind {
         DrawRangeKind::Mesh => {
-            if r.start_index as usize >= mesh_count {
-                return Err(DesktopWireError::IndexOutOfBounds("draw_range.mesh_index"));
-            }
+            validate_mesh_draw_range(r, meshes)?;
             Ok(depth)
         }
         DrawRangeKind::GroupPush => {
@@ -333,6 +324,27 @@ fn update_draw_range_depth(
             .ok_or(DesktopWireError::UnbalancedGroup),
         DrawRangeKind::RuneRange => Ok(depth),
     }
+}
+
+fn validate_mesh_draw_range(
+    r: &DesktopDrawRangeRecord,
+    meshes: &[DesktopMeshRecord],
+) -> Result<(), DesktopWireError> {
+    let start = r.start_index as usize;
+    let end = start
+        .checked_add(r.count as usize)
+        .ok_or(DesktopWireError::Overflow("draw_range.mesh_index"))?;
+    if end > meshes.len() {
+        return Err(DesktopWireError::IndexOutOfBounds("draw_range.mesh_index"));
+    }
+    for mesh in &meshes[start..end] {
+        if mesh.widget_slot != r.widget_slot {
+            return Err(DesktopWireError::CrossWidgetReference(
+                "draw_range.mesh_widget_slot",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_limit(field: &'static str, actual: usize, max: usize) -> Result<(), DesktopWireError> {

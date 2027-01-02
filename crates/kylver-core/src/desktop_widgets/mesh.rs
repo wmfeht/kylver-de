@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::color::{PremulRgba, Rgba, smoothstep};
+use super::color::{Channel, PremulRgba, Rgba, smoothstep};
 
 pub const MIN_MESH_DIM: usize = 2;
 pub const MAX_MESH_DIM: usize = 8;
@@ -55,8 +55,8 @@ impl MeshCell {
 
     #[must_use]
     pub fn sample_color(self, u: f64, v: f64) -> PremulRgba {
-        let su = smoothstep(u as f32);
-        let sv = smoothstep(v as f32);
+        let su = Channel(smoothstep(Channel(u as f32)));
+        let sv = Channel(smoothstep(Channel(v as f32)));
         let c00 = self.p00.color.to_premul_linear();
         let c10 = self.p10.color.to_premul_linear();
         let c01 = self.p01.color.to_premul_linear();

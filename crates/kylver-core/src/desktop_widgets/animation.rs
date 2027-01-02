@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use super::color::Channel;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Easing {
     Linear,
@@ -19,17 +21,17 @@ struct SpringParams {
 
 impl Easing {
     #[must_use]
-    pub fn sample_geometry(self, t: f32) -> f32 {
+    pub fn sample_geometry(self, t: Channel) -> f32 {
         self.sample_raw(t).clamp(0.0, 1.0)
     }
 
     #[must_use]
-    pub fn sample_visual(self, t: f32) -> f32 {
+    pub fn sample_visual(self, t: Channel) -> f32 {
         self.sample_raw(t)
     }
 
-    fn sample_raw(self, t: f32) -> f32 {
-        let u = t.clamp(0.0, 1.0);
+    fn sample_raw(self, t: Channel) -> f32 {
+        let u = t.clamped();
         match self {
             Self::Linear => u,
             Self::EaseIn => u * u * u,
@@ -45,41 +47,62 @@ impl Easing {
                     1.0 - inv * inv * inv * 0.5
                 }
             }
-            Self::Spring { stiffness, damping } => SpringParams { stiffness, damping }.sample(u),
+            Self::Spring { stiffness, damping } => {
+                SpringParams { stiffness, damping }.sample(Channel(u))
+            }
         }
     }
 }
 
 impl SpringParams {
-    fn sample(self, t: f32) -> f32 {
-        if !(0.0..1.0).contains(&t) {
-            return f32::from(t >= 1.0);
+    fn sample(self, t: Channel) -> f32 {
+        let u = t.0;
+        if !(0.0..1.0).contains(&u) {
+            return f32::from(u >= 1.0);
         }
         let k = self.stiffness.max(1.0);
         let omega = k.sqrt();
         let zeta = self.damping.max(0.0) / (2.0 * omega);
-        let decay = (-zeta * omega * t).exp();
-        if zeta < 1.0 {
+        let decay = (-zeta * omega * u).exp();
+        if (zeta - 1.0).abs() <= 1e-4 {
+            1.0 - decay * (1.0 + omega * u)
+        } else if zeta < 1.0 {
             let wd = omega * (1.0 - zeta * zeta).sqrt();
-            1.0 - decay * ((wd * t).cos() + (zeta * omega / wd) * (wd * t).sin())
-        } else if (zeta - 1.0).abs() <= 1e-4 {
-            1.0 - decay * (1.0 + omega * t)
+            1.0 - decay * ((wd * u).cos() + (zeta * omega / wd) * (wd * u).sin())
         } else {
             let root = (zeta * zeta - 1.0).sqrt();
             let r1 = -omega * (zeta - root);
             let r2 = -omega * (zeta + root);
-            1.0 - ((r2 * (r1 * t).exp() - r1 * (r2 * t).exp()) / (r2 - r1))
+            1.0 - ((r2 * (r1 * u).exp() - r1 * (r2 * u).exp()) / (r2 - r1))
         }
     }
 }
 
-// Clockwise wraparound interpolation: 359 -> 0 travels forward through 360.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleArc {
+    pub from_deg: f32,
+    pub to_deg: f32,
+}
+
+impl AngleArc {
+    #[must_use]
+    pub const fn new(from_deg: f32, to_deg: f32) -> Self {
+        Self { from_deg, to_deg }
+    }
+
+    // Clockwise wraparound interpolation: 359 -> 0 travels forward through 360.
+    #[must_use]
+    pub fn sample_cw(self, t: Channel) -> f32 {
+        let start = self.from_deg.rem_euclid(360.0);
+        let end = self.to_deg.rem_euclid(360.0);
+        let delta = (end - start).rem_euclid(360.0);
+        (start + delta * t.clamped()).rem_euclid(360.0)
+    }
+}
+
 #[must_use]
-pub fn interpolate_angle_cw_deg(from_deg: f32, to_deg: f32, t: f32) -> f32 {
-    let start = from_deg.rem_euclid(360.0);
-    let end = to_deg.rem_euclid(360.0);
-    let delta = (end - start).rem_euclid(360.0);
-    (start + delta * t.clamp(0.0, 1.0)).rem_euclid(360.0)
+pub fn interpolate_angle_cw_deg(arc: AngleArc, t: Channel) -> f32 {
+    arc.sample_cw(t)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,9 +154,15 @@ pub struct TrackEvalContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TrackWindow {
-    start_ms: u64,
-    duration_ms: u64,
+pub struct TrackWindow {
+    pub start_ms: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalRequest {
+    pub start_ms: u64,
+    pub ctx: TrackEvalContext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,12 +174,12 @@ struct TweenSpan {
 }
 
 impl TrackEvalContext {
-    fn progress(self, window: TrackWindow) -> Option<f32> {
+    fn progress(self, window: TrackWindow) -> Option<Channel> {
         if self.reduced_motion || window.duration_ms == 0 {
             return None;
         }
         let elapsed = self.now_ms.saturating_sub(window.start_ms);
-        (elapsed < window.duration_ms).then(|| elapsed as f32 / window.duration_ms as f32)
+        (elapsed < window.duration_ms).then(|| Channel(elapsed as f32 / window.duration_ms as f32))
     }
 }
 
@@ -181,7 +210,7 @@ impl TrackSample {
 
 impl TrackKind {
     #[must_use]
-    pub fn evaluate(&self, start_ms: u64, ctx: TrackEvalContext) -> TrackSample {
+    pub fn evaluate(&self, req: EvalRequest) -> TrackSample {
         match self {
             Self::Tween {
                 from,
@@ -193,12 +222,12 @@ impl TrackKind {
                     from: *from,
                     to: *to,
                     window: TrackWindow {
-                        start_ms,
+                        start_ms: req.start_ms,
                         duration_ms: *duration_ms,
                     },
                     easing: *easing,
                 },
-                ctx,
+                req.ctx,
             ),
             Self::Keyframes {
                 keyframes,
@@ -207,14 +236,14 @@ impl TrackKind {
             } => Self::eval_keyframes(
                 keyframes,
                 TrackWindow {
-                    start_ms,
+                    start_ms: req.start_ms,
                     duration_ms: *duration_ms,
                 },
                 *easing,
-                ctx,
+                req.ctx,
             ),
-            Self::Loop { .. } => self.eval_loop(start_ms, ctx),
-            Self::WallSweep { .. } => self.eval_wall_sweep(ctx),
+            Self::Loop { .. } => self.eval_loop(req),
+            Self::WallSweep { .. } => self.eval_wall_sweep(req.ctx),
         }
     }
 
@@ -239,10 +268,11 @@ impl TrackKind {
         let Some(raw) = ctx.progress(window) else {
             return TrackSample::settled(end_value, true);
         };
-        TrackSample::running(sample_keyframes(keyframes, easing.sample_geometry(raw)))
+        let eased = Channel(easing.sample_geometry(raw));
+        TrackSample::running(sample_keyframes(keyframes, eased))
     }
 
-    fn eval_loop(&self, start_ms: u64, ctx: TrackEvalContext) -> TrackSample {
+    fn eval_loop(&self, req: EvalRequest) -> TrackSample {
         let Self::Loop {
             keyframes,
             period_ms,
@@ -252,11 +282,11 @@ impl TrackKind {
         else {
             return TrackSample::settled(0.0, false);
         };
-        let frozen = ctx.reduced_motion || *period_ms == 0;
+        let frozen = req.ctx.reduced_motion || *period_ms == 0;
         if frozen || keyframes.is_empty() {
             return TrackSample::settled(*rest, false);
         }
-        let elapsed = ctx.now_ms.saturating_sub(start_ms);
+        let elapsed = req.ctx.now_ms.saturating_sub(req.start_ms);
         let cycle = elapsed / *period_ms;
         let raw = (elapsed % *period_ms) as f32 / *period_ms as f32;
         let phase = match direction {
@@ -270,7 +300,7 @@ impl TrackKind {
                 }
             }
         };
-        TrackSample::running(sample_keyframes(keyframes, phase))
+        TrackSample::running(sample_keyframes(keyframes, Channel(phase)))
     }
 
     fn eval_wall_sweep(&self, ctx: TrackEvalContext) -> TrackSample {
@@ -298,11 +328,11 @@ impl TrackKind {
     }
 }
 
-fn sample_keyframes(keyframes: &[Keyframe], t: f32) -> f32 {
+fn sample_keyframes(keyframes: &[Keyframe], t: Channel) -> f32 {
     if keyframes.len() == 1 {
         return keyframes[0].value;
     }
-    let u = t.clamp(0.0, 1.0);
+    let u = t.clamped();
     if u <= keyframes[0].offset {
         return keyframes[0].value;
     }
@@ -360,22 +390,30 @@ pub struct RetargetConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetargetRequest {
+    pub new_target: f32,
+    pub now_ms: u64,
+    pub cfg: RetargetConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RetargetedTrack {
     pub from: f32,
     pub target: f32,
-    pub start_ms: u64,
-    pub duration_ms: u64,
+    pub window: TrackWindow,
     pub easing: Easing,
 }
 
 impl RetargetedTrack {
     #[must_use]
-    pub const fn new(initial: f32, now_ms: u64) -> Self {
+    pub const fn settled(initial: f32, now_ms: u64) -> Self {
         Self {
             from: initial,
             target: initial,
-            start_ms: now_ms,
-            duration_ms: 0,
+            window: TrackWindow {
+                start_ms: now_ms,
+                duration_ms: 0,
+            },
             easing: Easing::Linear,
         }
     }
@@ -386,10 +424,7 @@ impl RetargetedTrack {
             TweenSpan {
                 from: self.from,
                 to: self.target,
-                window: TrackWindow {
-                    start_ms: self.start_ms,
-                    duration_ms: self.duration_ms,
-                },
+                window: self.window,
                 easing: self.easing,
             },
             ctx,
@@ -397,29 +432,31 @@ impl RetargetedTrack {
     }
 
     // Retargets from the current presentation sample only when target changes.
-    pub fn retarget(&mut self, new_target: f32, now_ms: u64, cfg: RetargetConfig) -> bool {
-        if (new_target - self.target).abs() <= 1e-6 {
+    pub fn retarget(&mut self, req: RetargetRequest) -> bool {
+        if (req.new_target - self.target).abs() <= 1e-6 {
             return false;
         }
         let current = self.sample(TrackEvalContext {
-            now_ms,
-            reduced_motion: cfg.reduced_motion,
+            now_ms: req.now_ms,
+            reduced_motion: req.cfg.reduced_motion,
             clock_discontinuity: false,
         });
         self.from = current.value;
-        self.target = new_target;
-        self.start_ms = now_ms;
-        self.duration_ms = if cfg.reduced_motion {
-            0
-        } else {
-            cfg.duration_ms
+        self.target = req.new_target;
+        self.window = TrackWindow {
+            start_ms: req.now_ms,
+            duration_ms: if req.cfg.reduced_motion {
+                0
+            } else {
+                req.cfg.duration_ms
+            },
         };
-        self.easing = cfg.easing;
+        self.easing = req.cfg.easing;
         true
     }
 
     #[must_use]
     pub const fn deadline_ms(&self) -> u64 {
-        self.start_ms.saturating_add(self.duration_ms)
+        self.window.start_ms.saturating_add(self.window.duration_ms)
     }
 }

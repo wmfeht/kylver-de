@@ -8,13 +8,14 @@ pub mod mesh_solve;
 pub mod placement;
 
 pub use animation::{
-    Easing, Keyframe, LoopDirection, PropertyKey, RetargetConfig, RetargetedTrack,
-    TrackConflictError, TrackEvalContext, TrackKind, TrackSample, detect_track_conflicts,
-    interpolate_angle_cw_deg,
+    AngleArc, Easing, EvalRequest, Keyframe, LoopDirection, PropertyKey, RetargetConfig,
+    RetargetRequest, RetargetedTrack, TrackConflictError, TrackEvalContext, TrackKind, TrackSample,
+    TrackWindow, detect_track_conflicts, interpolate_angle_cw_deg,
 };
 pub use color::{
-    ColorParseError, PremulRgba, Rgba, composite_isolated_group, deterministic_dither,
-    linear_to_srgb, parse_hex_color, smoothstep, srgb_to_linear,
+    Channel, ColorParseError, DitherMode, Opacity, PixelCoord, PremulRgba, Rgba,
+    composite_isolated_group, deterministic_dither, linear_to_srgb, parse_hex_color, smoothstep,
+    srgb_to_linear,
 };
 pub use mesh::{
     MAX_MESH_DIM, MAX_MESH_POINTS, MAX_RASTER_DIM, MIN_CELL_JACOBIAN, MIN_MESH_DIM, MeshCell,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::color::PremulRgba;
+use super::color::{Channel, PremulRgba};
 use super::mesh::{MIN_CELL_JACOBIAN, MeshCell, MeshError, MeshGrid, MeshPoint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +108,13 @@ pub fn interpolate_mesh_grid(
             let color = a
                 .color
                 .to_premul_linear()
-                .lerp(b.color.to_premul_linear(), u)
+                .lerp(b.color.to_premul_linear(), Channel(u))
                 .to_srgba();
-            MeshPoint::new(a.x * inv + b.x * u, a.y * inv + b.y * u, color)
+            MeshPoint {
+                x: a.x * inv + b.x * u,
+                y: a.y * inv + b.y * u,
+                color,
+            }
         })
         .collect();
     MeshGrid::new(from.rows(), from.cols(), points)
@@ -134,7 +138,7 @@ pub fn sample_mesh_transition(
             let b = to
                 .sample_at(point.0, point.1)
                 .unwrap_or(PremulRgba::TRANSPARENT);
-            Some(a.lerp(b, u))
+            Some(a.lerp(b, Channel(u)))
         }
         MeshTransitionMode::Interpolate => interpolate_mesh_grid(from, to, u)
             .ok()

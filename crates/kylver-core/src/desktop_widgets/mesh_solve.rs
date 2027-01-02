@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::color::PremulRgba;
+use super::color::{DitherMode, Opacity, PixelCoord, PremulRgba};
 use super::mesh::{MAX_RASTER_DIM, MeshCell, MeshError, MeshGrid};
 
 const SOLVE_EPS: f64 = 1e-10;
@@ -123,9 +123,12 @@ impl QuadBasis {
             return None;
         }
         let root = disc.max(0.0).sqrt();
-        let inv = 0.5 / k2;
-        self.recover_u((-k1 - root) * inv)
-            .or_else(|| self.recover_u((-k1 + root) * inv))
+        // Citardauq form avoids cancellation when k1^2 >> 4*k2*k0.
+        let q = -0.5 * (k1 + root.copysign(k1));
+        let v1 = q / k2;
+        let v2 = (q.abs() > SOLVE_EPS).then_some(k0 / q);
+        self.recover_u(v1)
+            .or_else(|| v2.and_then(|v| self.recover_u(v)))
     }
 
     fn recover_u(&self, v: f64) -> Option<UnitUv> {
@@ -213,8 +216,11 @@ impl MeshGrid {
                 let color = self
                     .sample_at(x, y)
                     .unwrap_or(PremulRgba::TRANSPARENT)
-                    .scale_opacity(opts.opacity);
-                out.extend_from_slice(&color.to_srgba8_dithered((px, py), opts.dither));
+                    .scale_opacity(Opacity(opts.opacity));
+                out.extend_from_slice(&color.to_srgba8_dithered(
+                    PixelCoord::new(px, py),
+                    DitherMode::from_bool(opts.dither),
+                ));
             }
         }
         Ok(out)
