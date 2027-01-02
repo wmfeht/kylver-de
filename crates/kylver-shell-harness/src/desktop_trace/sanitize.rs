@@ -33,14 +33,14 @@ const STRIPPED_KEYS: &[&str] = &[
 ];
 
 const OUTPUT_ID_PREFIXES: &[&str] = &[
-    "DP-",
-    "HDMI-",
-    "eDP-",
-    "LVDS-",
-    "DVI-",
-    "VGA-",
-    "WL-",
-    "HEADLESS-",
+    "dp-",
+    "hdmi-",
+    "edp-",
+    "lvds-",
+    "dvi-",
+    "vga-",
+    "wl-",
+    "headless-",
 ];
 
 pub fn export_sanitized_trace(trace: &DesktopTrace) -> Result<Value> {
@@ -109,16 +109,31 @@ pub fn contains_sensitive_string(raw: &str) -> bool {
 
 fn looks_like_abs_fs_path(raw: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "/home/", "/root/", "/tmp/", "/var/", "/usr/", "/etc/", "/run/", "/opt/", "/mnt/",
-        "/media/", "file://", "C:\\", "D:\\", "\\\\",
+        "/home/", "/users/", "/root/", "/tmp/", "/var/", "/usr/", "/etc/", "/run/", "/opt/",
+        "/mnt/", "/media/", "/proc/", "/sys/", "/nix/", "~/", "file://", "\\\\",
     ];
-    PREFIXES.iter().any(|p| raw.contains(p))
+    let lower = raw.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.contains(p)) || has_windows_drive_path(raw)
+}
+
+fn has_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.windows(3).enumerate().any(|(i, w)| {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        boundary && w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/')
+    })
 }
 
 fn looks_like_output_id(raw: &str) -> bool {
-    let trimmed = raw.trim();
+    raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|tok| !tok.is_empty())
+        .any(is_output_id_token)
+}
+
+fn is_output_id_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
     OUTPUT_ID_PREFIXES.iter().any(|prefix| {
-        trimmed
+        lower
             .strip_prefix(prefix)
             .is_some_and(|rest| !rest.is_empty() && rest.chars().any(|c| c.is_ascii_digit()))
     })

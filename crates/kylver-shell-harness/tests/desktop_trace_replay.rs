@@ -379,13 +379,33 @@ fn replays_cpu_monitor_history_pause_resume_and_unavailable() {
     );
 }
 
-fn cpu_monitor_trace() -> DesktopTrace {
-    let cpu_val = |pct: f64| {
+fn cpu_event(at_ms: u64, available: bool, pct: f64) -> TraceEvent {
+    let value = if available {
         DesktopValue::Record(BTreeMap::from([(
             "percent".to_owned(),
             DesktopValue::Number(pct),
         )]))
+    } else {
+        DesktopValue::Null
     };
+    TraceEvent::ServiceSample {
+        at_ms,
+        key: "cpu".to_owned(),
+        source: "system.cpu".to_owned(),
+        available,
+        value,
+    }
+}
+
+fn pause_event(at_ms: u64) -> TraceEvent {
+    TraceEvent::Activate {
+        at_ms,
+        node_key: "pause-btn".to_owned(),
+        tag: "Pause".to_owned(),
+    }
+}
+
+fn cpu_monitor_trace() -> DesktopTrace {
     DesktopTrace {
         version: TRACE_FORMAT_VERSION,
         plugin_id: "local.cpu-monitor".to_owned(),
@@ -398,44 +418,12 @@ fn cpu_monitor_trace() -> DesktopTrace {
         settings: BTreeMap::new(),
         initial_snapshots: BTreeMap::new(),
         events: vec![
-            TraceEvent::ServiceSample {
-                at_ms: 1_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: true,
-                value: cpu_val(44.0),
-            },
-            TraceEvent::ServiceSample {
-                at_ms: 65_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: true,
-                value: cpu_val(52.0),
-            },
-            TraceEvent::Activate {
-                at_ms: 66_000,
-                node_key: "pause-btn".to_owned(),
-                tag: "Pause".to_owned(),
-            },
-            TraceEvent::ServiceSample {
-                at_ms: 70_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: true,
-                value: cpu_val(99.0),
-            },
-            TraceEvent::Activate {
-                at_ms: 75_000,
-                node_key: "pause-btn".to_owned(),
-                tag: "Pause".to_owned(),
-            },
-            TraceEvent::ServiceSample {
-                at_ms: 76_000,
-                key: "cpu".to_owned(),
-                source: "system.cpu".to_owned(),
-                available: false,
-                value: DesktopValue::Null,
-            },
+            cpu_event(1_000, true, 44.0),
+            cpu_event(65_000, true, 52.0),
+            pause_event(66_000),
+            cpu_event(70_000, true, 99.0),
+            pause_event(75_000),
+            cpu_event(76_000, false, 0.0),
         ],
         steps: Vec::new(),
         blocked_external_effects: Vec::new(),
@@ -483,4 +471,32 @@ fn sanitizer_strips_paths_output_ids_permissions_and_live_data() {
         clean.get("plugin_id").and_then(|v| v.as_str()),
         Some("local.tide")
     );
+}
+
+#[test]
+fn sanitizer_redacts_extended_paths_and_embedded_output_ids() {
+    let samples = [
+        "/Users/bob/Desktop/widget",
+        "/proc/1234/environ",
+        "/sys/class/backlight",
+        "/nix/store/abc-kylver",
+        "~/.config/kylver",
+        r"C:\Users\bob\widget",
+        "E:/projects/kylver",
+        "disconnected DP-1",
+        "dp-1",
+        "output hdmi-a-2 ready",
+    ];
+    for sample in samples {
+        assert!(
+            kylver_shell_harness::desktop_trace::contains_sensitive_string(sample),
+            "expected `{sample}` to be detected as sensitive"
+        );
+    }
+    for clean in ["local.tide", "18:42:56", "Calm colors", "100%"] {
+        assert!(
+            !kylver_shell_harness::desktop_trace::contains_sensitive_string(clean),
+            "expected `{clean}` to be allowed"
+        );
+    }
 }

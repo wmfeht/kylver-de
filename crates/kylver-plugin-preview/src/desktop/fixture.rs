@@ -158,6 +158,17 @@ impl DesktopFixtureConfig {
         }
     }
 
+    pub fn merge_manifest(&mut self, manifest: &ExtensionManifest) {
+        for (k, v) in default_settings_from_manifest(manifest) {
+            self.settings.entry(k).or_insert(v);
+        }
+        let next_perms = default_permissions_from_manifest(manifest);
+        self.permissions.retain(|k, _| next_perms.contains_key(k));
+        for (k, v) in next_perms {
+            self.permissions.entry(k).or_insert(v);
+        }
+    }
+
     #[must_use]
     pub fn build_context(&self, req: ContextRequest<'_>) -> DesktopContext {
         let mut resolved = req.tokens.clone();

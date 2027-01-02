@@ -331,3 +331,158 @@ fn mesh_tile_cache_bounds_dimensions_and_reuses_identical_tiles() {
     assert!(cache.get_or_rasterize(req).is_some());
     assert_eq!(cache.raster_count(), 1);
 }
+
+#[test]
+fn step_one_message_and_advance_time_follow_aligned_deadlines() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_plugin(tmp.path(), TIDE_MANIFEST, TIDE_SCRIPT);
+
+    let mut host = DesktopPreviewHost::new(DesktopPreviewInit {
+        plugin_dir: tmp.path().to_path_buf(),
+        plugin_id: "local.tide".to_owned(),
+        tokens: SemanticTokens::dark_default(),
+        active_preset: "kylver-dark".to_owned(),
+        scale: 1.0,
+    });
+
+    assert_eq!(host.next_due_ms(), Some(1_000));
+    host.step_one_message().expect("step 1");
+    assert_eq!(host.now_ms(), 1_000);
+    assert_eq!(host.next_due_ms(), Some(1_900));
+    host.step_one_message().expect("step 2");
+    assert_eq!(host.now_ms(), 1_900);
+    assert_eq!(host.next_due_ms(), Some(2_000));
+    host.step_one_message().expect("step 3");
+    assert_eq!(host.now_ms(), 2_000);
+
+    let ticks_before = host
+        .timeline()
+        .iter()
+        .filter(|s| s.event_kind == "wall_clock_tick")
+        .count();
+    host.advance_time_ms(0).expect("zero advance");
+    assert_eq!(host.now_ms(), 2_000);
+    host.advance_time_ms(450).expect("sub-step advance");
+    assert_eq!(host.now_ms(), 2_450);
+    let ticks_after_sub = host
+        .timeline()
+        .iter()
+        .filter(|s| s.event_kind == "wall_clock_tick")
+        .count();
+    assert_eq!(ticks_before, ticks_after_sub);
+
+    host.advance_time_ms(3_000).expect("multi-step advance");
+    assert_eq!(host.now_ms(), 5_450);
+    let last = host.timeline().last().expect("last step");
+    assert_eq!(last.event_kind, "wall_clock_tick");
+    assert_eq!(last.skipped_samples, 2);
+}
+
+const TIMERS_MANIFEST: &str = r#"
+id = "local.timers"
+name = "Timers"
+version = "1.0.0"
+entry = "init.luau"
+kinds = ["desktop"]
+capabilities = ["ui", "timer", "config"]
+
+[desktop]
+api = 1
+preferred_size = [240, 120]
+min_size = [200, 100]
+
+[defaults]
+intensity = 0.8
+"#;
+
+const TIMERS_SCRIPT: &str = r##"
+local function init(_ctx)
+    return { every_count = 0, shots = 0 }, { { kind = "after", key = "boot", delay_ms = 500, tag = "Boot" } }
+end
+local function subscriptions(_m, _ctx)
+    return { { kind = "every", key = "poll", interval_ms = 1000, tag = "Poll" } }
+end
+local function update(m, msg, _ctx)
+    if msg.tag == "Boot" then
+        return { every_count = m.every_count, shots = m.shots + 1 }, {}
+    elseif msg.tag == "Poll" then
+        return { every_count = m.every_count + 1, shots = m.shots }, {}
+    end
+    return m, {}
+end
+local function view(m, ctx)
+    return {
+        kind = "scene", key = "root", box = { 0, 0, 240, 120 },
+        children = {
+            { kind = "text", key = "t", x = 10, y = 10, text = tostring(m.every_count) .. ":" .. tostring(m.shots), color = ctx.theme.text.strong },
+        },
+    }
+end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"##;
+
+#[test]
+fn advance_time_fires_every_and_one_shot_timers_and_reload_preserves_fixture() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_plugin(tmp.path(), TIMERS_MANIFEST, TIMERS_SCRIPT);
+
+    let mut host = DesktopPreviewHost::new(DesktopPreviewInit {
+        plugin_dir: tmp.path().to_path_buf(),
+        plugin_id: "local.timers".to_owned(),
+        tokens: SemanticTokens::dark_default(),
+        active_preset: "kylver-dark".to_owned(),
+        scale: 1.0,
+    });
+    assert_eq!(host.next_due_ms(), Some(500));
+    host.advance_time_ms(500).expect("fire one-shot");
+    let rec = host
+        .instance()
+        .expect("inst")
+        .model()
+        .as_record()
+        .expect("rec");
+    assert_eq!(rec.get("shots"), Some(&DesktopValue::Number(1.0)));
+    assert_eq!(rec.get("every_count"), Some(&DesktopValue::Number(0.0)));
+
+    host.advance_time_ms(600).expect("fire every");
+    let rec = host
+        .instance()
+        .expect("inst")
+        .model()
+        .as_record()
+        .expect("rec");
+    assert_eq!(rec.get("every_count"), Some(&DesktopValue::Number(1.0)));
+
+    host.set_wallpaper(kylver_plugin_preview::desktop::WallpaperBackdrop::Checker);
+    host.fixture
+        .settings
+        .insert("intensity".to_owned(), DesktopValue::Number(0.4));
+    let (diag, _msg) = host.reload(true);
+    assert!(diag.is_none());
+    assert_eq!(
+        host.fixture.wallpaper,
+        kylver_plugin_preview::desktop::WallpaperBackdrop::Checker
+    );
+    assert_eq!(
+        host.fixture.settings.get("intensity"),
+        Some(&DesktopValue::Number(0.4))
+    );
+}
+
+#[test]
+fn cli_rejects_unknown_wallpaper_and_helpers_build_real_shapes() {
+    let err = kylver_plugin_preview::cli::parse_cli(vec![
+        "/tmp/fake-plugin".to_owned(),
+        "--wallpaper".to_owned(),
+        "bogus".to_owned(),
+    ]);
+    assert!(err.is_err());
+
+    let _checker = kylver_plugin_preview::desktop::scene_view::checker_shape(64.0, 64.0);
+    let _poly = kylver_plugin_preview::desktop::scene_view::polyline_shape(
+        100.0,
+        100.0,
+        &[[0.0, 10.0], [50.0, 20.0], [100.0, 5.0]],
+        (rune::Color::srgba_u8(120, 200, 255, 255), 2.0),
+    );
+}

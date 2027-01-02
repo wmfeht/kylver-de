@@ -6,7 +6,8 @@ mod types;
 
 pub use replay::{
     build_trace_context, build_trace_theme, diff_model_keys, format_utc_clock,
-    replay_desktop_trace, replay_desktop_trace_with_permissions, scene_text_map, snapshot_tracks,
+    next_timer_deadline_ms, next_wall_clock_due_ms, replay_desktop_trace,
+    replay_desktop_trace_with_permissions, scene_text_map, snapshot_tracks,
     snapshot_tracks_with_prev,
 };
 pub use sanitize::{

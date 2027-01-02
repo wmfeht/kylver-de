@@ -28,7 +28,15 @@ pub fn try_parse_desktop_flag(
         "--freeze" => cfg.desktop_freeze = true,
         "--show-hit-regions" => cfg.desktop_show_hit_regions = true,
         "--show-mesh-points" => cfg.desktop_show_mesh_points = true,
-        "--wallpaper" => cfg.desktop_wallpaper = Some(need()?),
+        "--wallpaper" => {
+            let raw = need()?;
+            let wp = WallpaperBackdrop::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown --wallpaper `{raw}` (expected: midnight, dusk, light, checker, solid)"
+                )
+            })?;
+            cfg.desktop_wallpaper = Some(wp.as_str().to_owned());
+        }
         "--unix-time" => {
             let raw = need()?;
             cfg.desktop_unix_time = Some(

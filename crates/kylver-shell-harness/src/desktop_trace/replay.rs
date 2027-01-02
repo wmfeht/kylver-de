@@ -488,24 +488,56 @@ fn mesh_stop_reason(
     }
 }
 
+#[must_use]
+pub fn next_wall_clock_due_ms(now_ms: u64, step_ms: u64, anchor_ms: u64) -> u64 {
+    let step = step_ms.max(1);
+    let elapsed = now_ms.saturating_sub(anchor_ms);
+    anchor_ms.saturating_add((elapsed / step).saturating_add(1).saturating_mul(step))
+}
+
+#[must_use]
+pub fn next_timer_deadline_ms(inst: &DesktopWidgetInstance, now_ms: u64) -> Option<u64> {
+    let sub_due = inst
+        .subscriptions()
+        .values()
+        .filter_map(|s| match s.subscription {
+            DesktopSubscription::WallClock { step_ms, .. } => {
+                Some(next_wall_clock_due_ms(now_ms, step_ms, s.anchor_ms))
+            }
+            DesktopSubscription::Every { interval_ms, .. } => {
+                if s.next_due_ms > now_ms {
+                    Some(s.next_due_ms)
+                } else {
+                    Some(next_wall_clock_due_ms(now_ms, interval_ms, s.anchor_ms))
+                }
+            }
+            _ => None,
+        });
+    let shot_due = inst
+        .one_shots()
+        .values()
+        .map(|s| s.deadline_ms)
+        .filter(|&d| d > now_ms);
+    sub_due.chain(shot_due).min()
+}
+
 fn next_deadline(
     inst: &DesktopWidgetInstance,
     tracks: &SceneTrackState,
     now_ms: u64,
 ) -> Option<u64> {
-    let sub_due = inst
-        .subscriptions()
-        .values()
-        .filter(|s| s.subscription.is_timer())
-        .map(|s| s.next_due_ms);
-    let shot_due = inst.one_shots().values().map(|s| s.deadline_ms);
+    let timer_due = next_timer_deadline_ms(inst, now_ms);
     let track_due = tracks
         .opacity
         .values()
         .map(RetargetedTrack::deadline_ms)
         .chain(tracks.meshes.values().map(|t| t.deadline_ms()))
-        .filter(|&d| d > now_ms);
-    sub_due.chain(shot_due).chain(track_due).min()
+        .filter(|&d| d > now_ms)
+        .min();
+    match (timer_due, track_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn collect_scene_labels(

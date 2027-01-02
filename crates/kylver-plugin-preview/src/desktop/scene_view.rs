@@ -4,12 +4,15 @@ use kylver_core::desktop_widgets::color::Rgba;
 use kylver_core::desktop_widgets::mesh::MeshGrid;
 use kylver_kit::{IconName, KylverLook, icon_el};
 use kylver_luau::desktop::{
-    DesktopNode, DesktopNodeKind, DesktopPaint, DesktopScene, SceneTrackState,
+    DesktopNode, DesktopNodeKind, DesktopPaint, DesktopScene, SceneTrackState, StrokeSpec,
 };
-use rune::{Color, El, SurfaceFit, TextStyle, col, el, row, text};
+use kylver_shell_core::ComponentHost;
+use rune::{Color, El, Shape, SurfaceFit, TextStyle, canvas_with, col, el, row, text};
 
 use super::fixture::WallpaperBackdrop;
 use super::raster::{MeshTileCache, MeshTileRequest};
+
+const CHECKER_TILE_PX: f32 = 16.0;
 
 #[derive(Clone, Copy)]
 pub struct SceneRenderOpts<'a> {
@@ -36,16 +39,39 @@ pub fn wallpaper_backdrop_el(backdrop: WallpaperBackdrop, look: &KylverLook) -> 
 }
 
 fn checker_backdrop() -> El {
-    let dark = Color::srgba_u8(30, 36, 44, 255);
-    let light = Color::srgba_u8(46, 54, 66, 255);
-    el().key("desktop-wallpaper")
+    canvas_with(|[w, h], _scale| checker_shape(w, h))
+        .key("desktop-wallpaper")
         .w_full()
         .h_full()
-        .fill(dark)
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(50.0), Some(50.0))
-                .fill(light),
-        )
+        .fill(Color::srgba_u8(30, 36, 44, 255))
+}
+
+fn is_positive_canvas(w: f32, h: f32) -> bool {
+    w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+}
+
+#[must_use]
+pub fn checker_shape(w: f32, h: f32) -> Shape {
+    if !is_positive_canvas(w, h) {
+        return Shape::new();
+    }
+    let light = Color::srgba_u8(46, 54, 66, 255);
+    let mut shape = Shape::new().view_box(w, h);
+    let cols = (w / CHECKER_TILE_PX).ceil() as usize;
+    let rows = (h / CHECKER_TILE_PX).ceil() as usize;
+    for r in 0..rows {
+        let y0 = r as f32 * CHECKER_TILE_PX;
+        let y1 = (y0 + CHECKER_TILE_PX).min(h);
+        for c in 0..cols {
+            if (r + c).is_multiple_of(2) {
+                continue;
+            }
+            let x0 = c as f32 * CHECKER_TILE_PX;
+            let x1 = (x0 + CHECKER_TILE_PX).min(w);
+            shape = shape.fill(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]], light);
+        }
+    }
+    shape
 }
 
 #[must_use]
@@ -89,13 +115,20 @@ fn lower_node(node: &DesktopNode, opts: SceneRenderOpts<'_>) -> El {
         } => lower_flex_col(node, (*gap, *padding), children, opts),
         _ => lower_leaf_node(node, opacity, opts),
     };
-    if opacity < 0.999 && !matches!(node.kind, DesktopNodeKind::Circle { .. }) {
+    if opacity < 0.999 && !opacity_applied_in_leaf(&node.kind) {
         elem = elem.opacity(opacity);
     }
     if node.clip {
         elem = elem.clip_rounded(0.0);
     }
     elem
+}
+
+fn opacity_applied_in_leaf(kind: &DesktopNodeKind) -> bool {
+    matches!(
+        kind,
+        DesktopNodeKind::Circle { .. } | DesktopNodeKind::Rect { .. }
+    )
 }
 
 fn lower_flex_row(
@@ -133,7 +166,7 @@ fn lower_flex_col(
 fn lower_leaf_node(node: &DesktopNode, opacity: f32, opts: SceneRenderOpts<'_>) -> El {
     match &node.kind {
         DesktopNodeKind::Rect { radius, fill, .. } => {
-            lower_rect(node, *radius, fill.as_ref(), opts)
+            lower_rect(node, (*radius, opacity), fill.as_ref(), opts)
         }
         DesktopNodeKind::Circle {
             cx, cy, r, fill, ..
@@ -178,8 +211,15 @@ fn lower_leaf_node(node: &DesktopNode, opacity: f32, opts: SceneRenderOpts<'_>) 
             .absolute(*x - *size * 0.5, *y - *size * 0.5)
             .size(*size, *size)
             .child(icon_el(map_icon(name), *size, to_rune_color(*color))),
-        DesktopNodeKind::Button { label, pressed, .. } => lower_button(node, label, *pressed, opts),
-        DesktopNodeKind::Polyline { points, .. } => lower_polyline(node, points, opts.look),
+        DesktopNodeKind::Button {
+            label,
+            pressed,
+            disabled,
+            ..
+        } => lower_button(node, label, (*pressed, *disabled), opts),
+        DesktopNodeKind::Polyline { points, stroke, .. } => {
+            lower_polyline(&node.key, points, stroke.as_ref(), opts.look)
+        }
         DesktopNodeKind::Arc { cx, cy, r, .. } => el()
             .key(node.key.clone())
             .absolute(*cx - *r, *cy - *r)
@@ -198,42 +238,57 @@ fn lower_container(node: &DesktopNode, children: &[DesktopNode], opts: SceneRend
     box_el
 }
 
+fn apply_opt_opacity(el: El, opacity: f32) -> El {
+    if opacity < 0.999 {
+        el.opacity(opacity)
+    } else {
+        el
+    }
+}
+
 fn lower_rect(
     node: &DesktopNode,
-    radius: f32,
+    style: (f32, f32),
     fill: Option<&DesktopPaint>,
     opts: SceneRenderOpts<'_>,
 ) -> El {
+    let (radius, opacity) = style;
     let box_rect = node.box_rect.unwrap_or([0.0, 0.0, 64.0, 64.0]);
-    let mut rect_el = apply_box(el().key(node.key.clone()), Some(box_rect)).radius(radius);
-    if let Some(paint) = fill {
-        match paint {
-            DesktopPaint::Solid(c) => rect_el = rect_el.fill(to_rune_color(*c)),
-            DesktopPaint::Mesh(grid) => {
-                let sampled = sampled_mesh(&node.key, grid, opts);
-                let req = MeshTileRequest {
-                    grid: &sampled,
-                    logical_size: (box_rect[2], box_rect[3]),
-                    scale: opts.scale,
-                    opacity: node.opacity,
-                    circle_mask: false,
-                };
-                if let Some(px) = opts.cache.get_or_rasterize(req) {
-                    rect_el = rect_el
-                        .clip_rounded(radius)
-                        .pixels_fit(&px, SurfaceFit::Stretch);
-                }
-            }
-            DesktopPaint::Linear { stops, .. }
-            | DesktopPaint::Radial { stops, .. }
-            | DesktopPaint::Conic { stops, .. } => {
-                if let Some(first) = stops.first() {
-                    rect_el = rect_el.fill(to_rune_color(first.color));
-                }
-            }
-        }
+    let rect_el = apply_box(el().key(node.key.clone()), Some(box_rect)).radius(radius);
+    let Some(paint) = fill else {
+        return apply_opt_opacity(rect_el, opacity);
+    };
+    if let DesktopPaint::Mesh(grid) = paint {
+        let sampled = sampled_mesh(&node.key, grid, opts);
+        let req = MeshTileRequest {
+            grid: &sampled,
+            logical_size: (box_rect[2], box_rect[3]),
+            scale: opts.scale,
+            opacity,
+            circle_mask: false,
+        };
+        return if let Some(px) = opts.cache.get_or_rasterize(req) {
+            rect_el
+                .clip_rounded(radius)
+                .pixels_fit(&px, SurfaceFit::Stretch)
+        } else {
+            rect_el
+        };
     }
-    rect_el
+    match paint_fallback_color(paint) {
+        Some(c) => apply_opt_opacity(rect_el.fill(c), opacity),
+        None => rect_el,
+    }
+}
+
+fn paint_fallback_color(paint: &DesktopPaint) -> Option<Color> {
+    match paint {
+        DesktopPaint::Solid(c) => Some(to_rune_color(*c)),
+        DesktopPaint::Linear { stops, .. }
+        | DesktopPaint::Radial { stops, .. }
+        | DesktopPaint::Conic { stops, .. } => stops.first().map(|s| to_rune_color(s.color)),
+        DesktopPaint::Mesh(_) => None,
+    }
 }
 
 struct CircleDraw<'a> {
@@ -319,34 +374,97 @@ fn lower_text(key: &str, draw: TextDraw<'_>, look: &KylverLook) -> El {
         )
 }
 
-fn lower_button(node: &DesktopNode, label: &str, pressed: bool, opts: SceneRenderOpts<'_>) -> El {
+fn lower_button(
+    node: &DesktopNode,
+    label: &str,
+    state: (bool, bool),
+    opts: SceneRenderOpts<'_>,
+) -> El {
+    let (pressed, disabled) = state;
     let r = node.box_rect.unwrap_or([0.0, 0.0, 64.0, 32.0]);
     let mut btn = el()
         .key(node.key.clone())
         .role("button")
         .label(label)
-        .focusable(true)
+        .focusable(!disabled)
         .absolute(r[0], r[1])
         .size(r[2].max(24.0), r[3].max(24.0))
         .radius(opts.look.kit.radius.md);
     if pressed {
         btn = btn.border(1.0, opts.look.kit.alpha(opts.look.border_accent, 0.45));
     }
+    if !disabled {
+        let node_key = node.key.clone();
+        btn = btn.on_press(move |host: &mut ComponentHost| {
+            let args = [node_key.clone()];
+            let _ = host
+                .component
+                .on_command("desktop_activate", &args, &host.dispatcher);
+        });
+    }
     btn
 }
 
-fn lower_polyline(node: &DesktopNode, points: &[[f32; 2]], look: &KylverLook) -> El {
-    let mut container = el().key(node.key.clone()).w_full().h_full();
-    for (idx, p) in points.iter().enumerate() {
-        container = container.child(
-            el().key(format!("{}-pt-{idx}", node.key))
-                .absolute(p[0] - 2.0, p[1] - 2.0)
-                .size(4.0, 4.0)
-                .radius(2.0)
-                .fill(look.accent),
+fn lower_polyline(
+    key: &str,
+    points: &[[f32; 2]],
+    stroke: Option<&StrokeSpec>,
+    look: &KylverLook,
+) -> El {
+    let color = stroke
+        .and_then(|s| paint_fallback_color(&s.color))
+        .unwrap_or(look.accent);
+    let width = stroke.map_or(2.0, |s| s.width.max(1.0));
+    let pts = points.to_vec();
+    canvas_with(move |[w, h], _scale| polyline_shape(w, h, &pts, (color, width)))
+        .key(key.to_owned())
+        .w_full()
+        .h_full()
+}
+
+#[must_use]
+pub fn polyline_shape(w: f32, h: f32, points: &[[f32; 2]], stroke: (Color, f32)) -> Shape {
+    if !is_positive_canvas(w, h) || points.is_empty() {
+        return Shape::new();
+    }
+    let (color, width) = stroke;
+    let half = width * 0.5;
+    let mut shape = Shape::new().view_box(w, h);
+    if points.len() == 1 {
+        let [px, py] = points[0];
+        return shape.fill(
+            vec![
+                [px - half, py - half],
+                [px + half, py - half],
+                [px + half, py + half],
+                [px - half, py + half],
+            ],
+            color,
         );
     }
-    container
+    for seg in points.windows(2) {
+        if let Some(quad) = segment_quad(seg[0], seg[1], half) {
+            shape = shape.fill(quad, color);
+        }
+    }
+    shape
+}
+
+fn segment_quad(a: [f32; 2], b: [f32; 2], half: f32) -> Option<Vec<[f32; 2]>> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() || len <= 1e-4 {
+        return None;
+    }
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    Some(vec![
+        [a[0] + nx, a[1] + ny],
+        [b[0] + nx, b[1] + ny],
+        [b[0] - nx, b[1] - ny],
+        [a[0] - nx, a[1] - ny],
+    ])
 }
 
 fn add_hit_region_overlays(mut stage: El, scene: &DesktopScene, look: &KylverLook) -> El {
@@ -456,5 +574,30 @@ fn map_icon(name: &str) -> IconName {
         "refresh" => IconName::Refresh,
         "warning" => IconName::Warning,
         _ => IconName::Code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_opacity_flag_prevents_double_opacity_on_rects_and_circles() {
+        let rect_kind = DesktopNodeKind::Rect {
+            radius: 4.0,
+            fill: None,
+            stroke: None,
+        };
+        let circle_kind = DesktopNodeKind::Circle {
+            cx: 10.0,
+            cy: 10.0,
+            r: 10.0,
+            fill: None,
+            stroke: None,
+        };
+        assert!(opacity_applied_in_leaf(&rect_kind));
+        assert!(opacity_applied_in_leaf(&circle_kind));
+        assert!(segment_quad([0.0, 0.0], [10.0, 0.0], 1.0).is_some());
+        assert!(segment_quad([5.0, 5.0], [5.0, 5.0], 1.0).is_none());
     }
 }

@@ -416,69 +416,69 @@ fn chrome_stage_view(
         )
 }
 
-fn add_hit_zone_overlays(mut mockup: El, snap: &ChromePreviewSnapshot, look: &KylverLook) -> El {
-    let overlay_box = |key: String, x: f32, y: f32, w: f32, h: f32, color: Color| {
-        el().key(key)
-            .absolute(x, y)
-            .size(w.max(1.0), h.max(1.0))
-            .fill(look.kit.alpha(color, 0.14))
-            .border(1.0, color)
-    };
-
+fn add_hit_zone_overlays(mockup: El, snap: &ChromePreviewSnapshot, look: &KylverLook) -> El {
     match snap.spec.chrome_mode {
-        ChromeMode::Titlebar => {
-            let tr = snap.titlebar_layout.title_rect;
-            if tr.width > 0.0 && tr.height > 0.0 {
-                mockup = mockup.child(overlay_box(
-                    "hit-zone-titlebar-drag".to_owned(),
-                    tr.x,
-                    tr.y,
-                    tr.width,
-                    tr.height,
-                    look.accent,
-                ));
-            }
-            for slot in &snap.titlebar_layout.buttons {
-                let color = if slot.kind == kylver_core::TitlebarButton::Close {
-                    look.border_danger
-                } else {
-                    look.text_success
-                };
-                mockup = mockup.child(overlay_box(
-                    format!("hit-zone-btn-{:?}", slot.kind),
-                    slot.rect.x,
-                    slot.rect.y,
-                    slot.rect.width,
-                    slot.rect.height,
-                    color,
-                ));
-            }
-        }
-        ChromeMode::TabStrip => {
-            for slot in &snap.tab_slots {
-                mockup = mockup.child(overlay_box(
-                    format!("hit-zone-tab-{}", slot.index),
-                    slot.rect.x,
-                    slot.rect.y,
-                    slot.rect.width,
-                    slot.rect.height,
-                    look.accent,
-                ));
-                if let Some(close) = slot.close_button {
-                    mockup = mockup.child(overlay_box(
-                        format!("hit-zone-tab-close-{}", slot.index),
-                        close.x,
-                        close.y,
-                        close.width,
-                        close.height,
-                        look.border_danger,
-                    ));
-                }
-            }
-        }
-        ChromeMode::None => {}
+        ChromeMode::Titlebar => add_titlebar_hit_overlays(mockup, snap, look),
+        ChromeMode::TabStrip => add_tab_hit_overlays(mockup, snap, look),
+        ChromeMode::None => mockup,
     }
+}
 
+fn overlay_box(key: String, rect: (f32, f32, f32, f32), color: Color, look: &KylverLook) -> El {
+    el().key(key)
+        .absolute(rect.0, rect.1)
+        .size(rect.2.max(1.0), rect.3.max(1.0))
+        .fill(look.kit.alpha(color, 0.14))
+        .border(1.0, color)
+}
+
+fn add_titlebar_hit_overlays(
+    mut mockup: El,
+    snap: &ChromePreviewSnapshot,
+    look: &KylverLook,
+) -> El {
+    let tr = snap.titlebar_layout.title_rect;
+    if tr.width > 0.0 && tr.height > 0.0 {
+        mockup = mockup.child(overlay_box(
+            "hit-zone-titlebar-drag".to_owned(),
+            (tr.x, tr.y, tr.width, tr.height),
+            look.accent,
+            look,
+        ));
+    }
+    for slot in &snap.titlebar_layout.buttons {
+        let color = if slot.kind == kylver_core::TitlebarButton::Close {
+            look.border_danger
+        } else {
+            look.text_success
+        };
+        mockup = mockup.child(overlay_box(
+            format!("hit-zone-btn-{:?}", slot.kind),
+            (slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height),
+            color,
+            look,
+        ));
+    }
+    mockup
+}
+
+fn add_tab_hit_overlays(mut mockup: El, snap: &ChromePreviewSnapshot, look: &KylverLook) -> El {
+    for slot in &snap.tab_slots {
+        mockup = mockup.child(overlay_box(
+            format!("hit-zone-tab-{}", slot.index),
+            (slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height),
+            look.accent,
+            look,
+        ));
+        if let Some(close) = slot.close_button {
+            mockup = mockup.child(overlay_box(
+                format!("hit-zone-tab-close-{}", slot.index),
+                (close.x, close.y, close.width, close.height),
+                look.border_danger,
+                look,
+            ));
+        }
+    }
     mockup
 }
 

@@ -128,6 +128,7 @@ fn inspector_permissions(host: &DesktopPreviewHost, look: &KylverLook) -> El {
                 .items_center()
                 .radius(look.kit.radius.sm)
                 .fill(look.bg_elevated)
+                .hover_fill(look.kit.c.hover)
                 .border(1.0, look.border_subtle)
                 .focus_ring(2.0, 1.0, look.border_accent)
                 .on_press(move |h: &mut ComponentHost| {

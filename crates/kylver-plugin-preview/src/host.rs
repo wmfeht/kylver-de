@@ -136,58 +136,50 @@ impl PreviewApp {
     }
 
     fn execute_effect(&mut self, effect: PreviewEffect) {
-        if matches!(
-            effect,
-            PreviewEffect::DesktopStep
-                | PreviewEffect::DesktopAdvanceMs(_)
-                | PreviewEffect::DesktopSetFrozen(_)
-                | PreviewEffect::DesktopCycleWallpaper
-                | PreviewEffect::DesktopCyclePermission(_)
-                | PreviewEffect::DesktopExportTrace
-        ) {
-            if let PreviewBackend::Desktop(desktop) = &mut self.backend {
-                execute_desktop_effect(desktop, &mut self.ui, effect);
-            }
-            return;
-        }
         match effect {
-            PreviewEffect::ApplyFixture(profile) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let diag = ext.apply_fixture_and_overlay(profile, &self.ui);
-                    self.ui.diagnostic = diag;
-                }
-            }
+            PreviewEffect::DesktopStep
+            | PreviewEffect::DesktopAdvanceMs(_)
+            | PreviewEffect::DesktopSetFrozen(_)
+            | PreviewEffect::DesktopCycleWallpaper
+            | PreviewEffect::DesktopCyclePermission(_)
+            | PreviewEffect::DesktopExportTrace => self.execute_desktop(effect),
             PreviewEffect::ApplyTheme { preset, tone } => self.apply_theme(preset, tone),
             PreviewEffect::ApplyScale(scale) => self.apply_scale(scale),
+            PreviewEffect::ReloadPlugin => self.reload_all(),
+            other => self.execute_extension_effect(other),
+        }
+    }
+
+    fn execute_desktop(&mut self, effect: PreviewEffect) {
+        if let PreviewBackend::Desktop(desktop) = &mut self.backend {
+            execute_desktop_effect(desktop, &mut self.ui, effect);
+        }
+    }
+
+    fn execute_extension_effect(&mut self, effect: PreviewEffect) {
+        let PreviewBackend::Extension(ext) = &mut self.backend else {
+            return;
+        };
+        match effect {
+            PreviewEffect::ApplyFixture(profile) => {
+                self.ui.diagnostic = ext.apply_fixture_and_overlay(profile, &self.ui);
+            }
             PreviewEffect::ApplyBarConfig {
                 edge,
                 floating,
                 background,
                 bar_scale,
-            } => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.apply_bar_config(edge, floating, background, bar_scale);
-                }
-            }
-            PreviewEffect::SyncPanelOpen(open) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    ext.set_panel_open(open, &self.ui);
-                }
-            }
+            } => ext.apply_bar_config(edge, floating, background, bar_scale),
+            PreviewEffect::SyncPanelOpen(open) => ext.set_panel_open(open, &self.ui),
             PreviewEffect::SyncModalOpen(open) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let _ = ext.set_modal_open(open);
-                }
+                let _ = ext.set_modal_open(open);
             }
             PreviewEffect::DeliverEvent(ev) => {
-                if let PreviewBackend::Extension(ext) = &mut self.backend {
-                    let _ = ext.deliver_event(&ev.topic, ev.payload);
-                    if let Some(d) = ext.diagnostic().cloned() {
-                        self.ui.diagnostic = Some(d);
-                    }
+                let _ = ext.deliver_event(&ev.topic, ev.payload);
+                if let Some(d) = ext.diagnostic().cloned() {
+                    self.ui.diagnostic = Some(d);
                 }
             }
-            PreviewEffect::ReloadPlugin => self.reload_all(),
             _ => {}
         }
     }
