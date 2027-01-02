@@ -15,7 +15,8 @@ use super::instance_reconcile::{
 };
 use super::instance_types::{
     ActiveRequest, CorrelationId, DesktopClock, DesktopContext, FAULT_QUARANTINE_LIMIT,
-    FAULT_QUARANTINE_WINDOW_MS, OneShotTimer, QueuedEvent, ReconciledSubscription, TurnOutcome,
+    FAULT_QUARANTINE_WINDOW_MS, MAX_QUEUE_CAPACITY, OneShotTimer, QueuedEvent,
+    ReconciledSubscription, TurnOutcome,
 };
 use super::sandbox::DesktopModuleBundle;
 use super::scene::{DesktopScene, validate_scene};
@@ -226,6 +227,11 @@ impl DesktopWidgetInstance {
         self.queue.len()
     }
 
+    #[must_use]
+    pub fn dispatched_one_shot_count(&self) -> usize {
+        self.dispatched_one_shots.len()
+    }
+
     pub fn clear_quarantine(&mut self) {
         self.quarantined = false;
         self.fault_timestamps_ms.clear();
@@ -233,7 +239,52 @@ impl DesktopWidgetInstance {
     }
 
     pub fn enqueue(&mut self, event: QueuedEvent) -> Result<(), String> {
-        enqueue_bounded(&mut self.queue, event)
+        let evicted = enqueue_bounded(&mut self.queue, event)?;
+        self.handle_evicted_event(evicted);
+        Ok(())
+    }
+
+    fn handle_evicted_event(&mut self, evicted: Option<QueuedEvent>) {
+        if let Some(QueuedEvent::OneShot { key, revision, .. }) = evicted {
+            self.remove_dispatched_if_match(&key, revision);
+        }
+    }
+
+    fn remove_dispatched_if_match(&mut self, key: &str, rev: u64) {
+        if self
+            .dispatched_one_shots
+            .get(key)
+            .is_some_and(|d| d.generation == self.generation && d.revision == rev)
+        {
+            self.dispatched_one_shots.remove(key);
+        }
+    }
+
+    fn record_dispatched_one_shot(&mut self, key: String, revision: u64, tag: String) {
+        let needs_evict = !self.dispatched_one_shots.contains_key(&key)
+            && self.dispatched_one_shots.len() >= MAX_QUEUE_CAPACITY;
+        if needs_evict {
+            self.evict_oldest_dispatched();
+        }
+        self.dispatched_one_shots.insert(
+            key,
+            DispatchedOneShot {
+                generation: self.generation,
+                revision,
+                tag,
+            },
+        );
+    }
+
+    fn evict_oldest_dispatched(&mut self) {
+        let oldest = self
+            .dispatched_one_shots
+            .iter()
+            .min_by_key(|(_, entry)| entry.revision)
+            .map(|(k, _)| k.clone());
+        if let Some(oldest_key) = oldest {
+            self.dispatched_one_shots.remove(&oldest_key);
+        }
     }
 
     pub fn drain_next(&mut self, now_ms: u64) -> Option<Result<TurnOutcome, LuauError>> {
@@ -241,7 +292,17 @@ impl DesktopWidgetInstance {
             return None;
         }
         let event = self.queue.pop_front()?;
-        Some(self.process_event(event, now_ms))
+        let one_shot_meta = match &event {
+            QueuedEvent::OneShot { key, revision, .. } => Some((key.clone(), *revision)),
+            _ => None,
+        };
+        let res = self.process_event(event, now_ms);
+        if res.is_err()
+            && let Some((key, rev)) = one_shot_meta
+        {
+            self.remove_dispatched_if_match(&key, rev);
+        }
+        Some(res)
     }
 
     pub fn dispatch_event(
@@ -301,16 +362,10 @@ impl DesktopWidgetInstance {
                 revision: shot.revision,
                 tag: shot.tag.clone(),
             };
-            if enqueue_bounded(&mut self.queue, ev).is_ok() {
+            if let Ok(evicted) = enqueue_bounded(&mut self.queue, ev) {
+                self.handle_evicted_event(evicted);
                 self.one_shots.remove(&key);
-                self.dispatched_one_shots.insert(
-                    key,
-                    DispatchedOneShot {
-                        generation: self.generation,
-                        revision: shot.revision,
-                        tag: shot.tag,
-                    },
-                );
+                self.record_dispatched_one_shot(key, shot.revision, shot.tag);
             }
         }
     }
@@ -355,14 +410,7 @@ impl DesktopWidgetInstance {
             .into_iter()
             .filter_map(|key| {
                 self.one_shots.remove(&key).map(|shot| {
-                    self.dispatched_one_shots.insert(
-                        key,
-                        DispatchedOneShot {
-                            generation: self.generation,
-                            revision: shot.revision,
-                            tag: shot.tag.clone(),
-                        },
-                    );
+                    self.record_dispatched_one_shot(key, shot.revision, shot.tag.clone());
                     QueuedEvent::OneShot {
                         key: shot.key,
                         revision: shot.revision,
@@ -506,13 +554,7 @@ impl DesktopWidgetInstance {
         if self.one_shots.get(key).is_some_and(|s| s.revision == rev) {
             self.one_shots.remove(key);
         }
-        if self
-            .dispatched_one_shots
-            .get(key)
-            .is_some_and(|d| d.generation == self.generation && d.revision == rev)
-        {
-            self.dispatched_one_shots.remove(key);
-        }
+        self.remove_dispatched_if_match(key, rev);
     }
 
     fn process_context_refresh(

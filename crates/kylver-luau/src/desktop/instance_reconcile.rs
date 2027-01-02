@@ -8,13 +8,13 @@ use super::subscription::{DesktopSubscription, MAX_FRAME_DT_MS, NORMAL_FRAME_HZ_
 pub(super) fn enqueue_bounded(
     queue: &mut VecDeque<QueuedEvent>,
     event: QueuedEvent,
-) -> Result<(), String> {
+) -> Result<Option<QueuedEvent>, String> {
     if try_coalesce_replaceable(queue, &event) {
-        return Ok(());
+        return Ok(None);
     }
     if queue.len() < MAX_QUEUE_CAPACITY {
         queue.push_back(event);
-        return Ok(());
+        return Ok(None);
     }
     evict_and_push(queue, event)
 }
@@ -40,21 +40,24 @@ fn try_coalesce_replaceable(queue: &mut VecDeque<QueuedEvent>, event: &QueuedEve
     true
 }
 
-fn evict_and_push(queue: &mut VecDeque<QueuedEvent>, event: QueuedEvent) -> Result<(), String> {
+fn evict_and_push(
+    queue: &mut VecDeque<QueuedEvent>,
+    event: QueuedEvent,
+) -> Result<Option<QueuedEvent>, String> {
     if let Some(drop_idx) = queue
         .iter()
         .position(|existing| existing.replaceable_key().is_some())
     {
-        queue.remove(drop_idx);
+        let evicted = queue.remove(drop_idx);
         queue.push_back(event);
-        return Ok(());
+        return Ok(evicted);
     }
     if event.is_discrete_release()
         && let Some(drop_idx) = queue.iter().position(|e| !e.is_discrete_release())
     {
-        queue.remove(drop_idx);
+        let evicted = queue.remove(drop_idx);
         queue.push_back(event);
-        return Ok(());
+        return Ok(evicted);
     }
     Err("desktop widget message queue overflow (capacity 32)".to_owned())
 }

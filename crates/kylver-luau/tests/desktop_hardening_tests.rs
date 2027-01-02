@@ -518,3 +518,151 @@ fn stale_one_shot_rejected_and_paired_after_cancel_at_limit_succeeds() {
         Some(0.0)
     );
 }
+
+const ONESHOT_LIFECYCLE_SCRIPT: &str = r#"
+local function init()
+    return { shots = 0, seq = 0, last = "" }, { { kind = "after", key = "s1", delay_ms = 50, tag = "Go" } }
+end
+local function subscriptions() return {} end
+local function update(m, msg)
+    if msg.tag == "Cancel" then
+        return m, { { kind = "cancel", key = "s1" } }
+    elseif msg.tag == "AfterThenCancel" then
+        return m, { { kind = "after", key = "x", delay_ms = 100, tag = "X" }, { kind = "cancel", key = "x" } }
+    elseif msg.tag == "CancelThenAfter" then
+        return m, { { kind = "cancel", key = "x" }, { kind = "after", key = "x", delay_ms = 100, tag = "X2" } }
+    elseif msg.tag == "ArmFail" then
+        return m, { { kind = "after", key = "f", delay_ms = 50, tag = "Fail" } }
+    elseif msg.tag == "Fail" then
+        error("boom")
+    elseif msg.tag == "ArmMany" then
+        return { shots = m.shots, seq = m.seq + 1, last = m.last },
+               { { kind = "after", key = "k" .. tostring(m.seq), delay_ms = 50, tag = "Go" } }
+    end
+    return { shots = m.shots + 1, seq = m.seq, last = msg.tag }, {}
+end
+local function view()
+    local btns = {
+        { kind = "button", key = "cancel", box = { 0, 0, 20, 20 }, label = "C", on_activate = { tag = "Cancel" } },
+        { kind = "button", key = "ac", box = { 20, 0, 20, 20 }, label = "AC", on_activate = { tag = "AfterThenCancel" } },
+        { kind = "button", key = "ca", box = { 40, 0, 20, 20 }, label = "CA", on_activate = { tag = "CancelThenAfter" } },
+        { kind = "button", key = "af", box = { 60, 0, 20, 20 }, label = "AF", on_activate = { tag = "ArmFail" } },
+        { kind = "button", key = "am", box = { 80, 0, 20, 20 }, label = "AM", on_activate = { tag = "ArmMany" } },
+    }
+    return { kind = "scene", key = "root", box = { 0, 0, 100, 100 }, children = btns }
+end
+return { init = init, subscriptions = subscriptions, update = update, view = view }
+"#;
+
+fn activate(inst: &mut DesktopWidgetInstance, key: &str, tag: &str, now_ms: u64) {
+    inst.dispatch_event(
+        QueuedEvent::Activate {
+            node_key: key.into(),
+            tag: tag.into(),
+        },
+        now_ms,
+    )
+    .expect("activate");
+}
+
+fn shots_count(inst: &DesktopWidgetInstance) -> Option<f64> {
+    inst.model()
+        .as_record()
+        .and_then(|m| m.get("shots"))
+        .and_then(DesktopValue::as_f64)
+}
+
+#[test]
+fn one_shot_once_cancel_reload_and_last_write_wins() {
+    let b =
+        DesktopModuleBundle::compile_from_source("test.os2", ONESHOT_LIFECYCLE_SCRIPT).expect("c");
+    let (mut inst, _) =
+        DesktopWidgetInstance::mount("o2", b.clone(), test_ctx(0, "0"), 0).expect("m");
+
+    let fired = inst.fire_due_one_shots(60);
+    assert_eq!(fired.len(), 1);
+    inst.dispatch_event(fired[0].clone(), 65).expect("once");
+    inst.dispatch_event(fired[0].clone(), 66)
+        .expect("dup ignored");
+    assert_eq!(shots_count(&inst), Some(1.0));
+    assert_eq!(inst.dispatched_one_shot_count(), 0);
+
+    activate(&mut inst, "ca", "CancelThenAfter", 70);
+    let rev1 = inst.one_shots().get("x").expect("x").revision;
+    activate(&mut inst, "ca", "CancelThenAfter", 71);
+    assert!(inst.one_shots().get("x").expect("x").revision > rev1);
+    activate(&mut inst, "ac", "AfterThenCancel", 72);
+    assert!(!inst.one_shots().contains_key("x"));
+
+    activate(&mut inst, "ca", "CancelThenAfter", 75);
+    let fired_c = inst.fire_due_one_shots(200);
+    activate(&mut inst, "cancel", "Cancel", 205);
+    inst.reload_candidate(b, None, 210).expect("reload");
+    inst.dispatch_event(fired_c[0].clone(), 220)
+        .expect("old gen ignored");
+    assert_eq!(shots_count(&inst), Some(0.0));
+}
+
+#[test]
+fn cancel_invalidates_already_dispatched_one_shot() {
+    let b = DesktopModuleBundle::compile_from_source("test.os_cancel", ONESHOT_LIFECYCLE_SCRIPT)
+        .expect("c");
+    let (mut inst, _) = DesktopWidgetInstance::mount("oc", b, test_ctx(0, "0"), 0).expect("m");
+    let fired = inst.fire_due_one_shots(60);
+    assert_eq!(inst.dispatched_one_shot_count(), 1);
+    activate(&mut inst, "cancel", "Cancel", 65);
+    assert_eq!(inst.dispatched_one_shot_count(), 0);
+    inst.dispatch_event(fired[0].clone(), 70)
+        .expect("canceled ignored");
+    assert_eq!(shots_count(&inst), Some(0.0));
+}
+
+#[test]
+fn one_shot_retry_drain_drop_eviction_and_cap() {
+    let b =
+        DesktopModuleBundle::compile_from_source("test.os3", ONESHOT_LIFECYCLE_SCRIPT).expect("c");
+    let (mut inst, _) = DesktopWidgetInstance::mount("o3", b, test_ctx(0, "0"), 0).expect("m");
+
+    activate(&mut inst, "cancel", "Cancel", 5);
+    activate(&mut inst, "af", "ArmFail", 10);
+    let fail_ev = inst.fire_due_one_shots(100).pop().expect("fail ev");
+    assert!(inst.dispatch_event(fail_ev.clone(), 110).is_err());
+    assert_eq!(inst.dispatched_one_shot_count(), 1);
+    inst.enqueue(fail_ev).expect("re-enqueue");
+    assert!(inst.drain_next(120).expect("drained").is_err());
+    assert_eq!(inst.dispatched_one_shot_count(), 0);
+
+    for i in 0..40u64 {
+        activate(&mut inst, "am", "ArmMany", 200 + i * 10);
+        let _ = inst.fire_due_one_shots(300 + i * 10);
+        assert!(inst.dispatched_one_shot_count() <= 32);
+    }
+    assert_eq!(inst.dispatched_one_shot_count(), 32);
+}
+
+#[test]
+fn evicted_one_shot_clears_dispatched_entry() {
+    let b =
+        DesktopModuleBundle::compile_from_source("test.os4", ONESHOT_LIFECYCLE_SCRIPT).expect("c");
+    let (mut inst, _) = DesktopWidgetInstance::mount("o4", b, test_ctx(0, "0"), 0).expect("m");
+    let shot = inst.fire_due_one_shots(60).pop().expect("shot");
+    inst.enqueue(shot).expect("enqueue shot");
+    assert_eq!(inst.dispatched_one_shot_count(), 1);
+    for i in 0..31u64 {
+        inst.enqueue(QueuedEvent::Activate {
+            node_key: "cancel".into(),
+            tag: "Cancel".into(),
+        })
+        .expect("fill queue");
+        let _ = i;
+    }
+    inst.enqueue(QueuedEvent::PointerDiscrete {
+        key: "p".into(),
+        revision: 1,
+        kind: "release",
+        x: 0.0,
+        y: 0.0,
+    })
+    .expect("release evicts shot");
+    assert_eq!(inst.dispatched_one_shot_count(), 0);
+}
