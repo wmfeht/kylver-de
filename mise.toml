@@ -148,7 +148,7 @@ tear test --host "${target_dir}/debug/kylver-tear-compositor" "$@"
 '''
 
 [tasks.test-tear-wayland-core]
-description = "Run Tear model-based test suite across core Wayland shell, seat, security-context, and shell-protocol state machines"
+description = "Run Tear model-based test suite across core Wayland shell, seat, security-context, shell-protocol, output/color, presentation/syncobj, and frame-pacing state machines"
 raw_args = true
 run = '''
 #!/usr/bin/env bash

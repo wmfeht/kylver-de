@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use kylver_services::launcher::{PinEntry, PinStore, PinTarget};
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 use tempfile::TempDir;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -259,7 +260,7 @@ impl Host for PinHost {
     }
 }
 
-pub struct LauncherPinsTest;
+pub struct PinsPart;
 
 fn child_choices(
     out: &mut Vec<Choice<PinAction>>,
@@ -349,34 +350,17 @@ fn check_lookup(s: &PinStore, seen_items: &BTreeSet<String>) -> Result<(), Failu
     Ok(())
 }
 
-impl Test for LauncherPinsTest {
-    type State = ();
-    type Action = PinAction;
+impl Part for PinsPart {
+    type Host = PinHost;
+    const HOST: &'static str = "pins";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "launcher-pins".to_owned(),
-            description: Some(
-                "PinStore folders, reordering, filing, and TOML persistence".to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["pins".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> PinHost {
+        PinHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("pins", PinHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<PinAction>> {
-        let store = &w.app::<PinApp>("pins").store;
+    fn choices(&self, app: &PinApp) -> Vec<Choice<PinAction>> {
+        let store = &app.store;
         let entries = store.entries();
 
         let mut out = vec![
@@ -435,13 +419,7 @@ impl Test for LauncherPinsTest {
         out
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: PinAction) -> Result<(), Failure> {
-        w.send("pins", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<PinApp>("pins");
+    fn check(&self, app: &PinApp) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = app.invariant_err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }

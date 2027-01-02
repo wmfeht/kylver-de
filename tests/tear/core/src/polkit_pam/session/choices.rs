@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use tear_host::Choice;
+use kylver_tear_support::composite::Choice;
 
 use super::{FallbackMode, HelperMsg, LineProbeMode, PpsAction, ServerTarget};
 

@@ -5,8 +5,8 @@ use kylver_services::launcher::{
     DisplayRow, DisplayRowRequest, LauncherSnapshot, RowSection, build_display_rows,
     search_launcher,
 };
+use kylver_tear_support::composite::Choice;
 use std::collections::BTreeSet;
-use tear_host::Choice;
 
 pub(super) fn check(
     app: &LauncherApp,

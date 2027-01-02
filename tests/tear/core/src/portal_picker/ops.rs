@@ -6,7 +6,7 @@ use kylver_services::portal_picker::{
 };
 use tear_host::Failure;
 
-use super::PppApp;
+use super::PickerApp;
 
 pub(super) struct ValidationInput {
     pub req_id: String,
@@ -23,7 +23,7 @@ pub(super) struct EnqueueInput {
     pub allow_persist: bool,
 }
 
-pub(super) fn check_validation(app: &mut PppApp, input: &ValidationInput) {
+pub(super) fn check_validation(app: &mut PickerApp, input: &ValidationInput) {
     let valid_id =
         (1..=256).contains(&input.req_id.len()) && !input.req_id.chars().any(char::is_control);
     if validate_request_id(&input.req_id).is_ok() != valid_id {
@@ -115,7 +115,7 @@ fn sample_candidates() -> Vec<PortalCandidate> {
     ]
 }
 
-pub(super) fn enqueue(app: &mut PppApp, input: EnqueueInput) {
+pub(super) fn enqueue(app: &mut PickerApp, input: EnqueueInput) {
     let duplicate = app.picker_queue.iter().any(|id| id == &input.req_id);
     let request = PortalPickerRequest {
         request_id: input.req_id.clone(),
@@ -153,7 +153,7 @@ pub(super) fn enqueue(app: &mut PppApp, input: EnqueueInput) {
     }
 }
 
-pub(super) fn confirm(app: &mut PppApp, req_id: &str, selected: Vec<String>, persist: bool) {
+pub(super) fn confirm(app: &mut PickerApp, req_id: &str, selected: Vec<String>, persist: bool) {
     let active_before = app.picker.snapshot().active;
     if !app.picker.confirm(req_id, selected, persist) {
         return;
@@ -203,7 +203,7 @@ fn verify_confirm_reply(
     Ok(())
 }
 
-pub(super) fn cancel(app: &mut PppApp, req_id: &str) {
+pub(super) fn cancel(app: &mut PickerApp, req_id: &str) {
     let existed = app.picker_queue.iter().any(|id| id == req_id);
     let cancelled = app.picker.cancel(req_id);
     if cancelled != existed {
@@ -230,7 +230,7 @@ pub(super) fn cancel(app: &mut PppApp, req_id: &str) {
     }
 }
 
-pub(super) fn stop(app: &mut PppApp) {
+pub(super) fn stop(app: &mut PickerApp) {
     app.picker.stop();
     app.picker_queue.clear();
     for (req_id, mut rx) in app.picker_rxs.drain(..) {
@@ -244,7 +244,7 @@ pub(super) fn stop(app: &mut PppApp) {
     }
 }
 
-pub(super) fn check_invariants(app: &PppApp) -> Result<(), Failure> {
+pub(super) fn check_invariants(app: &PickerApp) -> Result<(), Failure> {
     let snap = app.picker.snapshot();
     if snap.queue_len != app.picker_queue.len() {
         return Err(Failure::assert(

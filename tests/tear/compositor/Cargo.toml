@@ -16,13 +16,8 @@ kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
 kylver-tear-support = { workspace = true, features = ["wayland"] }
-moxcms.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smithay.workspace = true
 tear-host.workspace = true
 tempfile.workspace = true
-wayland-client.workspace = true
-wayland-protocols.workspace = true
-wayland-protocols-wlr.workspace = true

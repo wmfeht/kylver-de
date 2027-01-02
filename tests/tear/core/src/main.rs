@@ -8,17 +8,14 @@ mod core_decorations;
 mod core_overview;
 mod external_sync_hardware;
 mod keybinds;
-mod launcher_pins;
-mod launcher_search_routes;
+mod launcher;
 mod luau_extensions;
-mod luau_other_layouts;
-mod luau_scroll;
+mod luau_layouts;
 mod luau_workflows;
-mod notification_store;
-mod notifications_rules_markup;
+mod notifications;
 mod pipewire_audio_routing;
-mod polkit_pam_picker;
-mod polkit_pam_session;
+mod polkit_pam;
+mod portal_picker;
 mod protocol_ipc;
 mod services_stateful_misc;
 mod shm_ring;
@@ -30,12 +27,10 @@ use tear_host::{ErasedTest, serve_tests};
 fn main() {
     let tests: Vec<Box<dyn ErasedTest>> = vec![
         Box::new(compositor_core::CompositorCoreTest),
-        Box::new(luau_scroll::LuauScrollTest),
+        Box::new(luau_layouts::test()),
         Box::new(luau_extensions::LuauExtensionsTest),
-        Box::new(notification_store::NotificationStoreTest),
-        Box::new(notifications_rules_markup::NotificationsRulesMarkupTest),
-        Box::new(launcher_pins::LauncherPinsTest),
-        Box::new(launcher_search_routes::LauncherSearchRoutesTest),
+        Box::new(notifications::test()),
+        Box::new(launcher::test()),
         Box::new(config_theme_tz::ConfigThemeTzTest),
         Box::new(services_stateful_misc::ServicesStatefulMiscTest),
         Box::new(spring_reconciler::SpringReconcilerTest),
@@ -46,11 +41,10 @@ fn main() {
         Box::new(core_decorations::CoreDecorationsTest),
         Box::new(core_overview::CoreOverviewTest),
         Box::new(protocol_ipc::ProtocolIpcTest),
-        Box::new(luau_other_layouts::LuauOtherLayoutsTest),
         Box::new(luau_workflows::LuauWorkflowsTest),
         Box::new(pipewire_audio_routing::PipeWireAudioRoutingTest),
-        Box::new(polkit_pam_picker::PolkitPamPickerTest),
-        Box::new(polkit_pam_session::PolkitPamSessionTest),
+        Box::new(polkit_pam::test()),
+        Box::new(portal_picker::PortalPickerTest),
         Box::new(external_sync_hardware::ExternalSyncHardwareTest),
         Box::new(broker_automation::BrokerAutomationTest),
     ];

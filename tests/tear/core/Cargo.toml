@@ -11,6 +11,7 @@ kylver-core.workspace = true
 kylver-luau.workspace = true
 kylver-protocol.workspace = true
 kylver-services.workspace = true
+kylver-tear-support.workspace = true
 kylver-tokens.workspace = true
 serde.workspace = true
 serde_json.workspace = true

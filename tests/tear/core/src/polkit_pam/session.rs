@@ -14,8 +14,9 @@ use kylver_services::ServiceError;
 use kylver_services::polkit::{
     DEFAULT_UDISKSCTL_PROGRAM, PolkitAgent, PolkitDbusError, PolkitHelperConfig, SubmitOutcome,
 };
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -280,46 +281,22 @@ impl Host for PpsHost {
     }
 }
 
-pub struct PolkitPamSessionTest;
+pub struct SessionPart;
 
-impl Test for PolkitPamSessionTest {
-    type State = ();
-    type Action = PpsAction;
+impl Part for SessionPart {
+    type Host = PpsHost;
+    const HOST: &'static str = "session";
+    const STEPS: u32 = 30;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "polkit-pam-session".to_owned(),
-            description: Some(
-                "PolkitAgent persistent PAM helper session protocol, queue gating, overlapping submit, identity switch, retry, and cancel invariants"
-                    .to_owned(),
-            ),
-            max_steps: Some(30),
-            bug: None,
-            services: None,
-            hosts: vec!["pps".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> PpsHost {
+        PpsHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("pps", PpsHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<PpsAction>> {
+    fn choices(&self, _app: &PpsApp) -> Vec<Choice<PpsAction>> {
         choices::all()
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: PpsAction) -> Result<(), Failure> {
-        w.send("pps", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<PpsApp>("pps");
+    fn check(&self, app: &PpsApp) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = app.err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }

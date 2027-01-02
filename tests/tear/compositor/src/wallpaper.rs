@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use image::{Rgba, RgbaImage};
 use kylver_compositor::cursor_theme::{CursorSprite, CursorThemeCache, parse_xcursor_best_frame};
-use kylver_compositor::syncobj::{SyncTimelinePoint, SyncobjCommitError, validate_syncobj_commit};
 use kylver_compositor::wallpaper::{WallpaperPixels, WallpaperRenderer, fit_rgba_to_output};
 use kylver_tokens::WallpaperFit;
 use serde::{Deserialize, Serialize};
@@ -29,13 +28,6 @@ pub enum WallpaperMiscAction {
     },
     SyncInvalidPath,
     SyncClear,
-    CheckSyncobjCommit {
-        has_buffer: bool,
-        is_dmabuf: bool,
-        same_timeline: bool,
-        acq: Option<u64>,
-        rel: Option<u64>,
-    },
     ParseXcursor(XcursorCase),
     LookupFallbackCursor(u8),
 }
@@ -174,30 +166,6 @@ impl Host for WallpaperMiscHost {
                     .renderer
                     .sync(None, WallpaperFit::Cover, 64, 64, [0, 0, 0, 255]);
             }
-            WallpaperMiscAction::CheckSyncobjCommit {
-                has_buffer,
-                is_dmabuf,
-                same_timeline,
-                acq,
-                rel,
-            } => {
-                let acq_pt = acq.map(|point| SyncTimelinePoint {
-                    timeline_id: 1,
-                    point,
-                });
-                let rel_pt = rel.map(|point| SyncTimelinePoint {
-                    timeline_id: if same_timeline { 1 } else { 2 },
-                    point,
-                });
-                let res = validate_syncobj_commit(has_buffer, is_dmabuf, acq_pt, rel_pt);
-                let expected = Self::expected_commit(has_buffer, is_dmabuf, acq_pt, rel_pt);
-                if res != expected {
-                    app.err = Some((
-                        "syncobj-commit-spec".to_owned(),
-                        format!("validate_syncobj_commit = {res:?}, expected {expected:?}"),
-                    ));
-                }
-            }
             WallpaperMiscAction::ParseXcursor(case) => Self::check_xcursor(app, case),
             WallpaperMiscAction::LookupFallbackCursor(idx) => Self::check_fallback(app, idx),
         }
@@ -280,29 +248,6 @@ impl WallpaperMiscHost {
 
     fn valid_alpha(alpha: f32) -> bool {
         alpha.is_finite() && (0.0..=1.0).contains(&alpha)
-    }
-
-    fn expected_commit(
-        has_buffer: bool,
-        is_dmabuf: bool,
-        acq_pt: Option<SyncTimelinePoint>,
-        rel_pt: Option<SyncTimelinePoint>,
-    ) -> Result<(), SyncobjCommitError> {
-        match (acq_pt, rel_pt) {
-            (None, None) => Ok(()),
-            (Some(_), _) | (_, Some(_)) if !has_buffer => Err(SyncobjCommitError::NoBuffer),
-            (Some(_), None) => Err(SyncobjCommitError::NoReleasePoint),
-            (None, Some(_)) => Err(SyncobjCommitError::NoAcquirePoint),
-            (Some(a), Some(r)) => {
-                if a.timeline_id == r.timeline_id && r.point <= a.point {
-                    Err(SyncobjCommitError::ConflictingPoints)
-                } else if !is_dmabuf {
-                    Err(SyncobjCommitError::UnsupportedBuffer)
-                } else {
-                    Ok(())
-                }
-            }
-        }
     }
 
     fn check_xcursor(app: &mut WallpaperMiscApp, case: XcursorCase) {
@@ -437,8 +382,7 @@ impl Test for WallpaperMiscTest {
         TestInfo {
             id: "wallpaper-misc".to_owned(),
             description: Some(
-                "Wallpaper fit_rgba_to_output & WallpaperRenderer, syncobj commit validation, and XCursor parser"
-                    .to_owned(),
+                "Wallpaper fit_rgba_to_output & WallpaperRenderer and XCursor parser".to_owned(),
             ),
             max_steps: Some(25),
             bug: None,
@@ -458,7 +402,6 @@ impl Test for WallpaperMiscTest {
 
     fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<WallpaperMiscAction>> {
         let mut out = Self::wallpaper_choices();
-        Self::append_syncobj_choices(&mut out);
         Self::append_cursor_choices(&mut out);
         out
     }
@@ -519,28 +462,6 @@ impl WallpaperMiscTest {
         out.push(Choice::exact(WallpaperMiscAction::SyncInvalidPath));
         out.push(Choice::exact(WallpaperMiscAction::SyncClear));
         out
-    }
-
-    fn append_syncobj_choices(out: &mut Vec<Choice<WallpaperMiscAction>>) {
-        for (hb, dm, same, acq, rel) in [
-            (true, true, true, Some(1), Some(2)),
-            (true, true, true, Some(2), Some(2)),
-            (true, true, true, Some(5), Some(3)),
-            (true, true, false, Some(5), Some(3)),
-            (false, true, true, Some(1), Some(2)),
-            (true, false, true, Some(1), Some(2)),
-            (true, true, true, Some(1), None),
-            (true, true, true, None, Some(2)),
-            (false, false, true, None, None),
-        ] {
-            out.push(Choice::exact(WallpaperMiscAction::CheckSyncobjCommit {
-                has_buffer: hb,
-                is_dmabuf: dm,
-                same_timeline: same,
-                acq,
-                rel,
-            }));
-        }
     }
 
     fn append_cursor_choices(out: &mut Vec<Choice<WallpaperMiscAction>>) {

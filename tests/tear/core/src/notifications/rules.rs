@@ -9,9 +9,10 @@ use kylver_services::notifications::{
     NotificationRule, NotificationUrgency, NotificationsConfig, RawImageData, RuleDecision,
     RuleMatchContext, evaluate_rules, glob_matches_ci, is_app_muted,
 };
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NotifAction {
@@ -309,45 +310,22 @@ fn check_globs(app_name: &str) -> Result<(), (String, String)> {
     Ok(())
 }
 
-pub struct NotificationsRulesMarkupTest;
+pub struct RulesPart;
 
-impl Test for NotificationsRulesMarkupTest {
-    type State = ();
-    type Action = NotifAction;
+impl Part for RulesPart {
+    type Host = NotifHost;
+    const HOST: &'static str = "rules";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "notifications-rules-markup".to_owned(),
-            description: Some(
-                "Notification delivery rules, glob/mute matching, HTML/Pango markup sanitization, image bounds, and D-Bus hint parsing".to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["notif".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> NotifHost {
+        NotifHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("notif", NotifHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<NotifAction>> {
+    fn choices(&self, _app: &NotifApp) -> Vec<Choice<NotifAction>> {
         choices::all()
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: NotifAction) -> Result<(), Failure> {
-        w.send("notif", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<NotifApp>("notif");
+    fn check(&self, app: &NotifApp) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = app.err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }

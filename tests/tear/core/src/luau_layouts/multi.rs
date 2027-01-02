@@ -15,8 +15,9 @@ use kylver_luau::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
     LuauLayoutPlugin,
 };
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 
 const LAYOUT_IDS: [&str; 3] = [
     DEFAULT_MASTER_LAYOUT_ID,
@@ -427,7 +428,7 @@ impl Host for OtherLayoutHost {
     }
 }
 
-pub struct LuauOtherLayoutsTest;
+pub struct MultiLayoutPart;
 
 fn window_choices(state: &CompositorState, out: &mut Vec<Choice<OtherLayoutAction>>) {
     let ids: Vec<u64> = state.window_order().iter().map(|id| id.0).collect();
@@ -478,32 +479,16 @@ fn navigation_choices(out: &mut Vec<Choice<OtherLayoutAction>>) {
     out.push(Choice::exact(OtherLayoutAction::SwitchFocusFloatingTiling));
 }
 
-impl Test for LuauOtherLayoutsTest {
-    type State = ();
-    type Action = OtherLayoutAction;
+impl Part for MultiLayoutPart {
+    type Host = OtherLayoutHost;
+    const HOST: &'static str = "multi";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "luau_other_layouts".to_owned(),
-            description: Some("Bundled Luau layouts (dwindle, master, floating) + layout switching, grabs, overview, resize, and hot-reload".to_owned()),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["lay".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> OtherLayoutHost {
+        OtherLayoutHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("lay", OtherLayoutHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<OtherLayoutAction>> {
-        let app = w.app::<OtherLayoutApp>("lay");
+    fn choices(&self, app: &OtherLayoutApp) -> Vec<Choice<OtherLayoutAction>> {
         let mut out = Vec::new();
 
         out.push(Choice::exact(OtherLayoutAction::AddWindow).weight(5));
@@ -554,13 +539,7 @@ impl Test for LuauOtherLayoutsTest {
         out
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: OtherLayoutAction) -> Result<(), Failure> {
-        w.send("lay", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<OtherLayoutApp>("lay");
+    fn check(&self, app: &OtherLayoutApp) -> Result<(), Failure> {
         if let Some(ref err) = app.engine.last_error {
             return Err(Failure::assert("luau-layout-no-error", err.clone()));
         }

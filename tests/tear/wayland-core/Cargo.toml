@@ -12,6 +12,7 @@ kylver-gpu.workspace = true
 kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-tokens.workspace = true
 kylver-tear-support = { workspace = true, features = ["wayland"] }
+moxcms.workspace = true
 png.workspace = true
 rustix.workspace = true
 serde.workspace = true

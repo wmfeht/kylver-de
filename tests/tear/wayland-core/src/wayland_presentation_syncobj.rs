@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod choices;
+mod commit_rules;
 mod drm_policies;
 mod sync_pool;
 mod wayland_pres;
@@ -34,6 +35,7 @@ pub enum PresSyncAction {
     FlushReleaseQueue { drop_queue: bool },
     ExerciseSyncPool { gpu_lost: bool },
     CheckSyncobjWire(SyncobjWireArgs),
+    CheckSyncobjCommitRules,
     CheckCrossGpu(CrossGpuArgs),
     StepDamage(DamageArgs),
     CheckStagingReuse(u8),
@@ -90,6 +92,7 @@ impl PresSyncApp {
             | PresSyncAction::FlushReleaseQueue { .. }
             | PresSyncAction::ExerciseSyncPool { .. }
             | PresSyncAction::CheckSyncobjWire(_) => self.step_sync(action),
+            PresSyncAction::CheckSyncobjCommitRules => commit_rules::check_commit_rules(),
             _ => self.step_drm(action),
         };
         if let Err(err) = res {
@@ -193,7 +196,7 @@ impl Test for WaylandPresentationSyncobjTest {
         TestInfo {
             id: "wayland-presentation-syncobj".to_owned(),
             description: Some(
-                "Wayland wp_presentation, wp_tearing_control_v1, wp_content_type_v1, explicit syncobj/pool lifecycle, cross-GPU/damage/scheduler/HDR/DPMS policies"
+                "Wayland wp_presentation, wp_tearing_control_v1, wp_content_type_v1, explicit syncobj validation and pool lifecycle, cross-GPU/damage/scheduler/HDR/DPMS policies"
                     .to_owned(),
             ),
             max_steps: Some(30),

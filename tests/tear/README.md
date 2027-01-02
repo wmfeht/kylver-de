@@ -9,7 +9,7 @@ This directory is one Cargo workspace, kept separate from the root workspace so 
 | `core` | Core reducers, protocol, tokens, Luau layouts, workflows, extensions, and services | `mise run test-tear` |
 | `ui` | Shell UI, settings, SSD, shell-core, and kit state | `mise run test-tear-ui` |
 | `compositor` | Compositor internals and GPU policy | `mise run test-tear-compositor` |
-| `wayland-core` | Wayland shell, seat, security, and shell-protocol models | `mise run test-tear-wayland-core` |
+| `wayland-core` | Wayland shell, seat, security, shell-protocol, output, color, presentation, syncobj, and frame-pacing models | `mise run test-tear-wayland-core` |
 | `wayland-input` | Wayland input, IME, clipboard, and XWayland bridge protocols | `mise run test-tear-wayland-input` |
 | `portal-capture` | Image capture, session lock and idle, and XDG Desktop Portal models | `mise run test-tear-portal-capture` |
 
@@ -27,6 +27,7 @@ This directory is one Cargo workspace, kept separate from the root workspace so 
 `support` (`kylver-tear-support`) holds helpers used by more than one model:
 
 - `LocalBox` keeps `!Send` state on a dedicated thread.
+- `composite` combines related single-host models into one `Test`. Each `Part` keeps its own host and step budget.
 - `dbus::DbusDaemonGuard` starts a private session bus.
 - `repo_path` resolves a path from the repository root.
 - `wayland` (feature `wayland`) creates headless displays, connects clients, pumps event queues, and allocates SHM buffers. The `wl_dispatch!` and `impl_client_dispatch!` macros remove `Dispatch` boilerplate.

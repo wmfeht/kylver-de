@@ -76,7 +76,7 @@ PC checks for final hardware, GPU, and installed-package verification.
 
 | Subsystem changed | Primary autonomous checks | Optional live check |
 | --- | --- | --- |
-| Compositor, layouts, outputs, modals | `mise run test-compositor`, `mise run test-scenarios`, `mise run test-tear-compositor` | `doctor --automation`, `desktop.snapshot`, `ui.screenshot` |
+| Compositor, layouts, outputs, modals | `mise run test-compositor`, `mise run test-scenarios`, `mise run test-tear-compositor`, `mise run test-tear-wayland-core` | `doctor --automation`, `desktop.snapshot`, `ui.screenshot` |
 | Shell UI, bar, launcher, settings | `mise run test-harness`, `mise run test-panel-inspection`, `tests/scenarios/{launcher,settings}/*.jsonl`, `mise run test-tear-ui` | Capture target output/window and visually inspect |
 | Broker, AT-SPI, marks, live channel | `kylver-broker` tests via `mise run test`, `kylver-compositor` `live_` tests, `mise run demo-strata -- --overlays` | `doctor --automation --json` (verifies `granted: []`, `atspi_bus`, `atspi_registry`) |
 | PipeWire / audio services | `mise run test-audio-inspection`, `tests/scenarios/audio/*.jsonl` | Offline/isolated verification only; live audio has no built-in consent prompt |

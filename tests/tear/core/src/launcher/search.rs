@@ -12,9 +12,10 @@ use kylver_services::launcher::{
     build_kylver_menu_tree, digit_to_pin_index, fuzzy_subsequence_score, matches_query,
     parse_exec_argv, pin_slot_label, strip_desktop_field_codes,
 };
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LauncherAction {
@@ -340,45 +341,22 @@ fn make_app(
     }
 }
 
-pub struct LauncherSearchRoutesTest;
+pub struct SearchPart;
 
-impl Test for LauncherSearchRoutesTest {
-    type State = ();
-    type Action = LauncherAction;
+impl Part for SearchPart {
+    type Host = LauncherHost;
+    const HOST: &'static str = "search";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "launcher-search-routes".to_owned(),
-            description: Some(
-                "Launcher menu tree, route parsing/resolution, ranked search, exec parsing, and XBEL recent files".to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["launcher".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> LauncherHost {
+        LauncherHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("launcher", LauncherHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<LauncherAction>> {
+    fn choices(&self, _app: &LauncherApp) -> Vec<Choice<LauncherAction>> {
         choices::all()
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: LauncherAction) -> Result<(), Failure> {
-        w.send("launcher", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<LauncherApp>("launcher");
+    fn check(&self, app: &LauncherApp) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = app.err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }

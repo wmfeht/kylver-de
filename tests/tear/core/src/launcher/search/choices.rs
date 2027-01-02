@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{LauncherAction, recent, search};
-use tear_host::Choice;
+use kylver_tear_support::composite::Choice;
 
 pub(super) fn all() -> Vec<Choice<LauncherAction>> {
     let mut out = mutations();

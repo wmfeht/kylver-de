@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+pub mod composite;
 pub mod dbus;
 mod local_box;
 #[cfg(feature = "wayland")]

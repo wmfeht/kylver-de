@@ -97,6 +97,7 @@ fn append_syncobj_choices(out: &mut Vec<Choice<PresSyncAction>>) {
     out.push(Choice::exact(PresSyncAction::ExerciseSyncPool {
         gpu_lost: true,
     }));
+    out.push(Choice::exact(PresSyncAction::CheckSyncobjCommitRules).weight(2));
     for (hi, lo, same_timeline, delta, has_buf, is_dmabuf) in [
         (0, 10, true, 1, true, true),
         (1, u32::MAX, true, 0, true, true),

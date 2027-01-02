@@ -3,18 +3,16 @@
 mod attribution;
 mod choices;
 mod pam;
-mod picker;
 mod polkit;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use kylver_services::pam::{MockPamAuthenticator, PamAuthWorker, SecretBuffer};
 use kylver_services::polkit::{PolkitAgent, PolkitDbusError};
-use kylver_services::portal_picker::{PortalPickerReply, PortalPickerService};
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
@@ -59,26 +57,6 @@ pub enum PppAction {
         info_msg: String,
         override_name: Option<String>,
     },
-    PickerCheckValidation {
-        req_id: String,
-        options_json: String,
-        candidates_json: String,
-        oversized_candidates: bool,
-    },
-    PickerEnqueue {
-        req_id: String,
-        allow_monitors: bool,
-        allow_windows: bool,
-        multiple: bool,
-        allow_persist: bool,
-    },
-    PickerConfirm {
-        req_id: String,
-        selected: Vec<String>,
-        persist: bool,
-    },
-    PickerCancel(String),
-    PickerStop,
 }
 
 pub struct PppApp {
@@ -93,9 +71,6 @@ pub struct PppApp {
     pub pam_req_seq: u64,
     pub secret_buf: SecretBuffer,
     pub secret_model: String,
-    pub picker: PortalPickerService,
-    pub picker_queue: VecDeque<String>,
-    pub picker_rxs: Vec<(String, oneshot::Receiver<PortalPickerReply>)>,
     pub err: Option<(String, String)>,
 }
 
@@ -112,7 +87,6 @@ pub struct PppSnap {
     pub polkit_queue: usize,
     pub pam_calls: u32,
     pub secret_len: usize,
-    pub picker_queue: usize,
 }
 
 pub struct PppHost;
@@ -148,9 +122,6 @@ impl Host for PppHost {
             pam_req_seq: 1,
             secret_buf: SecretBuffer::new(),
             secret_model: String::new(),
-            picker: PortalPickerService::offline(),
-            picker_queue: VecDeque::new(),
-            picker_rxs: Vec::new(),
             err: None,
         })
     }
@@ -166,7 +137,6 @@ impl Host for PppHost {
             polkit_queue: app.polkit.snapshot().queue.len(),
             pam_calls: app.pam_mock.call_count(),
             secret_len: app.secret_buf.len_bytes(),
-            picker_queue: app.picker.snapshot().queue_len,
         })
     }
 }
@@ -209,11 +179,11 @@ fn dispatch_action(app: &mut PppApp, action: PppAction) {
         ),
         PppAction::PolkitCheckIdentitiesAndPasswd => polkit::check_identities_and_passwd(app),
         PppAction::PolkitCheckAttribution(case) => attribution::check_attribution(app, case),
-        other => dispatch_pam_or_picker(app, other),
+        other => dispatch_pam(app, other),
     }
 }
 
-fn dispatch_pam_or_picker(app: &mut PppApp, action: PppAction) {
+fn dispatch_pam(app: &mut PppApp, action: PppAction) {
     match action {
         PppAction::PamSecretOp {
             push_str,
@@ -239,91 +209,30 @@ fn dispatch_pam_or_picker(app: &mut PppApp, action: PppAction) {
                 override_name,
             },
         ),
-        PppAction::PickerCheckValidation {
-            req_id,
-            options_json,
-            candidates_json,
-            oversized_candidates,
-        } => picker::check_validation(
-            app,
-            &picker::ValidationInput {
-                req_id,
-                options_json,
-                candidates_json,
-                oversized_candidates,
-            },
-        ),
-        PppAction::PickerEnqueue {
-            req_id,
-            allow_monitors,
-            allow_windows,
-            multiple,
-            allow_persist,
-        } => picker::enqueue(
-            app,
-            picker::EnqueueInput {
-                req_id,
-                allow_monitors,
-                allow_windows,
-                multiple,
-                allow_persist,
-            },
-        ),
-        PppAction::PickerConfirm {
-            req_id,
-            selected,
-            persist,
-        } => picker::confirm(app, &req_id, selected, persist),
-        PppAction::PickerCancel(req_id) => picker::cancel(app, &req_id),
-        PppAction::PickerStop => picker::stop(app),
         _ => {}
     }
 }
 
-pub struct PolkitPamPickerTest;
+pub struct AgentPart;
 
-impl Test for PolkitPamPickerTest {
-    type State = ();
-    type Action = PppAction;
+impl Part for AgentPart {
+    type Host = PppHost;
+    const HOST: &'static str = "agent";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "polkit-pam-picker".to_owned(),
-            description: Some(
-                "PolkitAgent queue/validation/helpers, PamAuthWorker/SecretBuffer/status mapping, and PortalPickerService lifecycle".to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["ppp".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> PppHost {
+        PppHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("ppp", PppHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, _w: &World<'_, ()>) -> Vec<Choice<PppAction>> {
+    fn choices(&self, _app: &PppApp) -> Vec<Choice<PppAction>> {
         choices::all()
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: PppAction) -> Result<(), Failure> {
-        w.send("ppp", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<PppApp>("ppp");
+    fn check(&self, app: &PppApp) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = app.err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }
         polkit::check_invariants(app)?;
-        pam::check_invariants(app)?;
-        picker::check_invariants(app)
+        pam::check_invariants(app)
     }
 }

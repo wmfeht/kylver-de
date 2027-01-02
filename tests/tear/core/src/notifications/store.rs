@@ -10,8 +10,9 @@ use kylver_services::notifications::{
     NotificationSnapshot, NotificationStore, NotificationUrgency, NotificationsConfig,
     NotifyOutcome,
 };
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 use tempfile::TempDir;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -287,49 +288,24 @@ impl NotifApp {
     }
 }
 
-pub struct NotificationStoreTest;
+pub struct StorePart;
 
-impl Test for NotificationStoreTest {
-    type State = ();
-    type Action = NotifAction;
+impl Part for StorePart {
+    type Host = NotifHost;
+    const HOST: &'static str = "store";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "notification-store".to_owned(),
-            description: Some(
-                "NotificationStore invariants: dedup, replace, timers, unread, persistence"
-                    .to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["notif".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> NotifHost {
+        NotifHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("notif", NotifHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<NotifAction>> {
-        let app = w.app::<NotifApp>("notif");
+    fn choices(&self, app: &NotifApp) -> Vec<Choice<NotifAction>> {
         let s = app.store.snapshot();
 
         choices::for_snapshot(&s)
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: NotifAction) -> Result<(), Failure> {
-        w.send("notif", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<NotifApp>("notif");
+    fn check(&self, app: &NotifApp) -> Result<(), Failure> {
         let s = app.store.snapshot();
         if let Some(ref msg) = app.reload_mismatch {
             return Err(Failure::assert("persistence-roundtrip", msg.clone()));

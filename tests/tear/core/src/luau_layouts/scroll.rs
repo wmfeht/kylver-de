@@ -11,9 +11,10 @@ use kylver_core::{
     ResizeEdges, Size, WindowId, reduce_with_layout,
 };
 use kylver_luau::LuauLayoutPlugin;
+use kylver_tear_support::composite::{Choice, Part};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
+use tear_host::{Failure, Host, HostCtx};
 
 pub struct StrictPlugin {
     pub inner: LuauLayoutPlugin,
@@ -398,7 +399,7 @@ impl Host for LuauLayoutHost {
     }
 }
 
-pub struct LuauScrollTest;
+pub struct ScrollPart;
 
 fn column_choices(out: &mut Vec<Choice<LuauLayoutAction>>) {
     for cmd in [
@@ -474,34 +475,17 @@ fn scroll_choices(out: &mut Vec<Choice<LuauLayoutAction>>) {
     out.push(Choice::exact(LuauLayoutAction::HotReloadPlugin).weight(2));
 }
 
-impl Test for LuauScrollTest {
-    type State = ();
-    type Action = LuauLayoutAction;
+impl Part for ScrollPart {
+    type Host = LuauLayoutHost;
+    const HOST: &'static str = "scroll";
+    const STEPS: u32 = 25;
 
-    fn info(&self) -> TestInfo {
-        TestInfo {
-            id: "luau-scroll-layout".to_owned(),
-            description: Some(
-                "Bundled kylver.scroll Luau layout driven via reduce_with_layout".to_owned(),
-            ),
-            max_steps: Some(25),
-            bug: None,
-            services: None,
-            hosts: vec!["luau".to_owned()],
-            concurrency: None,
-            allow_pending: None,
-            processes: None,
-        }
+    fn host(&self) -> LuauLayoutHost {
+        LuauLayoutHost
     }
 
-    fn hosts(&self) -> Hosts {
-        Hosts::new().host("luau", LuauLayoutHost)
-    }
-
-    fn state(&self) {}
-
-    fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<LuauLayoutAction>> {
-        let s = &w.app::<LuauLayoutApp>("luau").state;
+    fn choices(&self, app: &LuauLayoutApp) -> Vec<Choice<LuauLayoutAction>> {
+        let s = &app.state;
         let ids: Vec<u64> = s.window_order().iter().map(|id| id.0).collect();
         let active_ids: Vec<u64> = s
             .active_workspace_window_order()
@@ -567,13 +551,7 @@ impl Test for LuauScrollTest {
         out
     }
 
-    fn act(&self, w: &mut World<'_, ()>, action: LuauLayoutAction) -> Result<(), Failure> {
-        w.send("luau", action);
-        Ok(())
-    }
-
-    fn check(&self, w: &World<'_, ()>) -> Result<(), Failure> {
-        let app = w.app::<LuauLayoutApp>("luau");
+    fn check(&self, app: &LuauLayoutApp) -> Result<(), Failure> {
         if let Some(ref err) = app.plugin.last_error {
             return Err(Failure::assert("luau-no-runtime-error", err.clone()));
         }

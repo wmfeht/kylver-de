@@ -4,9 +4,9 @@ use super::{LauncherAction, XbelSpec};
 use kylver_services::launcher::{
     RecentFile, format_relative_time, parse_iso8601_unix, parse_recent_xbel,
 };
+use kylver_tear_support::composite::Choice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use tear_host::Choice;
 
 fn bookmarks(entries: &[XbelSpec]) -> String {
     let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><xbel version="1.0">"#);

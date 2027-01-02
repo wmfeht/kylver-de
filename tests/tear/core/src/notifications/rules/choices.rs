@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{DbusHintCase, NotifAction, RuleSpec};
-use tear_host::Choice;
+use kylver_tear_support::composite::Choice;
 
 pub(super) fn all() -> Vec<Choice<NotifAction>> {
     let mut out = config_choices();
