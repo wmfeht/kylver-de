@@ -237,6 +237,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     rt.libinput_context.suspend();
     pause_active_gpus(rt);
     rt.state.dispatch(Action::SetPowerSessionActive(false));
+    rt.state.set_display_session_active(false, Instant::now());
     rt.suspend_barrier_deadline = None;
     rt.session_active = false;
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
@@ -492,6 +493,7 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     wake_dormant_gpus_on_activate(rt);
     reconcile_and_restore_outputs_on_resume(rt);
     let _ = super::dpms_lid::reconcile_power_state(rt, Instant::now());
+    rt.state.set_display_session_active(true, Instant::now());
     // Feed already-Active secondary GPUs through lifecycle reducer so unplugs during S3 start
     // the dormant teardown debounce immediately.
     for gpu_node in rt.active_gpu_nodes() {

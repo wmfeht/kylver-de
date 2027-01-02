@@ -1,26 +1,21 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use kylver_core::OutputId;
+use kylver_core::display_transaction::{DisplayEdit, DisplayTopology};
 use kylver_protocol::ipc::{MonitorLayoutEntry, OutputSummary};
 use tracing::warn;
 
-use crate::output_management::restoration_order_rank;
-
 use super::KylverState;
-use super::monitor_config::{
-    MonitorModeUpdate, MonitorPolicyUpdate, PendingDisplayConfirmation, pending_change_from_summary,
-};
+use super::display_transaction::{pending_change_from_summary, topology_from_summary};
+use super::monitor_config::{MonitorModeUpdate, MonitorPolicyUpdate};
 
 struct PlannedLayoutItem {
     target_id: OutputId,
     prev: OutputSummary,
     next: OutputSummary,
-    policy: MonitorPolicyUpdate,
-    confirm: bool,
-    suppress_confirm_popover: bool,
+    edit: DisplayEdit,
 }
 
 fn normalized_mirror(summary: &OutputSummary) -> Option<&str> {
@@ -94,55 +89,20 @@ fn validate_projected_topology(projected: &[OutputSummary]) -> Result<(), String
     Ok(())
 }
 
-fn visit_layout_target(
-    idx: usize,
-    targets: &[Option<usize>],
-    state: &mut [u8],
-    ordered: &mut Vec<usize>,
-) {
-    if state[idx] != 0 {
-        return;
-    }
-    state[idx] = 1;
-    if let Some(target_idx) = targets[idx] {
-        visit_layout_target(target_idx, targets, state, ordered);
-    }
-    state[idx] = 2;
-    ordered.push(idx);
-}
-
-fn mirror_target_indices<T>(
-    items: &[T],
-    summary: &impl Fn(&T) -> &OutputSummary,
-) -> Vec<Option<usize>> {
-    let name_to_idx: BTreeMap<String, usize> = items
+fn topological_layout_order(
+    items: &[PlannedLayoutItem],
+    summary: impl Fn(&PlannedLayoutItem) -> &OutputSummary,
+) -> Vec<usize> {
+    let topology: DisplayTopology<_> = items
         .iter()
-        .enumerate()
-        .map(|(idx, item)| (summary(item).name.to_ascii_lowercase(), idx))
+        .map(|item| (item.target_id, topology_from_summary(summary(item))))
         .collect();
-    items
+    let ids = items.iter().map(|item| item.target_id).collect();
+    topology
+        .diff(&topology, &ids)
         .iter()
-        .map(|item| {
-            let out = summary(item);
-            if !out.enabled {
-                return None;
-            }
-            let target = normalized_mirror(out)?;
-            name_to_idx.get(&target.to_ascii_lowercase()).copied()
-        })
+        .filter_map(|change| items.iter().position(|item| item.target_id == change.id))
         .collect()
-}
-
-fn topological_layout_order<T>(items: &[T], summary: impl Fn(&T) -> &OutputSummary) -> Vec<usize> {
-    let mut ranked: Vec<usize> = (0..items.len()).collect();
-    ranked.sort_by_key(|&idx| restoration_order_rank(summary(&items[idx])));
-    let targets = mirror_target_indices(items, &summary);
-    let mut state = vec![0u8; items.len()];
-    let mut ordered = Vec::with_capacity(items.len());
-    for idx in ranked {
-        visit_layout_target(idx, &targets, &mut state, &mut ordered);
-    }
-    ordered
 }
 
 fn sort_planned_by_target(planned: Vec<PlannedLayoutItem>) -> Vec<PlannedLayoutItem> {
@@ -222,9 +182,7 @@ impl KylverState {
             target_id,
             prev,
             next,
-            policy,
-            confirm: entry.confirm,
-            suppress_confirm_popover: entry.suppress_confirm_popover,
+            edit: policy.edit(target_id, entry.confirm, entry.suppress_confirm_popover),
         })
     }
 
@@ -261,101 +219,29 @@ impl KylverState {
         Ok(planned)
     }
 
-    fn finalize_layout_item(
-        &mut self,
-        item: &PlannedLayoutItem,
-        updated: &OutputSummary,
-        now: Instant,
-    ) {
-        self.queue_pending_output_change(item.target_id, updated);
-        let prev_hdr = item.prev.hdr_enabled;
-        let confirmed_hdr = self.reconcile_display_confirmation(
-            item.target_id,
-            &item.prev,
-            prev_hdr,
-            updated,
-            item.confirm,
-            item.suppress_confirm_popover,
-            &item.policy,
-            now,
-        );
-        self.persist_confirmed_monitor(updated, confirmed_hdr);
-        if prev_hdr != updated.hdr_enabled {
-            self.set_output_hdr_active(item.target_id, updated.hdr_enabled);
-            self.notify_color_management_output_changed(item.target_id);
-            self.hdr_state_dirty_for_popover = true;
-        }
-    }
-
-    fn take_planned_confirmations(
-        &mut self,
-        planned: &[PlannedLayoutItem],
-    ) -> Vec<(OutputId, PendingDisplayConfirmation)> {
-        planned
-            .iter()
-            .filter_map(|item| {
-                self.pending_display_confirmations
-                    .remove(&item.target_id)
-                    .map(|conf| (item.target_id, conf))
-            })
-            .collect()
-    }
-
-    fn restore_confirmations_after_rollback(
-        &mut self,
-        saved: Vec<(OutputId, PendingDisplayConfirmation)>,
-    ) {
-        let mut restored_any = false;
-        for (id, conf) in saved {
-            let output_enabled = self.outputs.get(id).is_some_and(|out| out.enabled);
-            if output_enabled {
-                self.pending_display_confirmations.insert(id, conf);
-                restored_any = true;
-            } else {
-                if let Some(managed) = self.outputs.get_mut(id) {
-                    managed.info.hdr_enabled = false;
-                    managed.info.hdr_active = false;
-                }
-                self.queue_hdr_revert_event(conf.output_name, 0, String::new());
-                self.hdr_state_dirty_for_popover = true;
-            }
-        }
-        if restored_any {
-            self.push_shell_state_snapshot();
-        }
-    }
-
     fn execute_layout_plan(
         &mut self,
         planned: &[PlannedLayoutItem],
     ) -> Result<Vec<(usize, OutputSummary)>, String> {
-        // Defer confirmation pruning until after the batch commits so a rollback does not drop
-        // an active HDR safety countdown or emit a premature revert-cancelled event.
-        let saved_confirmations = self.take_planned_confirmations(planned);
         self.output_management.suppress_sync = true;
-        let commit_result = apply_batch_with_rollback(planned, |target_id, next| {
-            self.reconfigure_output(target_id, next)
+        let commit_result = self.with_display_batch(|state| {
+            apply_batch_with_rollback(planned, |target_id, next| {
+                state.reconfigure_output(target_id, next)
+            })
         });
         self.output_management.suppress_sync = false;
         self.sync_output_management();
-        match commit_result {
-            Ok(committed) => {
-                for (id, conf) in saved_confirmations {
-                    self.pending_display_confirmations.insert(id, conf);
-                }
-                Ok(committed)
-            }
-            Err(err) => {
-                self.restore_confirmations_after_rollback(saved_confirmations);
-                Err(err)
-            }
+        if commit_result.is_err() {
+            self.observe_staged_display_topology();
         }
+        commit_result
     }
 
     pub fn apply_monitor_layout(
         &mut self,
         entries: &[MonitorLayoutEntry],
     ) -> Result<Vec<OutputSummary>, String> {
+        self.observe_display_topology();
         let planned = self.prepare_layout_plan(entries)?;
         let changes: Vec<_> = planned
             .iter()
@@ -363,8 +249,8 @@ impl KylverState {
             .collect();
         if let Err(err) = self.output_management.validate_changes(&changes) {
             for item in &planned {
-                if item.policy.hdr == Some(true) {
-                    self.queue_hdr_revert_event(item.next.name.clone(), 0, err.clone());
+                if item.edit.hdr == Some(true) {
+                    self.queue_hdr_revert_error(&item.next.name, &err);
                 }
             }
             return Err(err);
@@ -372,15 +258,9 @@ impl KylverState {
 
         let planned = sort_planned_by_target(planned);
         let committed = self.execute_layout_plan(&planned)?;
-
-        let now = Instant::now();
-        let mut updated_outputs = Vec::with_capacity(committed.len());
-        for (index, updated) in committed {
-            self.finalize_layout_item(&planned[index], &updated, now);
-            updated_outputs.push(updated);
-        }
+        self.submit_display_edits(planned.iter().map(|item| item.edit).collect());
         self.sync_output_management();
-        Ok(updated_outputs)
+        Ok(committed.into_iter().map(|(_, updated)| updated).collect())
     }
 }
 
@@ -475,7 +355,7 @@ mod tests {
         assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 0);
         assert_eq!(state.outputs.get(dp).expect("dp").info.transform, 0);
         assert!(!state.outputs.get(edp).expect("edp").info.hdr_enabled);
-        assert!(!state.pending_display_confirmations.contains_key(&edp));
+        assert!(!state.display_transaction().is_awaiting(edp));
         assert!(state.monitor_store.get_for_output("eDP-1", None).is_none());
         assert!(state.monitor_store.get_for_output("DP-1", None).is_none());
     }
@@ -570,15 +450,7 @@ mod tests {
                 transform: next_t,
                 ..OutputSummary::default()
             },
-            policy: MonitorPolicyUpdate {
-                mirror_of: None,
-                enabled: Some(true),
-                vrr: None,
-                tearing: None,
-                hdr: None,
-            },
-            confirm: false,
-            suppress_confirm_popover: true,
+            edit: DisplayEdit::implicit(OutputId(id)),
         };
         let items = vec![
             make_item(1, "HDMI-1", false, 1),
@@ -610,11 +482,8 @@ mod tests {
         state
             .apply_monitor_layout(&[rotation_entry("eDP-1", 0, Some(true))])
             .expect("enable unconfirmed HDR on eDP-1");
-        let original = state
-            .pending_display_confirmations
-            .get(&edp)
-            .expect("pending HDR confirmation armed")
-            .clone();
+        let original = state.display_transaction().clone();
+        assert!(original.is_awaiting(edp), "pending HDR confirmation armed");
         let _ = state.drain_hdr_revert_events();
 
         let make_disable = |target_id: OutputId| {
@@ -627,15 +496,7 @@ mod tests {
                 target_id,
                 prev,
                 next,
-                policy: MonitorPolicyUpdate {
-                    mirror_of: None,
-                    enabled: Some(false),
-                    vrr: None,
-                    tearing: None,
-                    hdr: None,
-                },
-                confirm: false,
-                suppress_confirm_popover: true,
+                edit: DisplayEdit::implicit(target_id),
             }
         };
         let mut mirror_invalid = {
@@ -646,15 +507,7 @@ mod tests {
                 target_id: dp,
                 prev,
                 next,
-                policy: MonitorPolicyUpdate {
-                    mirror_of: Some("eDP-1".to_owned()),
-                    enabled: None,
-                    vrr: None,
-                    tearing: None,
-                    hdr: None,
-                },
-                confirm: false,
-                suppress_confirm_popover: true,
+                edit: DisplayEdit::implicit(dp),
             }
         };
         mirror_invalid.next.enabled = true;
@@ -667,12 +520,7 @@ mod tests {
         let edp_info = &state.outputs.get(edp).expect("edp").info;
         assert!(edp_info.enabled);
         assert!(edp_info.hdr_enabled);
-        let restored = state
-            .pending_display_confirmations
-            .get(&edp)
-            .expect("pending HDR confirmation must survive rollback");
-        assert_eq!(restored.previous, original.previous);
-        assert_eq!(restored.deadline, original.deadline);
+        assert_eq!(state.display_transaction(), &original);
         assert!(state.drain_hdr_revert_events().is_empty());
     }
 
@@ -753,15 +601,7 @@ mod tests {
                 enabled: true,
                 ..OutputSummary::default()
             },
-            policy: MonitorPolicyUpdate {
-                mirror_of: None,
-                enabled: Some(true),
-                vrr: None,
-                tearing: None,
-                hdr: None,
-            },
-            confirm: false,
-            suppress_confirm_popover: true,
+            edit: DisplayEdit::implicit(OutputId(id)),
         };
         let applied = vec![
             make_mirror_item(1, "eDP-1", Some("DP-1")),
@@ -783,6 +623,136 @@ mod tests {
                 (2, Some("HDMI-1".to_owned())),
                 (1, Some("DP-1".to_owned())),
             ]
+        );
+    }
+
+    fn stage_mixed_batch(state: &mut KylverState) {
+        let _ = state
+            .apply_monitor_layout(&[
+                rotation_entry("eDP-1", 1, None),
+                rotation_entry("DP-1", 0, Some(true)),
+            ])
+            .expect("stage batch");
+        while state.take_pending_output_change().is_some() {}
+        let _ = state.drain_hdr_revert_events();
+    }
+
+    #[test]
+    fn timeout_rolls_back_the_whole_layout_batch() {
+        let (_tmp, _display, mut state, edp, dp) = make_state_with_pair();
+        stage_mixed_batch(&mut state);
+        let saved = state.monitor_store.get("eDP-1").expect("saved");
+        assert_eq!(saved.transform, Some(0));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(16);
+        let reverted = state.tick_display_confirmations(deadline);
+        assert_eq!(reverted, vec![(dp, "DP-1".to_owned())]);
+        assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 0);
+        assert!(!state.outputs.get(dp).expect("dp").info.hdr_enabled);
+        let pending = state.take_pending_output_change().expect("rollback change");
+        assert_eq!((pending.name.as_str(), pending.transform), ("eDP-1", 0));
+    }
+
+    #[test]
+    fn confirm_and_revert_accept_per_output_follow_ups() {
+        let (_tmp, _display, mut state, edp, dp) = make_state_with_pair();
+        let both = [
+            rotation_entry("eDP-1", 0, Some(true)),
+            rotation_entry("DP-1", 0, Some(true)),
+        ];
+        let _ = state.apply_monitor_layout(&both).expect("stage");
+        let _ = state.revert_output_hdr("DP-1").expect("revert dp");
+        let _ = state.revert_output_hdr("eDP-1").expect("revert edp");
+        assert!(!state.outputs.get(edp).expect("edp").info.hdr_enabled);
+
+        let _ = state.apply_monitor_layout(&both).expect("stage again");
+        let _ = state.confirm_output_hdr("DP-1").expect("confirm dp");
+        let _ = state.confirm_output_hdr("eDP-1").expect("confirm edp");
+        assert!(state.outputs.get(dp).expect("dp").info.hdr_enabled);
+        assert!(state.monitor_store.get("eDP-1").expect("saved").hdr);
+    }
+
+    #[test]
+    fn hotplug_mid_confirmation_rolls_back_and_notifies() {
+        let (_tmp, _display, mut state, edp, dp) = make_state_with_pair();
+        stage_mixed_batch(&mut state);
+        let _ = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            x: 3840,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 0);
+        assert!(
+            state
+                .hdr_revert_remaining_secs(dp, std::time::Instant::now())
+                .is_none()
+        );
+        let events = state.drain_hdr_revert_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].0.as_str(), events[0].1), ("DP-1", 0));
+        assert!(!events[0].2.is_empty());
+
+        stage_mixed_batch(&mut state);
+        let _ = state.remove_output(dp);
+        assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 0);
+        assert_eq!(state.drain_hdr_revert_events()[0].0, "DP-1");
+    }
+
+    #[test]
+    fn capability_loss_mid_countdown_persists_committed_fields() {
+        let (_tmp, _display, mut state, edp, _dp) = make_state_with_pair();
+        let _ = state
+            .apply_monitor_layout(&[MonitorLayoutEntry {
+                confirm: true,
+                ..rotation_entry("eDP-1", 0, Some(true))
+            }])
+            .expect("confirmed HDR");
+        stage_mixed_batch(&mut state);
+        assert!(state.set_output_hdr_capable(edp, false));
+        assert_eq!(state.outputs.get(edp).expect("edp").info.transform, 1);
+        let saved = state.monitor_store.get("eDP-1").expect("saved");
+        assert_eq!((saved.transform, saved.hdr), (Some(0), false));
+    }
+
+    #[test]
+    fn inactive_session_holds_the_countdown() {
+        let (_tmp, _display, mut state, _edp, dp) = make_state_with_pair();
+        stage_mixed_batch(&mut state);
+        let now = std::time::Instant::now();
+        state.set_display_session_active(false, now);
+        let later = now + std::time::Duration::from_secs(120);
+        assert!(state.tick_display_confirmations(later).is_empty());
+        assert!(state.confirm_output_hdr("DP-1").is_err());
+        state.set_display_session_active(true, later);
+        assert!(state.tick_display_confirmations(later).is_empty());
+        assert!(state.hdr_revert_remaining_secs(dp, later).is_some());
+        let _ = state
+            .confirm_output_hdr("DP-1")
+            .expect("confirm after resume");
+    }
+
+    #[test]
+    fn clamshell_leaves_staged_topology_untouched() {
+        use kylver_core::{Action, DesiredOutputPower, LidStateSource};
+
+        let (_tmp, _display, mut state, edp, _dp) = make_state_with_pair();
+        stage_mixed_batch(&mut state);
+        let before = state.display_transaction().clone();
+        state.dispatch(Action::UpdateLidState {
+            source: LidStateSource::LogindSignal,
+            closed: true,
+        });
+        assert_eq!(
+            state.core.desired_output_power(edp),
+            Some(DesiredOutputPower::ClamshellDisabled)
+        );
+        assert_eq!(state.display_transaction(), &before);
+        assert_eq!(
+            before.effective().desired_power(edp, state.core.power()),
+            state.core.desired_output_power(edp)
         );
     }
 }

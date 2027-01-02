@@ -570,7 +570,7 @@ fn check_output_hdr_and_blur_rect(
 
     mgr.set_output_hdr_enabled("DP-1".to_owned(), 1);
     f.pump();
-    assert!(f.state.pending_display_confirmations.contains_key(&dp1));
+    assert!(f.state.display_transaction().is_awaiting(dp1));
     assert!(
         f.client
             .hdr_revert_events
@@ -579,7 +579,7 @@ fn check_output_hdr_and_blur_rect(
     );
     mgr.confirm_output_hdr("DP-1".to_owned(), 1);
     f.pump();
-    assert!(!f.state.pending_display_confirmations.contains_key(&dp1));
+    assert!(!f.state.display_transaction().is_awaiting(dp1));
     assert!(f.state.outputs.get(dp1).expect("dp1").info.hdr_enabled);
 
     mgr.set_output_hdr_enabled("DP-1".to_owned(), 0);

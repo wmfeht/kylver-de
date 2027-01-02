@@ -266,7 +266,11 @@ fn promote_single_overflow_connector(
     summary.async_flip_capable = async_capable;
     summary.hdr_capable = can_hdr;
     summary.hdr_enabled = slot.hdr_enabled;
-    if let Err(err) = rt.state.reconfigure_output(output_id, summary) {
+    if rt.state.display_transaction().is_awaiting(output_id) && !summary.hdr_enabled {
+        let _ = rt
+            .state
+            .report_display_apply_failure(output_id, "HDR failed to initialize; reverted to SDR");
+    } else if let Err(err) = rt.state.normalize_display_mode(output_id, summary) {
         warn!(
             ?output_id,
             connector = %target.disc.name,

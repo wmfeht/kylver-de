@@ -239,14 +239,21 @@ fn set_protected(state: &mut KylverState, id: PanelId, protected: bool) {
 }
 
 fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
+    let relocating = !visible
+        && state
+            .shell
+            .panel_mut(id)
+            .is_some_and(|panel| panel.panel_key == HDR_POPOVER_PANEL_KEY)
+        && state.absorb_stale_hdr_popover_hide();
     let Some(panel) = state.shell.panel_mut(id) else {
         return;
     };
     let was_visible = panel.visible;
     let is_capture_overlay = panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY;
-    let is_hdr_popover = panel.panel_key == HDR_POPOVER_PANEL_KEY;
+    let is_hdr_popover = panel.panel_key == HDR_POPOVER_PANEL_KEY && !relocating;
     let is_exclusive = panel.keyboard_interactivity == KeyboardInteractivity::Exclusive;
-    let had_pin = panel.pinned_output_override.is_some() || panel.pinned_open_deadline.is_some();
+    let had_pin = !relocating
+        && (panel.pinned_output_override.is_some() || panel.pinned_open_deadline.is_some());
 
     if visible {
         panel.pinned_open_deadline = None;
@@ -254,6 +261,8 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
             return;
         }
         panel.visible = true;
+    } else if relocating {
+        panel.visible = false;
     } else {
         panel.mark_hidden();
     }
@@ -288,8 +297,7 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         }
     }
     if visible && is_hdr_popover {
-        state.hdr_popover_close_emitted = false;
-        state.hdr_state_dirty_for_popover = true;
+        state.on_hdr_popover_shown();
     }
     state.sync_shell_exclusive_zone();
     state.sync_shell_keyboard_focus();

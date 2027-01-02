@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kylver_core::OutputId;
+use kylver_core::display_transaction::{
+    DisplayAction, DisplayEdit, DisplayRejection, HdrPersistence, HdrPopoverRequest, HdrPopoverVerb,
+};
 use kylver_protocol::ipc::{HdrPopoverStateSnapshot, HdrRevertPendingSnapshot, OutputSummary};
 use kylver_tokens::hdr::builtin_hdr_presets;
 use tracing::warn;
@@ -10,25 +13,15 @@ use tracing::warn;
 use crate::{
     color_management::edid_calibration_from_summary,
     monitors::{
-        PendingOutputChange, SavedMonitorConfig, TearingPolicy, VrrMode, logical_output_size,
+        PendingOutputChange, TearingPolicy, VrrMode, logical_output_size,
         reflow::{LogicalOutputRect, resolve_reflow_positions},
     },
 };
 
 use super::KylverState;
-
-pub const DISPLAY_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15);
+use super::display_transaction::pending_change_from_summary;
 
 pub type HdrCapabilityResolver = Box<dyn Fn(OutputId, &OutputSummary, bool) -> bool>;
-
-#[derive(Clone, Debug)]
-pub struct PendingDisplayConfirmation {
-    pub output_name: String,
-    pub previous: SavedMonitorConfig,
-    pub deadline: Instant,
-    pub last_broadcast_secs: u8,
-    pub suppress_popover: bool,
-}
 
 pub(super) struct MonitorModeUpdate {
     pub(super) width: Option<u32>,
@@ -48,81 +41,20 @@ pub(super) struct MonitorPolicyUpdate {
     pub(super) hdr: Option<bool>,
 }
 
-pub(super) fn pending_change_from_summary(updated: &OutputSummary) -> PendingOutputChange {
-    PendingOutputChange {
-        name: updated.name.clone(),
-        width: updated.width,
-        height: updated.height,
-        refresh_mhz: updated.refresh_mhz,
-        scale_120: updated.scale_120,
-        transform: updated.transform,
-        x: updated.x,
-        y: updated.y,
-        enabled: updated.enabled,
-        mirror_of: updated.mirror_of.clone(),
-        vrr: updated.vrr,
-        tearing: updated.tearing,
-        hdr: updated.hdr_enabled,
+impl MonitorPolicyUpdate {
+    pub(super) fn edit(
+        &self,
+        output: OutputId,
+        confirm: bool,
+        suppress_prompt: bool,
+    ) -> DisplayEdit {
+        DisplayEdit {
+            output,
+            hdr: self.hdr,
+            confirm,
+            suppress_prompt,
+        }
     }
-}
-
-fn saved_from_summary(summary: &OutputSummary, hdr: bool) -> SavedMonitorConfig {
-    SavedMonitorConfig {
-        name: summary.name.clone(),
-        id: None,
-        width: Some(summary.width),
-        height: Some(summary.height),
-        refresh_mhz: Some(summary.refresh_mhz),
-        scale_120: Some(summary.scale_120),
-        transform: Some(summary.transform),
-        x: Some(summary.x),
-        y: Some(summary.y),
-        mirror_of: summary.mirror_of.clone(),
-        enabled: Some(summary.enabled),
-        serial: (!summary.serial.trim().is_empty()).then(|| summary.serial.clone()),
-        tearing: summary.tearing,
-        vrr: summary.vrr,
-        hdr,
-    }
-}
-
-fn apply_saved_onto_summary(base: &OutputSummary, saved: &SavedMonitorConfig) -> OutputSummary {
-    let mut next = base.clone();
-    if let Some(w) = saved.width {
-        next.width = w;
-    }
-    if let Some(h) = saved.height {
-        next.height = h;
-    }
-    if let Some(hz) = saved.refresh_mhz {
-        next.refresh_mhz = hz;
-    }
-    if let Some(s) = saved.scale_120 {
-        next.scale_120 = s;
-    }
-    if let Some(t) = saved.transform {
-        next.transform = t;
-    }
-    if let Some(x) = saved.x {
-        next.x = x;
-    }
-    if let Some(y) = saved.y {
-        next.y = y;
-    }
-    if let Some(en) = saved.enabled {
-        next.enabled = en;
-    }
-    next.mirror_of.clone_from(&saved.mirror_of);
-    next.vrr = saved.vrr;
-    next.tearing = saved.tearing;
-    next.hdr_enabled = saved.hdr;
-    if !next.hdr_enabled {
-        next.hdr_active = false;
-    }
-    if !next.enabled || next.vrr == VrrMode::Off || !next.vrr_capable {
-        next.vrr_active = false;
-    }
-    next
 }
 
 impl KylverState {
@@ -303,27 +235,6 @@ impl KylverState {
         self.output_management.validate_changes(&[change])
     }
 
-    pub(super) fn persist_confirmed_monitor(
-        &mut self,
-        updated: &OutputSummary,
-        confirmed_hdr: bool,
-    ) {
-        let saved = saved_from_summary(updated, confirmed_hdr);
-        if let Err(err) = self.monitor_store.upsert_and_save(saved) {
-            warn!(error = %err, "failed to persist monitors.toml");
-        }
-    }
-
-    pub(super) fn queue_pending_output_change(
-        &mut self,
-        target_id: OutputId,
-        updated: &OutputSummary,
-    ) {
-        if let Some(managed) = self.outputs.get_mut(target_id) {
-            managed.pending_change = Some(pending_change_from_summary(updated));
-        }
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "preserves existing 12-argument public signature while delegating to apply_monitor_set_with_hdr"
@@ -384,6 +295,7 @@ impl KylverState {
         confirm: bool,
         suppress_confirm_popover: bool,
     ) -> Result<OutputSummary, String> {
+        self.observe_display_topology();
         let target_id = self.resolve_monitor_set_target(name)?;
         let prev = self
             .outputs
@@ -419,39 +331,21 @@ impl KylverState {
         // Run synchronous backend atomic validator strictly before mutating OutputRegistry.
         if let Err(err) = self.run_output_config_validator(&next) {
             if policy_update.hdr == Some(true) {
-                self.queue_hdr_revert_event(next.name.clone(), 0, err.clone());
+                self.queue_hdr_revert_error(&next.name, &err);
             }
             return Err(err);
         }
 
-        let prev_hdr = prev.hdr_enabled;
-        let updated = self.reconfigure_output(target_id, next)?;
-        self.queue_pending_output_change(target_id, &updated);
-
-        let now = Instant::now();
-        let confirmed_hdr = self.reconcile_display_confirmation(
-            target_id,
-            &prev,
-            prev_hdr,
-            &updated,
-            confirm,
-            suppress_confirm_popover,
-            &policy_update,
-            now,
-        );
-        self.persist_confirmed_monitor(&updated, confirmed_hdr);
-
-        if prev_hdr != updated.hdr_enabled {
-            self.set_output_hdr_active(target_id, updated.hdr_enabled);
-            self.notify_color_management_output_changed(target_id);
-            self.hdr_state_dirty_for_popover = true;
-        }
-        if let Some(old_rect) = old_rect
-            && x.is_none()
-            && y.is_none()
-        {
-            self.reflow_neighbours(target_id, old_rect, &updated);
-        }
+        let reflow_from = old_rect.filter(|_| x.is_none() && y.is_none());
+        let mut edits = vec![policy_update.edit(target_id, confirm, suppress_confirm_popover)];
+        let updated = self.with_display_batch(|state| {
+            let updated = state.reconfigure_output(target_id, next)?;
+            if let Some(old_rect) = reflow_from {
+                edits.extend(state.reflow_neighbours(target_id, old_rect, &updated));
+            }
+            Ok::<_, String>(updated)
+        })?;
+        self.submit_display_edits(edits);
         Ok(updated)
     }
 
@@ -460,7 +354,7 @@ impl KylverState {
         target_id: OutputId,
         old_rect: LogicalOutputRect,
         updated: &OutputSummary,
-    ) {
+    ) -> Vec<DisplayEdit> {
         let new_size = logical_rect(updated).size;
         let neighbours: Vec<(OutputId, OutputSummary, LogicalOutputRect)> = self
             .outputs
@@ -480,114 +374,16 @@ impl KylverState {
                 Some((id, info))
             })
             .collect();
+        let mut edits = Vec::with_capacity(moves.len());
         for (id, info) in moves {
             match self.reconfigure_output(id, info) {
-                Ok(moved) => {
-                    self.queue_pending_output_change(id, &moved);
-                    let confirmed_hdr =
-                        moved.hdr_enabled && !self.pending_display_confirmations.contains_key(&id);
-                    self.persist_confirmed_monitor(&moved, confirmed_hdr);
-                }
+                Ok(_) => edits.push(DisplayEdit::implicit(id)),
                 Err(err) => {
                     warn!(output = ?id, error = %err, "failed to reflow neighbouring monitor")
                 }
             }
         }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reconciles confirmation guard transitions directly from apply_monitor_set_with_hdr"
-    )]
-    pub(super) fn reconcile_display_confirmation(
-        &mut self,
-        target_id: OutputId,
-        prev: &OutputSummary,
-        prev_hdr: bool,
-        updated: &OutputSummary,
-        confirm: bool,
-        suppress_popover: bool,
-        policy: &MonitorPolicyUpdate,
-        now: Instant,
-    ) -> bool {
-        if !prev_hdr && updated.hdr_enabled && !confirm {
-            let secs = DISPLAY_CONFIRMATION_TIMEOUT.as_secs() as u8;
-            let deadline = now + DISPLAY_CONFIRMATION_TIMEOUT;
-            let serial = (!prev.serial.trim().is_empty()).then_some(prev.serial.as_str());
-            let mut prev_saved = self
-                .monitor_store
-                .get_for_output(&prev.name, serial)
-                .cloned()
-                .unwrap_or_else(|| saved_from_summary(prev, false));
-            // Always force `hdr = false` on revert target so a stale `monitors.toml` cannot
-            // revert an unconfirmed HDR toggle back to HDR.
-            prev_saved.hdr = false;
-
-            let entry = self
-                .pending_display_confirmations
-                .entry(target_id)
-                .or_insert_with(|| PendingDisplayConfirmation {
-                    output_name: updated.name.clone(),
-                    previous: prev_saved,
-                    deadline,
-                    last_broadcast_secs: secs,
-                    suppress_popover,
-                });
-            entry.output_name.clone_from(&updated.name);
-            entry.deadline = deadline;
-            entry.last_broadcast_secs = secs;
-            entry.suppress_popover = suppress_popover;
-
-            self.queue_hdr_revert_event(updated.name.clone(), secs, String::new());
-            if !suppress_popover && self.shell.is_connected() {
-                self.queue_hdr_popover_command("open", None, updated.name.clone());
-            }
-            return false;
-        }
-
-        if policy.hdr == Some(false) {
-            if self
-                .pending_display_confirmations
-                .remove(&target_id)
-                .is_some()
-            {
-                self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
-            }
-            return false;
-        }
-
-        if policy.enabled == Some(false) {
-            if self
-                .pending_display_confirmations
-                .remove(&target_id)
-                .is_some()
-            {
-                self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
-                return false;
-            }
-            let serial = (!updated.serial.trim().is_empty()).then_some(updated.serial.as_str());
-            return self
-                .monitor_store
-                .get_for_output(&updated.name, serial)
-                .is_some_and(|cfg| cfg.hdr);
-        }
-
-        if confirm && updated.hdr_enabled {
-            if self
-                .pending_display_confirmations
-                .remove(&target_id)
-                .is_some()
-            {
-                self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
-            }
-            return true;
-        }
-
-        // Preserve confirmed `monitors.toml` HDR bit if a non-HDR edit occurs mid-countdown.
-        if self.pending_display_confirmations.contains_key(&target_id) {
-            return false;
-        }
-        updated.hdr_enabled
+        edits
     }
 
     pub fn set_output_hdr_enabled(
@@ -615,123 +411,48 @@ impl KylverState {
     }
 
     pub fn confirm_output_hdr(&mut self, name: &str) -> Result<OutputSummary, String> {
-        let target_id = self.resolve_monitor_set_target(name)?;
-        let Some(conf) = self.pending_display_confirmations.remove(&target_id) else {
-            return Err(format!(
-                "no pending HDR confirmation for monitor `{}`",
-                name.trim()
-            ));
-        };
-        let updated = self
-            .outputs
-            .get(target_id)
-            .map(|m| m.info.clone())
-            .ok_or_else(|| format!("unknown monitor `{}`", conf.output_name))?;
-        self.persist_confirmed_monitor(&updated, updated.hdr_enabled);
-        self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
-        self.hdr_state_dirty_for_popover = true;
-        self.push_shell_state_snapshot();
-        Ok(updated)
+        let output = self.resolve_monitor_set_target(name)?;
+        self.settle_display_transaction(name, output, DisplayAction::Confirm { output })
     }
 
     pub fn revert_output_hdr(&mut self, name: &str) -> Result<OutputSummary, String> {
-        let target_id = self.resolve_monitor_set_target(name)?;
-        let Some(conf) = self.pending_display_confirmations.remove(&target_id) else {
-            return Err(format!(
-                "no pending HDR confirmation for monitor `{}`",
-                name.trim()
-            ));
-        };
-        self.apply_safety_revert(target_id, conf)
+        let output = self.resolve_monitor_set_target(name)?;
+        self.settle_display_transaction(name, output, DisplayAction::Revert { output })
     }
 
-    fn apply_safety_revert(
+    fn settle_display_transaction(
         &mut self,
-        target_id: OutputId,
-        conf: PendingDisplayConfirmation,
+        name: &str,
+        output: OutputId,
+        action: DisplayAction<super::display_transaction::DisplayPolicy>,
     ) -> Result<OutputSummary, String> {
-        let current = self
-            .outputs
-            .get(target_id)
-            .map(|m| m.info.clone())
-            .ok_or_else(|| format!("unknown monitor `{}`", conf.output_name))?;
-        let candidate = apply_saved_onto_summary(&current, &conf.previous);
-
-        // Safety revert strictly bypasses `OutputConfigValidator` and falls back to enabled
-        // independent SDR if restoring `previous.enabled == Some(false)` would leave zero active
-        // outputs or if restoring `mirror_of` would fail.
-        let leaves_zero_outputs = !candidate.enabled
-            && !self
-                .outputs
-                .iter()
-                .any(|m| m.id != target_id && m.info.enabled);
-        let fallback_to_safe_sdr = |err: &str, base: OutputSummary| {
-            warn!(
-                output = %conf.output_name,
-                error = %err,
-                "HDR safety revert target invalid; falling back to enabled independent SDR"
-            );
-            let mut safe = base;
-            safe.enabled = true;
-            safe.mirror_of = None;
-            safe.hdr_enabled = false;
-            safe.hdr_active = false;
-            safe
-        };
-        let updated = if leaves_zero_outputs {
-            let safe = fallback_to_safe_sdr(
-                "previous disabled state would leave zero outputs",
-                candidate,
-            );
-            self.reconfigure_output(target_id, safe)?
-        } else {
-            match self.reconfigure_output(target_id, candidate.clone()) {
-                Ok(out) => out,
-                Err(err) => {
-                    let safe = fallback_to_safe_sdr(&err, candidate);
-                    self.reconfigure_output(target_id, safe)?
-                }
+        self.observe_staged_display_topology();
+        match self.dispatch_display(action).rejected {
+            Some(DisplayRejection::NothingPending) => {
+                return Err(format!(
+                    "no pending HDR confirmation for monitor `{}`",
+                    name.trim()
+                ));
             }
-        };
-
-        self.queue_pending_output_change(target_id, &updated);
-        self.persist_confirmed_monitor(&updated, updated.hdr_enabled);
-        self.set_output_hdr_active(target_id, updated.hdr_enabled);
-        self.notify_color_management_output_changed(target_id);
-        self.queue_hdr_revert_event(updated.name.clone(), 0, String::new());
-        self.hdr_state_dirty_for_popover = true;
-        Ok(updated)
+            Some(DisplayRejection::SessionInactive) => {
+                return Err(
+                    "cannot confirm display configuration while session VT is inactive".to_owned(),
+                );
+            }
+            None => {}
+        }
+        self.outputs
+            .get(output)
+            .map(|m| m.info.clone())
+            .ok_or_else(|| format!("unknown monitor `{}`", name.trim()))
     }
 
     pub fn tick_display_confirmations(&mut self, now: Instant) -> Vec<(OutputId, String)> {
-        let ids: Vec<OutputId> = self.pending_display_confirmations.keys().copied().collect();
-        let mut expired = Vec::new();
-        for id in ids {
-            let Some(conf) = self.pending_display_confirmations.get_mut(&id) else {
-                continue;
-            };
-            if now >= conf.deadline {
-                expired.push(id);
-                continue;
-            }
-            let remaining = remaining_secs_ceil(conf.deadline, now);
-            if remaining != conf.last_broadcast_secs {
-                conf.last_broadcast_secs = remaining;
-                let out_name = conf.output_name.clone();
-                self.queue_hdr_revert_event(out_name, remaining, String::new());
-                self.hdr_state_dirty_for_popover = true;
-                self.push_shell_state_snapshot();
-            }
+        if self.display.transaction.staged().is_none() {
+            return Vec::new();
         }
-        let mut reverted = Vec::new();
-        for id in expired {
-            if let Some(conf) = self.pending_display_confirmations.remove(&id) {
-                let name = conf.output_name.clone();
-                let _ = self.apply_safety_revert(id, conf);
-                reverted.push((id, name));
-            }
-        }
-        reverted
+        self.dispatch_display(DisplayAction::Tick { now })
+            .rolled_back
     }
 
     pub fn poll_hdr_runtime_events(&mut self) {
@@ -742,11 +463,7 @@ impl KylverState {
     }
 
     pub fn revert_all_pending_display_confirmations(&mut self) {
-        let pending: Vec<(OutputId, PendingDisplayConfirmation)> =
-            self.pending_display_confirmations.drain().collect();
-        for (id, conf) in pending {
-            let _ = self.apply_safety_revert(id, conf);
-        }
+        let _ = self.dispatch_display(DisplayAction::Shutdown);
     }
 
     pub fn shutdown_hdr_state(&mut self) {
@@ -788,8 +505,7 @@ impl KylverState {
             .hdr_store
             .output_config_for(&summary.name, serial)
             .is_some_and(|c| c.force_hdr_capable);
-        let prev_tracked = self.last_force_hdr_capable.insert(id, force);
-        let prev_force = prev_force_hint.or(prev_tracked).unwrap_or(false);
+        let prev_force = prev_force_hint.unwrap_or(false);
 
         if let Some(resolver) = self.hdr_capability_resolver.as_ref() {
             let capable = resolver(id, &summary, force);
@@ -822,15 +538,10 @@ impl KylverState {
     }
 
     pub fn set_output_hdr_capable(&mut self, id: OutputId, capable: bool) -> bool {
-        let Some((name, was_capable, was_enabled, summary_snapshot)) =
-            self.outputs.get(id).map(|m| {
-                (
-                    m.info.name.clone(),
-                    m.info.hdr_capable,
-                    m.info.hdr_enabled,
-                    m.info.clone(),
-                )
-            })
+        let Some((was_capable, summary_snapshot)) = self
+            .outputs
+            .get(id)
+            .map(|m| (m.info.hdr_capable, m.info.clone()))
         else {
             return false;
         };
@@ -840,71 +551,85 @@ impl KylverState {
         if let Some(managed) = self.outputs.get_mut(id) {
             managed.info.hdr_capable = capable;
         }
-        if !capable && was_enabled {
-            let mut next = summary_snapshot;
-            next.hdr_capable = false;
-            next.hdr_enabled = false;
-            next.hdr_active = false;
-            if let Ok(updated) = self.reconfigure_output(id, next) {
-                self.queue_pending_output_change(id, &updated);
-                self.persist_confirmed_monitor(&updated, false);
-            }
-            if self.pending_display_confirmations.remove(&id).is_some() {
-                self.queue_hdr_revert_event(name, 0, String::new());
-            }
-            self.set_output_hdr_active(id, false);
-            self.notify_color_management_output_changed(id);
-            self.hdr_state_dirty_for_popover = true;
+        if !capable && summary_snapshot.hdr_enabled {
+            self.drop_hdr_after_capability_loss(id, summary_snapshot);
         } else {
             self.push_shell_state_snapshot();
         }
         true
     }
 
-    pub(super) fn prune_pending_confirmation_for(&mut self, id: OutputId, output_name: &str) {
-        if self.pending_display_confirmations.remove(&id).is_some() {
-            if let Some(managed) = self.outputs.get_mut(id) {
-                managed.info.hdr_enabled = false;
-                managed.info.hdr_active = false;
-            }
-            self.queue_hdr_revert_event(output_name.to_owned(), 0, String::new());
-            self.hdr_state_dirty_for_popover = true;
+    fn drop_hdr_after_capability_loss(&mut self, id: OutputId, mut next: OutputSummary) {
+        if self.display.transaction.is_awaiting(id)
+            && self.report_display_apply_failure(
+                id,
+                "HDR is no longer available on this display; reverted to SDR",
+            )
+        {
+            return;
         }
+        next.hdr_capable = false;
+        next.hdr_enabled = false;
+        next.hdr_active = false;
+        if let Ok(updated) = self.reconfigure_output(id, next) {
+            if let Some(managed) = self.outputs.get_mut(id) {
+                managed.pending_change = Some(pending_change_from_summary(&updated));
+            }
+            self.persist_observed_display_output(id, &updated, HdrPersistence::Save(false));
+        }
+        self.set_output_hdr_active(id, false);
+        self.notify_color_management_output_changed(id);
+        self.invalidate_hdr_popover();
     }
 
     #[must_use]
     pub fn hdr_revert_remaining_secs(&self, output_id: OutputId, now: Instant) -> Option<u8> {
-        let conf = self.pending_display_confirmations.get(&output_id)?;
-        Some(remaining_secs_ceil(conf.deadline, now))
+        self.display.transaction.remaining_secs(output_id, now)
     }
 
-    pub(crate) fn queue_hdr_revert_event(
-        &mut self,
-        output_name: String,
-        remaining_secs: u8,
-        error_message: String,
-    ) {
-        let truncated = crate::hdr_store::truncate_utf8(&error_message, 1024).to_owned();
-        self.pending_hdr_revert_events
-            .push((output_name, remaining_secs, truncated));
+    pub(super) fn queue_hdr_revert_error(&mut self, output_name: &str, error_message: &str) {
+        let truncated = crate::hdr_store::truncate_utf8(error_message, 1024);
+        self.display.popover.push_error(output_name, truncated);
     }
 
     pub fn drain_hdr_revert_events(&mut self) -> Vec<(String, u8, String)> {
-        std::mem::take(&mut self.pending_hdr_revert_events)
+        self.display
+            .popover
+            .take_events()
+            .into_iter()
+            .map(|e| {
+                let error = crate::hdr_store::truncate_utf8(&e.error, 1024).to_owned();
+                (e.output_name, e.remaining_secs, error)
+            })
+            .collect()
     }
 
     pub(crate) fn queue_hdr_popover_command(
         &mut self,
-        action: &str,
-        window_id: Option<u64>,
+        verb: HdrPopoverVerb,
+        window: Option<kylver_core::WindowId>,
         output_name: String,
     ) {
-        self.pending_hdr_popover_commands
-            .push((action.to_owned(), window_id, output_name));
+        self.display.popover.request(HdrPopoverRequest {
+            verb,
+            window,
+            output_name,
+        });
     }
 
     pub fn drain_hdr_popover_commands(&mut self) -> Vec<(String, Option<u64>, String)> {
-        std::mem::take(&mut self.pending_hdr_popover_commands)
+        self.display
+            .popover
+            .take_requests()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.verb.as_str().to_owned(),
+                    r.window.map(|w| w.0),
+                    r.output_name,
+                )
+            })
+            .collect()
     }
 
     #[must_use]
@@ -939,13 +664,14 @@ impl KylverState {
             self.hdr_store
                 .effective_calibration(&output.info.name, serial, edid);
 
-        let now = Instant::now();
         let revert_pending = self
-            .hdr_revert_remaining_secs(output.id, now)
-            .map(|remaining_secs| HdrRevertPendingSnapshot {
-                output_name: output.info.name.clone(),
-                remaining_secs,
-                error_message: None,
+            .display
+            .popover
+            .status(&self.display.transaction, output.id, Instant::now())
+            .map(|status| HdrRevertPendingSnapshot {
+                output_name: status.output_name,
+                remaining_secs: status.remaining_secs,
+                error_message: status.notice,
             });
 
         let mut snap = HdrPopoverStateSnapshot {
@@ -1026,12 +752,6 @@ pub(super) fn logical_rect(info: &OutputSummary) -> LogicalOutputRect {
     }
 }
 
-fn remaining_secs_ceil(deadline: Instant, now: Instant) -> u8 {
-    let rem = deadline.saturating_duration_since(now);
-    let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
-    secs.min(u64::from(u8::MAX)) as u8
-}
-
 #[cfg(test)]
 mod hdr_tests {
     use std::sync::{
@@ -1039,12 +759,15 @@ mod hdr_tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use std::time::Duration;
+
     use kylver_core::Size;
+    use kylver_core::display_transaction::DISPLAY_CONFIRMATION_TIMEOUT;
     use smithay::reexports::wayland_server::Display;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::monitors::MonitorConfigStore;
+    use crate::monitors::{MonitorConfigStore, SavedMonitorConfig};
 
     fn make_state_with_pair() -> (
         TempDir,
@@ -1133,7 +856,7 @@ mod hdr_tests {
         reject_next.store(false, Ordering::SeqCst);
         let updated = state.set_output_hdr_enabled("DP-1", true).expect("arm hdr");
         assert!(updated.hdr_enabled);
-        assert!(state.pending_display_confirmations.contains_key(&out1));
+        assert!(state.display_transaction().is_awaiting(out1));
         assert!(
             !MonitorConfigStore::load_from_path(tmp.path().join("monitors.toml"))
                 .get("DP-1")
@@ -1143,7 +866,7 @@ mod hdr_tests {
         );
 
         // Re-applying scale mid-countdown preserves original confirmed `previous` config.
-        let orig_prev = state.pending_display_confirmations[&out1].previous.clone();
+        let orig_prev = state.display_transaction().committed().clone();
         let _ = state
             .apply_monitor_set_with_hdr(
                 "DP-1",
@@ -1163,10 +886,7 @@ mod hdr_tests {
                 true,
             )
             .expect("reapply scale");
-        assert_eq!(
-            state.pending_display_confirmations[&out1].previous,
-            orig_prev
-        );
+        assert_eq!(state.display_transaction().committed(), &orig_prev);
 
         // Revert MUST succeed even when validator rejects everything (e.g. inactive VT).
         reject_next.store(true, Ordering::SeqCst);
@@ -1174,15 +894,14 @@ mod hdr_tests {
             .revert_output_hdr("DP-1")
             .expect("revert bypasses validator");
         assert!(!reverted.hdr_enabled);
-        assert!(!state.pending_display_confirmations.contains_key(&out1));
+        assert!(!state.display_transaction().is_awaiting(out1));
 
         // Expiry automatically reverts to SDR and persists hdr = false.
         reject_next.store(false, Ordering::SeqCst);
         let _ = state
             .set_output_hdr_enabled("DP-1", true)
             .expect("re-enable");
-        let past_deadline =
-            state.pending_display_confirmations[&out1].deadline + Duration::from_secs(1);
+        let past_deadline = Instant::now() + DISPLAY_CONFIRMATION_TIMEOUT + Duration::from_secs(1);
         let expired = state.tick_display_confirmations(past_deadline);
         assert_eq!(expired, vec![(out1, "DP-1".to_owned())]);
         assert!(!state.outputs.get(out1).expect("out1").info.hdr_enabled);
@@ -1204,25 +923,26 @@ mod hdr_tests {
     #[test]
     fn revert_falls_back_to_independent_sdr_when_previous_disabled_would_leave_zero_outputs() {
         let (_tmp, _d, mut state, out1, out2) = make_state_with_pair();
-        let mut dp2_off = state.outputs.get(out2).expect("out2").info.clone();
-        dp2_off.enabled = false;
+        let mut dp1_off = state.outputs.get(out1).expect("out1").info.clone();
+        dp1_off.enabled = false;
         state
-            .reconfigure_output(out2, dp2_off)
-            .expect("disable dp2");
-        let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm hdr");
-        state
-            .pending_display_confirmations
-            .get_mut(&out1)
-            .expect("conf")
-            .previous
-            .enabled = Some(false);
+            .reconfigure_output(out1, dp1_off)
+            .expect("disable dp1");
+        let _ = state
+            .apply_monitor_layout(&[kylver_protocol::ipc::MonitorLayoutEntry {
+                name: "DP-1".to_owned(),
+                enabled: Some(true),
+                hdr: Some(true),
+                ..Default::default()
+            }])
+            .expect("arm hdr");
 
-        let reverted = state
-            .revert_output_hdr("DP-1")
-            .expect("safe fallback revert");
+        let _ = state.remove_output(out2);
+        let reverted = &state.outputs.get(out1).expect("out1").info;
         assert!(reverted.enabled, "must stay enabled in independent SDR");
         assert!(reverted.mirror_of.is_none());
         assert!(!reverted.hdr_enabled);
+        assert!(state.display_transaction().staged().is_none());
     }
 
     #[test]
@@ -1231,7 +951,7 @@ mod hdr_tests {
         let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm");
         assert!(state.set_output_hdr_capable(out1, false));
         assert!(!state.outputs.get(out1).expect("out1").info.hdr_enabled);
-        assert!(state.pending_display_confirmations.is_empty());
+        assert!(state.display_transaction().staged().is_none());
 
         let _ = state.set_output_hdr_enabled("DP-2", true).expect("arm dp2");
         let mut dp2_off = state.outputs.get(out2).expect("out2").info.clone();
@@ -1239,7 +959,7 @@ mod hdr_tests {
         state
             .reconfigure_output(out2, dp2_off)
             .expect("disable dp2");
-        assert!(!state.pending_display_confirmations.contains_key(&out2));
+        assert!(!state.display_transaction().is_awaiting(out2));
         assert!(!state.outputs.get(out2).expect("out2").info.hdr_enabled);
 
         // Stale `hdr = true` in monitors.toml must NEVER cause revert target to stay in HDR.
@@ -1254,7 +974,12 @@ mod hdr_tests {
             .expect("seed stale hdr=true");
         let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
         assert!(
-            !state.pending_display_confirmations[&out1].previous.hdr,
+            !state
+                .display_transaction()
+                .committed()
+                .get(out1)
+                .expect("committed")
+                .hdr,
             "revert target must always force hdr = false"
         );
         let reverted = state.revert_output_hdr("DP-1").expect("revert dp1");
@@ -1262,7 +987,7 @@ mod hdr_tests {
     }
 
     #[test]
-    fn unseeded_force_hdr_capable_true_to_false_tears_down_hdr_and_removal_clears_cache() {
+    fn unseeded_force_hdr_capable_true_to_false_tears_down_hdr() {
         let (tmp, _d, mut state, out1, _out2) = make_state_with_pair();
         let hdr_path = tmp.path().join("hdr.toml");
         std::fs::write(
@@ -1271,8 +996,6 @@ mod hdr_tests {
         )
         .expect("write initial hdr.toml");
         state.hdr_store = crate::hdr_store::HdrConfigStore::load_from_path(&hdr_path);
-        // Intentionally leave `last_force_hdr_capable` empty (simulating fresh startup).
-        assert!(state.last_force_hdr_capable.is_empty());
         let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
 
         let prev_flags = state.capture_force_hdr_capable_flags();
@@ -1289,14 +1012,7 @@ mod hdr_tests {
 
         assert!(!state.outputs.get(out1).expect("out1").info.hdr_capable);
         assert!(!state.outputs.get(out1).expect("out1").info.hdr_enabled);
-        assert!(state.pending_display_confirmations.is_empty());
-        assert_eq!(
-            state.last_force_hdr_capable.get(&out1).copied(),
-            Some(false)
-        );
-
-        let _ = state.remove_output(out1);
-        assert!(!state.last_force_hdr_capable.contains_key(&out1));
+        assert!(state.display_transaction().staged().is_none());
     }
 
     #[test]
@@ -1373,7 +1089,7 @@ mod hdr_tests {
             )
             .expect("re-enable dp1 sdr");
         let _ = state.set_output_hdr_enabled("DP-1", true).expect("arm dp1");
-        assert!(state.pending_display_confirmations.contains_key(&out1));
+        assert!(state.display_transaction().is_awaiting(out1));
         let _ = state
             .apply_monitor_set_with_hdr(
                 "DP-1",
@@ -1393,7 +1109,7 @@ mod hdr_tests {
                 true,
             )
             .expect("disable unconfirmed dp1");
-        assert!(!state.pending_display_confirmations.contains_key(&out1));
+        assert!(!state.display_transaction().is_awaiting(out1));
         assert!(
             state
                 .monitor_store

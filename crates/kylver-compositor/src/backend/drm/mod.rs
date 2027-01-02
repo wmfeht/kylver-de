@@ -18,6 +18,7 @@ mod cursor_plan;
 mod cursor_sync;
 mod direct_scanout;
 mod direct_scanout_tap;
+mod display_batch;
 mod dmabuf_feedback_sync;
 mod dpms_lid;
 mod event_loop;

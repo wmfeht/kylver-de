@@ -93,6 +93,7 @@ fn remove_overflow_connectors_for_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
 }
 
 pub(super) fn teardown_gpu_outputs_for_removal(rt: &mut DrmRuntime, gpu_node: DrmNode) {
+    super::display_batch::rollback_before_gpu_removal(rt, gpu_node);
     let slot_ids: Vec<OutputId> = rt
         .outputs
         .iter()

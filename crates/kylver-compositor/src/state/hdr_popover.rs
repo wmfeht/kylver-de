@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use kylver_core::display_transaction::{HdrNoticePlacement, HdrPopoverTarget};
 use kylver_core::{OutputId, WindowId};
 use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
@@ -11,7 +12,25 @@ pub(crate) const HDR_POPOVER_PIN_OPEN_DEADLINE: Duration = Duration::from_millis
 
 impl KylverState {
     pub(crate) fn clear_active_hdr_popover_target(&mut self) {
-        self.active_hdr_popover_target = None;
+        self.display.popover.dismissed();
+    }
+
+    pub(crate) fn absorb_stale_hdr_popover_hide(&mut self) -> bool {
+        self.display.popover.absorb_stale_hide(Instant::now())
+    }
+
+    pub(crate) fn invalidate_hdr_popover(&mut self) {
+        self.display.popover.invalidate();
+    }
+
+    pub(crate) fn on_hdr_popover_shown(&mut self) {
+        self.display.popover.shown();
+    }
+
+    pub(super) fn detach_hdr_popover_window(&mut self, window: WindowId) {
+        if self.display.popover.detach_window(window) {
+            self.clear_hdr_ab_compare_and_notify();
+        }
     }
 
     pub(crate) fn clear_hdr_ab_compare_and_notify(&mut self) {
@@ -26,29 +45,13 @@ impl KylverState {
         output_name: &str,
         error_message: String,
     ) {
-        let trimmed = output_name.trim();
         let truncated = crate::hdr_store::truncate_utf8(&error_message, 1024);
-        let duplicate = self
-            .pending_hdr_revert_events
-            .last()
-            .is_some_and(|(out, secs, err)| {
-                *secs == 0
-                    && err == truncated
-                    && if trimmed.is_empty() {
-                        !out.is_empty()
-                    } else {
-                        out.trim() == trimmed
-                    }
-            });
-        if !duplicate {
-            self.queue_hdr_revert_event(trimmed.to_owned(), 0, error_message);
-        }
+        self.display.popover.report_error(output_name, truncated);
     }
 
     pub(crate) fn close_hdr_popover(&mut self) {
         self.clear_hdr_ab_compare_and_notify();
-        self.active_hdr_popover_target = None;
-        self.hdr_popover_close_emitted = true;
+        self.display.popover.closed();
         let had_pin = self.shell.hdr_popover_panel_mut().is_some_and(|panel| {
             let cleared =
                 panel.pinned_output_override.is_some() || panel.pinned_open_deadline.is_some();
@@ -64,7 +67,7 @@ impl KylverState {
 
     pub(crate) fn close_hdr_popover_if_active(&mut self) {
         let has_unclosed_panel = self.shell.hdr_popover_panel().is_some_and(|panel| {
-            (panel.visible && !self.hdr_popover_close_emitted)
+            (panel.visible && !self.display.popover.is_closing())
                 || panel.pinned_output_override.is_some()
                 || panel.pinned_open_deadline.is_some()
         });
@@ -73,7 +76,8 @@ impl KylverState {
         for wid in cleared_ab {
             self.notify_window_hdr_changed(wid);
         }
-        if has_unclosed_panel || self.active_hdr_popover_target.is_some() || had_ab {
+        let popover = &self.display.popover;
+        if has_unclosed_panel || popover.target().is_some() || popover.is_displaced() || had_ab {
             self.close_hdr_popover();
         }
     }
@@ -84,18 +88,25 @@ impl KylverState {
             .hdr_popover_panel()
             .is_some_and(|panel| panel.pinned_output_override == Some(output_id));
         let targeted_here = self
-            .active_hdr_popover_target
-            .is_some_and(|(_, oid)| oid == output_id);
+            .display
+            .popover
+            .target()
+            .is_some_and(|target| target.output == output_id);
         if !pinned_here && !targeted_here {
             return;
         }
         self.clear_hdr_ab_compare_and_notify();
-        self.active_hdr_popover_target = None;
-        self.hdr_popover_close_emitted = true;
         if let Some(panel) = self.shell.hdr_popover_panel_mut() {
             panel.pinned_output_override = None;
             panel.pinned_open_deadline = None;
         }
+        if self.display.popover.displace() {
+            if self.shell.is_hdr_popover_visible() {
+                self.display.popover.expect_stale_hide(Instant::now());
+            }
+            return;
+        }
+        self.display.popover.closed();
         self.shell.send_hdr_popover_command("close", None, "");
     }
 
@@ -132,8 +143,10 @@ impl KylverState {
         }
         if action == "toggle" && self.shell.is_hdr_popover_visible() {
             let out_name = self
-                .active_hdr_popover_target
-                .and_then(|(_, oid)| self.outputs.get(oid))
+                .display
+                .popover
+                .target()
+                .and_then(|target| self.outputs.get(target.output))
                 .map(|m| m.info.name.clone())
                 .unwrap_or_default();
             self.clear_hdr_ab_compare_and_notify();
@@ -149,8 +162,13 @@ impl KylverState {
             return;
         };
 
-        self.active_hdr_popover_target = Some((valid_win, out_id));
-        self.hdr_popover_close_emitted = false;
+        let target = HdrPopoverTarget {
+            window: valid_win,
+            output: out_id,
+        };
+        self.display
+            .popover
+            .opened(target, self.display.transaction.revision());
         if let Some(panel) = self.shell.hdr_popover_panel_mut() {
             panel.pinned_output_override = Some(out_id);
             panel.pinned_open_deadline = Some(Instant::now() + HDR_POPOVER_PIN_OPEN_DEADLINE);
@@ -168,7 +186,6 @@ impl KylverState {
         self.shell
             .send_hdr_popover_command(action, valid_win.map(|w| w.0), &out_name);
         self.push_hdr_state_snapshot_for(valid_win, Some(&out_name));
-        self.hdr_state_dirty_for_popover = false;
     }
 
     fn resolve_hdr_popover_output(
@@ -222,13 +239,54 @@ impl KylverState {
                 .flatten();
             self.dispatch_hdr_popover_command(&action, window_id_opt.map(WindowId), output_id);
         }
-        if self.hdr_state_dirty_for_popover && self.shell.is_hdr_popover_visible() {
-            self.hdr_state_dirty_for_popover = false;
-            let (target_win, output_name) = match self.active_hdr_popover_target {
-                Some((win, oid)) => (win, self.outputs.get(oid).map(|out| out.info.name.clone())),
+        self.present_display_notice();
+        let revision = self.display.transaction.revision();
+        if self.display.popover.needs_snapshot(revision) && self.shell.is_hdr_popover_visible() {
+            self.display.popover.snapshot_published(revision);
+            let (target_win, output_name) = match self.display.popover.target() {
+                Some(target) => (
+                    target.window,
+                    self.outputs
+                        .get(target.output)
+                        .map(|out| out.info.name.clone()),
+                ),
                 None => (None, self.focused_output().map(|out| out.info.name.clone())),
             };
             self.push_hdr_state_snapshot_for(target_win, output_name.as_deref());
+        }
+    }
+
+    // Deferred to the flush because DRM rolls back before it removes disconnected outputs.
+    fn present_display_notice(&mut self) {
+        if !self.display.popover.awaits_notice_placement() {
+            return;
+        }
+        if !self.shell.is_connected() {
+            self.abandon_display_notice();
+            return;
+        }
+        self.observe_display_topology();
+        let placement = self.display.popover.place_notice(
+            &self.display.transaction,
+            self.core.power(),
+            self.core.focused_output(),
+        );
+        match placement {
+            HdrNoticePlacement::Unchanged => {}
+            HdrNoticePlacement::Close => self.close_hdr_popover(),
+            HdrNoticePlacement::Open(output) => {
+                self.open_or_toggle_hdr_popover("open", None, Some(output));
+                if self.display.popover.target().is_none() {
+                    self.abandon_display_notice();
+                }
+            }
+        }
+    }
+
+    fn abandon_display_notice(&mut self) {
+        self.display.popover.discard_notice();
+        if self.display.popover.is_displaced() {
+            self.close_hdr_popover();
         }
     }
 

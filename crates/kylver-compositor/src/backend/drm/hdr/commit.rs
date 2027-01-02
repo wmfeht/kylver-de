@@ -498,25 +498,19 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     slot.sync_sdr_pending_mode = Some(slot.current_mode);
 
     rt.state.set_output_hdr_active(output_id, false);
+    let rolled_back = rt.state.display_transaction().is_awaiting(output_id)
+        && rt
+            .state
+            .report_display_apply_failure(output_id, "HDR failed to initialize; reverted to SDR");
     if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
         summary.hdr_enabled = false;
         summary.hdr_active = false;
-        let _ = rt.state.reconfigure_output(output_id, summary.clone());
+        if !rolled_back {
+            let _ = rt.state.reconfigure_output(output_id, summary.clone());
+        }
         let _ = rt
             .state
             .reload_output_calibration_with_primaries(output_id, &summary);
-    }
-    if rt
-        .state
-        .pending_display_confirmations
-        .remove(&output_id)
-        .is_some()
-    {
-        rt.state.queue_hdr_revert_event(
-            output_name,
-            0,
-            "HDR failed to initialize; reverted to SDR".to_owned(),
-        );
     }
     rt.state.notify_color_management_output_changed(output_id);
 }

@@ -37,6 +37,7 @@ mod dpms;
 mod frames;
 mod hardware;
 mod hdr;
+mod hdr_notice;
 mod hdr_pinning;
 mod input_region;
 mod keyboard;

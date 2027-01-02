@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::WindowId;
+use kylver_core::display_transaction::HdrPopoverVerb;
 use kylver_protocol::ipc::{
     ControlResponse, HdrCommand, HdrPresetTarget, MonitorCommand, NightLightCommand, OutputSummary,
 };
@@ -190,7 +191,7 @@ pub(super) fn hdr(state: &mut KylverState, command: HdrCommand) -> ControlRespon
         CaptureGet => serialize_ok("hdr-capture", state.hdr_store.capture()),
         CaptureSet { patch } => match state.hdr_store.update_capture(&patch) {
             Ok(cfg) => {
-                state.hdr_state_dirty_for_popover = true;
+                state.invalidate_hdr_popover();
                 serialize_ok("Updated HDR capture settings", &cfg)
             }
             Err(err) => ControlResponse::err(err),
@@ -284,11 +285,12 @@ fn hdr_popover(
         .or_else(|| state.focused_output())
         .map(|m| m.info.name.clone())
         .unwrap_or_default();
-    state.queue_hdr_popover_command(
-        action.as_str(),
-        target_win.map(|w| w.0),
-        output_name.clone(),
-    );
+    let verb = match action {
+        kylver_protocol::ipc::HdrPopoverAction::Open => HdrPopoverVerb::Open,
+        kylver_protocol::ipc::HdrPopoverAction::Toggle => HdrPopoverVerb::Toggle,
+        kylver_protocol::ipc::HdrPopoverAction::Close => HdrPopoverVerb::Close,
+    };
+    state.queue_hdr_popover_command(verb, target_win, output_name.clone());
     ControlResponse::ok_data(
         format!("HDR popover {} requested", action.as_str()),
         serde_json::json!({
@@ -372,7 +374,7 @@ fn hdr_output_set(
         let _ = super::calibration::reload_output_calibration_with_primaries(state, oid, &info);
     }
     state.notify_color_management_output_changed(oid);
-    state.hdr_state_dirty_for_popover = true;
+    state.invalidate_hdr_popover();
     state.needs_redraw = true;
     state.push_shell_state_snapshot();
     serialize_ok(format!("Updated HDR config for {}", info.name), &updated)
@@ -881,7 +883,7 @@ mod tests {
         );
         assert!(!state.outputs.get(primary).expect("p").info.hdr_capable);
         assert!(!state.outputs.get(primary).expect("p").info.hdr_enabled);
-        assert!(state.pending_display_confirmations.is_empty());
+        assert!(state.display_transaction().staged().is_none());
 
         // Enriched queries populate effective_peak_nits and hdr_revert_remaining_secs consistently.
         state.outputs.get_mut(primary).expect("p").info.hdr_capable = true;

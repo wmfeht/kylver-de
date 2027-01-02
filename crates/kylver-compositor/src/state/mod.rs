@@ -121,6 +121,7 @@ mod capture_actions;
 mod config_input;
 mod config_reloads;
 mod dispatch;
+mod display_transaction;
 mod effects;
 pub(crate) use effects::scrub_user_app_env;
 mod frames;
@@ -177,13 +178,14 @@ mod xdg_output;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 use config_input::build_input_watcher;
+pub use display_transaction::DisplayPolicy;
 pub(crate) use ghost_catalog::ShellLaunchResult;
 use init::build_kylver_state;
 pub(crate) use input_hit_test::{WarpRootPlacement, subsurface_root_and_offset};
 pub(crate) use input_pointer::ActivePointerConstraint;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
-pub use monitor_config::{HdrCapabilityResolver, PendingDisplayConfirmation};
+pub use monitor_config::HdrCapabilityResolver;
 pub(crate) use shell_panels::shell_panel_contains_input_point;
 pub use surface_geometry::{
     effective_window_geometry, resolve_committed_surface_size, surface_tree_bounding_box,
@@ -283,14 +285,8 @@ pub struct KylverState {
     pub output_management: OutputManagementState,
     pub gamma_control: GammaControlState,
     pub color_management: ColorManagementState,
-    pub pending_display_confirmations: HashMap<OutputId, PendingDisplayConfirmation>,
+    display: display_transaction::DisplayTransactionHost,
     hdr_capability_resolver: Option<HdrCapabilityResolver>,
-    last_force_hdr_capable: HashMap<OutputId, bool>,
-    pending_hdr_revert_events: Vec<(String, u8, String)>,
-    pending_hdr_popover_commands: Vec<(String, Option<u64>, String)>,
-    pub hdr_state_dirty_for_popover: bool,
-    active_hdr_popover_target: Option<(Option<WindowId>, OutputId)>,
-    pub(crate) hdr_popover_close_emitted: bool,
     pub simulated_nested_hdr: bool,
     pub color_arbiter: ColorControlArbiter,
     pub night_light: NightLightManager,

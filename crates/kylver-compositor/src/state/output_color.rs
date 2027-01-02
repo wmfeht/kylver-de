@@ -373,7 +373,7 @@ impl KylverState {
             self.notify_surface_color_feedback_changed(surface);
             self.notify_frog_preferred_metadata(surface);
         }
-        self.hdr_state_dirty_for_popover = true;
+        self.invalidate_hdr_popover();
         self.needs_redraw = true;
     }
 
@@ -382,7 +382,7 @@ impl KylverState {
         for oid in output_ids {
             self.notify_color_management_output_changed(oid);
         }
-        self.hdr_state_dirty_for_popover = true;
+        self.invalidate_hdr_popover();
         self.needs_redraw = true;
         self.push_shell_state_snapshot();
     }
